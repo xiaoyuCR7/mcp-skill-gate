@@ -78,7 +78,11 @@ def tokenize(text: str) -> list[str]:
     """Normalize text into lowercase domain tokens suitable for overlap detection."""
     spaced = CAMEL_SPLIT_RE.sub(r"\1 \2", text)
     raw_tokens = TOKEN_SPLIT_RE.split(spaced.lower())
-    return [tok for tok in raw_tokens if len(tok) >= 2 and tok not in STOPWORDS]
+    return [
+        tok
+        for tok in raw_tokens
+        if len(tok) >= 2 and not tok.isdigit() and tok not in STOPWORDS
+    ]
 
 
 def jaccard_similarity(tokens_a: set[str], tokens_b: set[str]) -> float:
@@ -237,5 +241,15 @@ def detect_collisions(
                 )
             )
 
-    collisions.sort(key=lambda c: (c.severity.rank, c.tfidf_cosine, c.jaccard), reverse=True)
+    collisions.sort(
+        key=lambda c: (
+            -c.severity.rank,
+            -c.tfidf_cosine,
+            -c.jaccard,
+            c.left_name,
+            c.right_name,
+            c.left_path,
+            c.right_path,
+        )
+    )
     return collisions, findings

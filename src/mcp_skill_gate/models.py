@@ -93,6 +93,7 @@ class ToolSpec:
     title: str | None = None
     output_schema: Any = None
     scope: str = "."
+    version: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -109,6 +110,8 @@ class ToolSpec:
             payload["has_output_schema"] = True
         if self.scope != ".":
             payload["scope"] = self.scope
+        if self.version is not None:
+            payload["version"] = self.version
         return payload
 
 
