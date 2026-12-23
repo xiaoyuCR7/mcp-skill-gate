@@ -9,7 +9,7 @@
 ## Reporting a Vulnerability
 
 Please report security issues privately by opening a GitHub Security Advisory on
-[xiaoyuCR7/skill-eval-gate](https://github.com/xiaoyuCR7/skill-eval-gate/security/advisories)
+[xiaoyuCR7/mcp-skill-gate](https://github.com/xiaoyuCR7/mcp-skill-gate/security/advisories)
 instead of filing a public issue.
 
 Include:
@@ -22,6 +22,6 @@ and coordinate a fix before public disclosure.
 
 ## Scope Notes
 
-- `skill-eval-gate` performs static AST/YAML/JSON inspection and offline cassette replay; it does **not** execute untrusted MCP server code.
+- `mcp-skill-gate` performs static AST/YAML/JSON inspection and offline cassette replay; it does **not** execute untrusted MCP server code.
 - YAML files are loaded strictly with `yaml.safe_load`.
 - HTML reports contain no JavaScript (`<script>`), no external CDNs, and escape all dynamic fields via `html.escape`.

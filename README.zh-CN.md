@@ -1,4 +1,4 @@
-# skill-eval-gate
+# mcp-skill-gate
 
 [English](README.md) | 简体中文
 
@@ -42,31 +42,31 @@
 本地以可编辑模式安装：
 
 ```bash
-git clone https://github.com/xiaoyuCR7/skill-eval-gate.git
-cd skill-eval-gate
+git clone https://github.com/xiaoyuCR7/mcp-skill-gate.git
+cd mcp-skill-gate
 pip install -e ".[dev]"
 ```
 
 运行零 API Key 演示（在 1 秒内依次执行 Layer 0 静态检查、示例 YAML 评测套件，以及基线与候选结果的回归对比）：
 
 ```bash
-skill-eval-gate demo --no-color
+mcp-skill-gate demo --no-color
 ```
 
 也可以分步单独运行：
 
 ```bash
 # 1. Layer 0 静态检查与触发词冲突检测
-skill-eval-gate lint ./examples/demo_skills --format terminal
+mcp-skill-gate lint ./examples/demo_skills --format terminal
 
 # 2. 录制并严格回放确定性 JSONL 磁带
-skill-eval-gate eval examples/eval_suite/skill-eval.yaml \
+mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
   --cassette examples/eval_suite/sample.cassette.jsonl --mode record
-skill-eval-gate eval examples/eval_suite/skill-eval.yaml \
+mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
   --cassette examples/eval_suite/sample.cassette.jsonl --mode strict --fail-on-failure
 
 # 3. 对比基线与候选报告，对回归或成本涨幅进行门禁拦截
-skill-eval-gate diff examples/eval_suite/baseline.json examples/eval_suite/candidate.json \
+mcp-skill-gate diff examples/eval_suite/baseline.json examples/eval_suite/candidate.json \
   --max-cost-delta-pct 20 --fail-on-regression
 ```
 
@@ -82,10 +82,10 @@ skill-eval-gate diff examples/eval_suite/baseline.json examples/eval_suite/candi
 
 ## CLI 输出示例
 
-### `skill-eval-gate diff`（实测输出）
+### `mcp-skill-gate diff`（实测输出）
 
 ```text
-skill-eval-gate Regression Diff (eval)  [REGRESSION]
+mcp-skill-gate Regression Diff (eval)  [REGRESSION]
 Baseline: baseline.json  ->  Candidate: candidate.json
 New failures: 1  |  New passes: 0  |  Routing changes: 1  |  Arg mutations: 0
 Steps: 6 -> 8 (+2)  |  Tokens: 236 -> 318 (+82)
@@ -99,10 +99,10 @@ Routing Changes:
   ~ pdf-merge-positive [skill]: 'pdf-editor' -> 'pdf-toolkit'
 ```
 
-### `skill-eval-gate eval --mode strict`（实测输出）
+### `mcp-skill-gate eval --mode strict`（实测输出）
 
 ```text
-skill-eval-gate Eval Suite: demo-skills-eval  [PASS]
+mcp-skill-gate Eval Suite: demo-skills-eval  [PASS]
 Backend: cassette:strict  |  Duration: 1.7 ms
 Cases: 4/4 passed  |  Precision: 1.00  Recall: 1.00  F1: 1.00  FPR: 0.00
 Tool Acc: 1.00  |  Steps: 4  Tokens: 210  Cost: $0.000290
@@ -130,17 +130,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: xiaoyuCR7/skill-eval-gate@v0.1.0
+      - uses: xiaoyuCR7/mcp-skill-gate@v0.1.0
         with:
           command: lint
           target: .
           format: sarif
-          output: skill-eval-gate.sarif
+          output: mcp-skill-gate.sarif
           fail-on: error
       - uses: github/codeql-action/upload-sarif@v3
         if: always()
         with:
-          sarif_file: skill-eval-gate.sarif
+          sarif_file: mcp-skill-gate.sarif
 ```
 
 ---
@@ -159,7 +159,7 @@ jobs:
 ### `v0.2.0` 计划中
 - 内置 OpenAI、Anthropic 与实时 MCP stdio/HTTP 服务端的 `RunnerBackend` 适配器（支持直接录制到 JSONL 磁带）
 - 可选依赖（`[embeddings]`）的向量语义冲突评分
-- `skill-eval-gate init` 脚手架初始化命令
+- `mcp-skill-gate init` 脚手架初始化命令
 
 ---
 
@@ -172,3 +172,9 @@ jobs:
 ## 开源协议
 
 [MIT](LICENSE) &copy; 2026 Evan A. Xiong (`xiaoyuCR7`).
+
+## 规范支持（2026 年底）
+
+- **MCP（`2026-07-28`）**：校验 `title`、`outputSchema`（非 `null` 对象）、`x-mcp-header`、`annotations` 冲突（`readOnlyHint` 与 `destructiveHint`）、推荐的零参数 `{"type": "object", "additionalProperties": false}` 输入 schema、已弃用的 `HTTP+SSE` 传输用法（建议使用 Streamable HTTP），以及 `server.json` Registry 清单。
+- **Agent Skills（`SKILL.md` / `agentskills.io`）**：校验 `name`（`<= 64` 字符且与父目录同名）、`description`（`<= 1024` 字符）、`compatibility`（`<= 500` 字符）、`metadata` 映射、扩展布尔字段（`disable-model-invocation`、`user-invocable`），并跳过 `[Title](URL)` 等 Markdown 模板占位链接。
+- **目录过滤**：目录级 MCP 扫描默认跳过 `tests/`、`test/`、`snapshots/` 与 `__snapshots__/` 下的 JSON 测试快照文件，避免快照与正式工具定义产生误报冲突。

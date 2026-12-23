@@ -1,12 +1,12 @@
-# Contributing to skill-eval-gate
+# Contributing to mcp-skill-gate
 
-Thank you for contributing to `skill-eval-gate`! Keep pull requests lean, well-tested, and dependency-light.
+Thank you for contributing to `mcp-skill-gate`! Keep pull requests lean, well-tested, and dependency-light.
 
 ## Local Setup
 
 ```bash
-git clone https://github.com/xiaoyuCR7/skill-eval-gate.git
-cd skill-eval-gate
+git clone https://github.com/xiaoyuCR7/mcp-skill-gate.git
+cd mcp-skill-gate
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
@@ -15,10 +15,10 @@ pip install -e ".[dev]"
 ## Checks Before Submitting a PR
 
 ```bash
-python3 -m py_compile src/skill_eval_gate/*.py tests/*.py
+python3 -m py_compile src/mcp_skill_gate/*.py tests/*.py
 ruff check src tests
 pytest -q
-skill-eval-gate demo --no-color
+mcp-skill-gate demo --no-color
 ```
 
 ## Design Principles
