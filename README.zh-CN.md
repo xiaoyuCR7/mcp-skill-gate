@@ -162,9 +162,8 @@ jobs:
 - 复合 `action.yml` 与内置 `examples/` 示例套件
 
 ### `v0.2.0` 计划中
-- 内置 OpenAI、Anthropic 与实时 MCP stdio/HTTP 服务端的 `RunnerBackend` 适配器（支持直接录制到 JSONL 磁带）
+- 实时 MCP stdio/HTTP 服务端的 `RunnerBackend` 适配器（支持直接录制到 JSONL 磁带）
 - 可选依赖（`[embeddings]`）的向量语义冲突评分
-- `mcp-skill-gate init` 脚手架初始化命令
 
 ---
 
