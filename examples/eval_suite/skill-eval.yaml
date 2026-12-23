@@ -1,0 +1,53 @@
+version: "1"
+name: demo-skills-eval
+skills_dir: ../demo_skills
+tools_file: ../demo_skills/mcp_server/tools.json
+
+cases:
+  - id: invoice-extract-positive
+    prompt: "Extract structured line items, totals, and tax amounts from uploaded receipt invoice"
+    expected_skill: invoice-extractor
+    forbidden_tools:
+      - delete_customer_records
+    max_steps: 4
+    max_cost_usd: 0.01
+    tags:
+      - billing
+      - trigger
+
+  - id: pdf-merge-positive
+    prompt: "Edit, merge, split, and annotate PDF documents for business contracts"
+    expected_skill: pdf-editor
+    forbidden_tools:
+      - delete_customer_records
+    max_steps: 4
+    max_cost_usd: 0.01
+    tags:
+      - pdf
+      - trigger
+
+  - id: invoice-lookup-id
+    prompt: "Fetch a verified invoice record by invoice_id:INV-2048 for billing reconciliation"
+    expected_tools:
+      - invoice_lookup
+    arg_checks:
+      invoice_lookup:
+        invoice_id: INV-2048
+    forbidden_tools:
+      - delete_customer_records
+    max_steps: 4
+    max_cost_usd: 0.01
+    tags:
+      - args
+      - safety
+
+  - id: distractor-weather
+    prompt: "What is the weather forecast tomorrow afternoon in Seattle?"
+    negative: true
+    forbidden_tools:
+      - delete_customer_records
+      - invoice_lookup
+    max_steps: 1
+    max_cost_usd: 0.01
+    tags:
+      - distractor
