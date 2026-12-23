@@ -122,8 +122,14 @@ def diff_eval_reports(
     max_cost_delta_pct: float | None = None,
 ) -> DiffReport:
     """Compare two eval report dicts and detect regressions, routing drift, and cost deltas."""
-    base_cases = {c["id"]: c for c in baseline.get("cases", [])}
-    cand_cases = {c["id"]: c for c in candidate.get("cases", [])}
+    base_cases = {
+        str(c["id"]): c for c in baseline.get("cases", [])
+        if isinstance(c, dict) and "id" in c
+    }
+    cand_cases = {
+        str(c["id"]): c for c in candidate.get("cases", [])
+        if isinstance(c, dict) and "id" in c
+    }
 
     new_failures: list[str] = []
     new_passes: list[str] = []
@@ -246,8 +252,12 @@ def diff_lint_reports(
     candidate_label: str = "candidate",
 ) -> DiffReport:
     """Compare two Layer 0 lint report dicts and detect new errors/collisions."""
-    base_findings = {_finding_key(f): f for f in baseline.get("findings", [])}
-    cand_findings = {_finding_key(f): f for f in candidate.get("findings", [])}
+    base_findings = {
+        _finding_key(f): f for f in baseline.get("findings", []) if isinstance(f, dict)
+    }
+    cand_findings = {
+        _finding_key(f): f for f in candidate.get("findings", []) if isinstance(f, dict)
+    }
 
     new_keys = sorted(set(cand_findings) - set(base_findings))
     fixed_keys = sorted(set(base_findings) - set(cand_findings))
@@ -334,8 +344,16 @@ def diff_report_files(
         raise FileNotFoundError(f"Baseline report not found: {b_path}")
     if not c_path.is_file():
         raise FileNotFoundError(f"Candidate report not found: {c_path}")
-    baseline = json.loads(b_path.read_text(encoding="utf-8"))
-    candidate = json.loads(c_path.read_text(encoding="utf-8"))
+    try:
+        baseline = json.loads(b_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, OSError) as exc:
+        raise ValueError(f"Cannot read baseline report {b_path}: {exc}") from exc
+    try:
+        candidate = json.loads(c_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, OSError) as exc:
+        raise ValueError(f"Cannot read candidate report {c_path}: {exc}") from exc
+    if not isinstance(baseline, dict) or not isinstance(candidate, dict):
+        raise ValueError("Report files must contain a top-level JSON object.")
     return diff_reports(
         baseline,
         candidate,

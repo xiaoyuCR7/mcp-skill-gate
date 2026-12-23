@@ -6,7 +6,8 @@ English | [简体中文](README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
-[![Status: v0.1.0 Alpha](https://img.shields.io/badge/version-0.1.0-purple.svg)](CHANGELOG.md)
+[![Status: v0.1.0](https://img.shields.io/badge/version-0.1.0-purple.svg)](CHANGELOG.md)
+[![Runtime Deps: PyYAML Only](https://img.shields.io/badge/runtime-PyYAML%20only-green.svg)](pyproject.toml)
 
 Catch broken `SKILL.md` frontmatter, untyped or unguarded MCP tools, pairwise trigger collisions, silent skill-routing regressions, and unexpected token/cost spikes **before** they merge to `main` — with zero API keys required for Layer 0 and deterministic JSONL replay.
 
@@ -56,8 +57,12 @@ mcp-skill-gate demo --no-color
 Or run each stage directly:
 
 ```bash
-# 1. Layer 0 static lint + trigger-collision check
-mcp-skill-gate lint ./examples/demo_skills --format terminal
+# 0. Scaffold a starter .mcp-skill-gate.yaml (3-line daily adoption)
+mcp-skill-gate init
+
+# 1. Layer 0 static lint (Python + TS/JS MCP tools + SKILL.md) & baseline
+mcp-skill-gate lint . --write-baseline .mcp-skill-gate.baseline.json
+mcp-skill-gate lint . --baseline .mcp-skill-gate.baseline.json --fail-on error
 
 # 2. Record & strictly replay a deterministic JSONL cassette
 mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
@@ -232,3 +237,29 @@ pip install .
 # or build wheel + sdist
 python3 -m build
 ```
+
+---
+
+## Daily Adoption with `pre-commit`
+
+Add this to `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/xiaoyuCR7/mcp-skill-gate
+    rev: main
+    hooks:
+      - id: mcp-skill-gate
+```
+
+---
+
+## Verified External OSS Scans
+
+| Repository | Languages | Tools / Skills | Findings | Collisions | Runtime |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `modelcontextprotocol/typescript-sdk` (full) | TypeScript + `SKILL.md` | 123 tools / 7 skills | 95 | 20 | 515.2 ms |
+| `modelcontextprotocol/servers` `v2.9.0` | TypeScript + Python + `SKILL.md` | 73 tools (54 TS, 19 Py) / 11 skills | 69 | 36 | 248.5 ms |
+| `modelcontextprotocol/python-sdk` (`examples/`) | Python | 119 tools | 76 | 55 | 120.7 ms |
+| `PrefectHQ/fastmcp` (`examples/`) | Python + `SKILL.md` | 162 tools / 2 skills | 45 | 26 | 115.6 ms |
+| `anthropics/skills` | `SKILL.md` | 20 skills | 16 | 0 | 244.1 ms |

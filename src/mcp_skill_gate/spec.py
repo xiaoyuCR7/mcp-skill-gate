@@ -212,7 +212,10 @@ def load_eval_suite(path: str | Path) -> EvalSuite:
     suite_path = Path(path)
     if not suite_path.is_file():
         raise FileNotFoundError(f"Eval suite file not found: {suite_path}")
-    raw_text = suite_path.read_text(encoding="utf-8")
+    try:
+        raw_text = suite_path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError) as exc:
+        raise SpecValidationError(f"Cannot read eval suite {suite_path}: {exc}") from exc
     try:
         data = yaml.safe_load(raw_text)
     except yaml.YAMLError as exc:

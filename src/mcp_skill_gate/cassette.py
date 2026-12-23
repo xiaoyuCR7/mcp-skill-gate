@@ -108,10 +108,11 @@ class Cassette:
             self._load()
 
     def _load(self) -> None:
-        for line_no, raw_line in enumerate(
-            self.path.read_text(encoding="utf-8").splitlines(),
-            start=1,
-        ):
+        try:
+            content = self.path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError) as exc:
+            raise CassetteError(f"Cannot read cassette {self.path}: {exc}") from exc
+        for line_no, raw_line in enumerate(content.splitlines(), start=1):
             line = raw_line.strip()
             if not line:
                 continue
