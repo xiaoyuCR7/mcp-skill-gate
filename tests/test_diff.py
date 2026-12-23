@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from skill_eval_gate.diff import (
+from mcp_skill_gate.diff import (
     diff_eval_reports,
     diff_lint_reports,
     diff_report_files,

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from skill_eval_gate.cli import main
+from mcp_skill_gate.cli import main
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EVAL_DIR = REPO_ROOT / "examples" / "eval_suite"
@@ -35,7 +35,7 @@ def test_cli_lint_all_formats_produce_valid_output(
     elif fmt == "sarif":
         data = json.loads(out)
         assert data["version"] == "2.1.0"
-        assert data["runs"][0]["tool"]["driver"]["name"] == "skill-eval-gate"
+        assert data["runs"][0]["tool"]["driver"]["name"] == "mcp-skill-gate"
     elif fmt == "junit":
         root = ET.fromstring(out)
         assert root.tag == "testsuite"
@@ -45,7 +45,7 @@ def test_cli_lint_all_formats_produce_valid_output(
         assert "prefers-color-scheme: dark" in out
         assert "<svg" in out
     elif fmt == "pr-comment":
-        assert "## skill-eval-gate Layer 0 Audit:" in out
+        assert "## mcp-skill-gate Layer 0 Audit:" in out
 
 
 @pytest.mark.parametrize("fmt", ["terminal", "json", "sarif", "html", "junit", "pr-comment"])
@@ -68,7 +68,7 @@ def test_cli_eval_all_formats_produce_valid_output(
         assert "<script" not in out.lower()
         assert "prefers-color-scheme: dark" in out
     elif fmt == "pr-comment":
-        assert "## skill-eval-gate Eval Suite" in out
+        assert "## mcp-skill-gate Eval Suite" in out
 
 
 @pytest.mark.parametrize("fmt", ["terminal", "json", "sarif", "html", "junit", "pr-comment"])

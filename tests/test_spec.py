@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from skill_eval_gate.spec import SpecValidationError, load_eval_suite, parse_eval_suite
+from mcp_skill_gate.spec import SpecValidationError, load_eval_suite, parse_eval_suite
 
 
 def test_parse_minimal_valid_suite() -> None:

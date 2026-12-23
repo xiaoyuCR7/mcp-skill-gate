@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from skill_eval_gate.models import Severity
-from skill_eval_gate.skill_scanner import parse_frontmatter, scan_skills
+from mcp_skill_gate.models import Severity
+from mcp_skill_gate.skill_scanner import parse_frontmatter, scan_skills
 
 
 def test_parse_frontmatter_valid() -> None:

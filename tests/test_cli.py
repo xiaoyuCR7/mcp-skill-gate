@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from skill_eval_gate.cli import main
+from mcp_skill_gate.cli import main
 
 
 def test_cli_lint_missing_path_returns_2(tmp_path: Path) -> None:
@@ -24,7 +24,7 @@ def test_cli_lint_demo_fixtures_exit_1_and_outputs(tmp_path: Path, capsys) -> No
     assert payload["summary"]["errors"] >= 1
     assert payload["summary"]["collisions"] >= 1
     assert html_path.is_file()
-    assert "skill-eval-gate" in html_path.read_text(encoding="utf-8")
+    assert "mcp-skill-gate" in html_path.read_text(encoding="utf-8")
 
     code_sarif = main(
         [

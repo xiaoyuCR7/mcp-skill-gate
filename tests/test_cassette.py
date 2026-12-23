@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from skill_eval_gate.cassette import (
+from mcp_skill_gate.cassette import (
     Cassette,
     CassetteError,
     CassetteMismatchError,

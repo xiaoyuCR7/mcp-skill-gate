@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from skill_eval_gate.mcp_scanner import scan_mcp_tools
+from mcp_skill_gate.mcp_scanner import scan_mcp_tools
 
 
 def test_scan_json_manifest_issues(tmp_path: Path) -> None:

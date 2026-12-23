@@ -1,7 +1,7 @@
 """Unit tests for conflict detector."""
 
-from skill_eval_gate.conflict import detect_collisions, jaccard_similarity, tokenize
-from skill_eval_gate.models import Severity, SkillSpec, ToolSpec
+from mcp_skill_gate.conflict import detect_collisions, jaccard_similarity, tokenize
+from mcp_skill_gate.models import Severity, SkillSpec, ToolSpec
 
 
 def test_tokenize_and_jaccard() -> None:

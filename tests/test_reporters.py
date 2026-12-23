@@ -3,8 +3,8 @@
 import json
 import xml.etree.ElementTree as ET
 
-from skill_eval_gate.models import Collision, Finding, Report, Severity
-from skill_eval_gate.reporters import (
+from mcp_skill_gate.models import Collision, Finding, Report, Severity
+from mcp_skill_gate.reporters import (
     format_html,
     format_json,
     format_junit,

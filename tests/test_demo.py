@@ -2,8 +2,8 @@
 
 import json
 
-from skill_eval_gate.cli import main
-from skill_eval_gate.demo import run_demo
+from mcp_skill_gate.cli import main
+from mcp_skill_gate.demo import run_demo
 
 
 def test_run_demo_detects_collisions_and_findings() -> None:

@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from skill_eval_gate.cassette import Cassette
-from skill_eval_gate.evaluator import (
+from mcp_skill_gate.cassette import Cassette
+from mcp_skill_gate.evaluator import (
     CaseTrace,
     CassetteBackend,
     OfflineHeuristicBackend,
     ToolCall,
     evaluate_suite,
 )
-from skill_eval_gate.models import SkillSpec, ToolSpec
-from skill_eval_gate.spec import EvalCase, EvalSuite
+from mcp_skill_gate.models import SkillSpec, ToolSpec
+from mcp_skill_gate.spec import EvalCase, EvalSuite
 
 
 class _StubBackend:
@@ -142,7 +142,7 @@ def test_arg_mismatch_and_missing_tool_failures() -> None:
 
 def test_cassette_backend_record_then_strict_replay_roundtrip(tmp_path: Path) -> None:
     examples_eval = Path(__file__).resolve().parents[1] / "examples" / "eval_suite"
-    from skill_eval_gate.spec import load_eval_suite
+    from mcp_skill_gate.spec import load_eval_suite
 
     suite = load_eval_suite(examples_eval / "skill-eval.yaml")
     cassette_path = tmp_path / "suite.jsonl"

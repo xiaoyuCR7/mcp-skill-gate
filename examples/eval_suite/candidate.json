@@ -1,5 +1,5 @@
 {
-  "tool": "skill-eval-gate",
+  "tool": "mcp-skill-gate",
   "version": "0.1.0",
   "kind": "eval",
   "suite_name": "demo-skills-eval",
