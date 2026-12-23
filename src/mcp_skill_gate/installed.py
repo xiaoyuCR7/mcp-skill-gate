@@ -1,0 +1,230 @@
+"""Local installed Agent Skills & MCP client configuration discovery (`--installed`)."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from mcp_skill_gate.config import (
+    GateConfig,
+    apply_config_and_baseline,
+    discover_config_path,
+    load_baseline,
+    load_config,
+    path_is_ignored,
+)
+from mcp_skill_gate.conflict import detect_collisions
+from mcp_skill_gate.mcp_scanner import scan_mcp_tools
+from mcp_skill_gate.models import Finding, Report, Severity, SkillSpec, ToolSpec
+from mcp_skill_gate.security_scanner import scan_security
+from mcp_skill_gate.skill_scanner import scan_skills
+from mcp_skill_gate.token_budget import audit_token_budget
+
+_PROJECT_SKILL_DIRS = (
+    ".claude/skills",
+    ".agents/skills",
+    ".codex/skills",
+    ".cursor/skills",
+)
+_HOME_SKILL_DIRS = (
+    ".claude/skills",
+    ".agents/skills",
+    ".codex/skills",
+    ".cursor/skills",
+)
+_PROJECT_MCP_CONFIGS = (
+    ".mcp.json",
+    "mcp.json",
+    ".cursor/mcp.json",
+)
+_HOME_MCP_CONFIGS = (
+    ".claude.json",
+    ".cursor/mcp.json",
+    ".config/Claude/claude_desktop_config.json",
+    "Library/Application Support/Claude/claude_desktop_config.json",
+)
+
+
+def _label_path(target: Path, cwd: Path, home: Path) -> str:
+    resolved = target.resolve()
+    try:
+        return resolved.relative_to(cwd.resolve()).as_posix()
+    except ValueError:
+        pass
+    try:
+        return "~/" + resolved.relative_to(home.resolve()).as_posix()
+    except ValueError:
+        return target.as_posix()
+
+
+def _join_label(base_label: str, rel_path: str, is_dir: bool) -> str:
+    if not is_dir:
+        return base_label
+    cleaned = rel_path.lstrip("./")
+    if not cleaned or cleaned == ".":
+        return base_label
+    return f"{base_label}/{cleaned}"
+
+
+def discover_installed_targets(
+    *,
+    cwd: Path | None = None,
+    home: Path | None = None,
+) -> list[Path]:
+    """Discover existing project-local and user-home skill dirs and MCP client config files."""
+    active_cwd = (cwd or Path.cwd()).resolve()
+    active_home = (home or Path.home()).resolve()
+
+    candidates: list[Path] = []
+    for rel in _PROJECT_SKILL_DIRS:
+        p = active_cwd / rel
+        if p.is_dir():
+            candidates.append(p)
+    for rel in _HOME_SKILL_DIRS:
+        p = active_home / rel
+        if p.is_dir():
+            candidates.append(p)
+    for rel in _PROJECT_MCP_CONFIGS:
+        p = active_cwd / rel
+        if p.is_file():
+            candidates.append(p)
+    for rel in _HOME_MCP_CONFIGS:
+        p = active_home / rel
+        if p.is_file():
+            candidates.append(p)
+
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            deduped.append(path)
+    return deduped
+
+
+def run_installed_audit(
+    *,
+    cwd: Path | None = None,
+    home: Path | None = None,
+    config: GateConfig | None = None,
+    config_path: str | Path | None = None,
+    baseline_path: str | Path | None = None,
+    cross_server_collisions: bool | None = None,
+    max_catalog_tokens: int | None = None,
+) -> Report:
+    """Audit all discovered local Agent Skills directories and MCP client config files."""
+    start = time.perf_counter()
+    active_cwd = (cwd or Path.cwd()).resolve()
+    active_home = (home or Path.home()).resolve()
+
+    active_config = config
+    if active_config is None:
+        resolved_cfg = Path(config_path) if config_path else discover_config_path(active_cwd)
+        active_config = load_config(resolved_cfg) if resolved_cfg is not None else GateConfig()
+
+    use_cross_server = (
+        active_config.cross_server_collisions
+        if cross_server_collisions is None
+        else cross_server_collisions
+    )
+    effective_max_tokens = (
+        active_config.max_catalog_tokens if max_catalog_tokens is None else max_catalog_tokens
+    )
+
+    targets = discover_installed_targets(cwd=active_cwd, home=active_home)
+    skills: list[SkillSpec] = []
+    tools: list[ToolSpec] = []
+    raw_findings: list[Finding] = []
+    seen_skill_names: dict[str, str] = {}
+
+    for target in targets:
+        base_label = _label_path(target, active_cwd, active_home)
+        if target.is_dir():
+            sub_skills, sub_findings = scan_skills(target)
+            for s in sub_skills:
+                s.path = _join_label(base_label, s.path, True)
+                if path_is_ignored(s.path, active_config.ignore_paths):
+                    continue
+                if s.name in seen_skill_names:
+                    raw_findings.append(
+                        Finding(
+                            rule_id="SKILL_DUPLICATE_NAME",
+                            severity=Severity.ERROR,
+                            category="skill",
+                            message=(
+                                f"Duplicate skill name `{s.name}` "
+                                f"(already declared in {seen_skill_names[s.name]})."
+                            ),
+                            path=s.path,
+                            line=1,
+                            target=s.name,
+                            suggestion="Ensure every installed SKILL.md declares a unique `name`.",
+                        )
+                    )
+                else:
+                    seen_skill_names[s.name] = s.path
+                skills.append(s)
+            for f in sub_findings:
+                # Per-directory duplicates are re-checked globally above.
+                if f.rule_id == "SKILL_DUPLICATE_NAME":
+                    continue
+                f.path = _join_label(base_label, f.path, True)
+                raw_findings.append(f)
+        else:
+            sub_tools, sub_findings = scan_mcp_tools(target, cross_server=use_cross_server)
+            for t in sub_tools:
+                t.path = _join_label(base_label, t.path, False)
+                t.scope = base_label
+                if path_is_ignored(t.path, active_config.ignore_paths):
+                    continue
+                tools.append(t)
+            for f in sub_findings:
+                f.path = _join_label(base_label, f.path, False)
+                raw_findings.append(f)
+
+    collisions, collision_findings = detect_collisions(
+        skills,
+        tools,
+        moderate_jaccard=active_config.moderate_jaccard,
+        high_jaccard=active_config.high_jaccard,
+        moderate_cosine=active_config.moderate_cosine,
+        high_cosine=active_config.high_cosine,
+        cross_server=use_cross_server,
+    )
+    security_findings = scan_security(skills, tools)
+    token_budget, budget_findings = audit_token_budget(
+        skills,
+        tools,
+        max_catalog_tokens=effective_max_tokens,
+    )
+
+    baseline_fps = load_baseline(baseline_path) if baseline_path else None
+    all_findings, filtered_collisions, suppressed = apply_config_and_baseline(
+        [*raw_findings, *collision_findings, *security_findings, *budget_findings],
+        collisions,
+        active_config,
+        baseline_fps=baseline_fps,
+    )
+
+    skills.sort(key=lambda s: (s.path, s.name))
+    tools.sort(key=lambda t: (t.path, t.line or 0, t.name))
+    all_findings.sort(
+        key=lambda f: (f.path, f.line or 0, f.severity.value, f.rule_id, f.target or "", f.message)
+    )
+    filtered_collisions.sort(
+        key=lambda c: (c.left_path, c.right_path, c.left_name, c.right_name)
+    )
+
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    noun = "location" if len(targets) == 1 else "locations"
+    return Report(
+        target=f"installed ({len(targets)} {noun})",
+        findings=all_findings,
+        skills=skills,
+        tools=tools,
+        collisions=filtered_collisions,
+        duration_ms=elapsed_ms,
+        suppressed_count=suppressed,
+        token_budget=token_budget,
+    )

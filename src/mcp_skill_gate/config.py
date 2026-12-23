@@ -37,6 +37,7 @@ _ALLOWED_CONFIG_KEYS = frozenset(
         "severity_overrides",
         "collision_threshold",
         "cross_server_collisions",
+        "max_catalog_tokens",
     }
 )
 _ALLOWED_THRESHOLD_KEYS = frozenset(
@@ -53,6 +54,12 @@ _MESSAGE_SENSITIVE_RULES = frozenset(
         "MCP_INVALID_HEADER_HINT",
         "SKILL_BROKEN_LINK",
         "SKILL_INVALID_FIELD_TYPE",
+        "SEC_HIDDEN_UNICODE",
+        "SEC_TOOL_POISONING",
+        "SEC_CREDENTIAL_EXFIL",
+        "SEC_BROAD_ALLOWED_TOOLS",
+        "MCP_CONFIG_HARDCODED_SECRET",
+        "MCP_CONFIG_UNPINNED_NPX",
     }
 )
 
@@ -73,6 +80,7 @@ class GateConfig:
     moderate_cosine: float = 0.35
     high_cosine: float = 0.55
     cross_server_collisions: bool = False
+    max_catalog_tokens: int | None = None
     source_path: str | None = None
 
 
@@ -209,6 +217,13 @@ def load_config(path: str | Path) -> GateConfig:
         if not isinstance(val, bool):
             raise ConfigError("Config 'cross_server_collisions' must be a boolean.")
         cfg.cross_server_collisions = val
+
+    if "max_catalog_tokens" in data:
+        raw_max = data["max_catalog_tokens"]
+        if raw_max is not None:
+            if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 1:
+                raise ConfigError("Config 'max_catalog_tokens' must be a positive integer.")
+            cfg.max_catalog_tokens = raw_max
 
     return cfg
 

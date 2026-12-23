@@ -747,13 +747,209 @@ def _audit_single_tool(tool: ToolSpec, findings: list[Finding]) -> None:
             )
 
 
+_SECRET_PREFIX_RE = re.compile(
+    r"^(?:sk-|sk_live_|ghp_|gho_|github_pat_|xoxb-|xoxp-|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})"
+)
+_SENSITIVE_ENV_SEGMENTS = frozenset({"KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "APIKEY"})
+_PLACEHOLDER_MARKERS = (
+    "your_",
+    "your-",
+    "placeholder",
+    "example",
+    "changeme",
+    "xxx",
+    "redacted",
+    "dummy",
+    "test",
+    "fake",
+)
+
+
+def _is_placeholder_secret(val: str) -> bool:
+    stripped = val.strip()
+    if not stripped:
+        return True
+    if stripped.startswith(("$", "${", "<")) or stripped.endswith(">"):
+        return True
+    lower = stripped.lower()
+    return any(marker in lower for marker in _PLACEHOLDER_MARKERS)
+
+
+def _is_hardcoded_secret(env_key: str, env_val: str) -> bool:
+    if _is_placeholder_secret(env_val):
+        return False
+    stripped = env_val.strip()
+    if _SECRET_PREFIX_RE.match(stripped):
+        return True
+    segments = set(re.split(r"[^A-Z0-9]+", env_key.upper()))
+    if (segments & _SENSITIVE_ENV_SEGMENTS) and len(stripped) >= 12:
+        return True
+    return False
+
+
+def _extract_runner_package(command: str, args: list[str]) -> str | None:
+    cmd_name = Path(command).name.lower()
+    if cmd_name not in ("npx", "uvx"):
+        return None
+    i = 0
+    while i < len(args):
+        tok = args[i].strip()
+        if tok in ("--from", "-p", "--package") and i + 1 < len(args):
+            return args[i + 1].strip()
+        if tok.startswith(("--from=", "--package=")):
+            return tok.split("=", 1)[1].strip()
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok
+    return None
+
+
+def _is_pinned_package(command: str, pkg: str) -> bool:
+    cmd_name = Path(command).name.lower()
+    if cmd_name == "uvx":
+        return any(op in pkg for op in ("==", ">=", "<=", "~=", "@"))
+    # npm: @scope/name@version has '@' after index 0; unscoped name@version has '@' > 0
+    search_from = 1 if pkg.startswith("@") else 0
+    if "@" not in pkg[search_from:]:
+        return False
+    ver = pkg.rsplit("@", 1)[1]
+    return bool(ver and ver.lower() not in ("latest", "next", "canary"))
+
+
+def _audit_mcp_servers_config(
+    data: dict[str, Any], rel_path: str, findings: list[Finding]
+) -> None:
+    """Audit client MCP config files containing a top-level `mcpServers` mapping."""
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        return
+
+    for server_name, cfg in sorted(servers.items(), key=lambda kv: str(kv[0])):
+        srv = str(server_name)
+        if not isinstance(cfg, dict):
+            findings.append(
+                Finding(
+                    rule_id="MCP_CONFIG_INVALID_SERVER",
+                    severity=Severity.ERROR,
+                    category="mcp",
+                    message=f"MCP server entry `{srv}` must be a JSON object.",
+                    path=rel_path,
+                    target=srv,
+                    suggestion="Configure `command` (stdio) or `url` (remote HTTP).",
+                    metadata={"detail_key": f"invalid:{srv}"},
+                )
+            )
+            continue
+
+        cmd = cfg.get("command")
+        url = cfg.get("url")
+        args = cfg.get("args")
+        env = cfg.get("env")
+        has_cmd = isinstance(cmd, str) and bool(cmd.strip())
+        has_url = isinstance(url, str) and bool(url.strip())
+        bad_args = args is not None and (
+            not isinstance(args, list) or not all(isinstance(a, str) for a in args)
+        )
+        bad_env = env is not None and (
+            not isinstance(env, dict)
+            or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
+        )
+        if (not has_cmd and not has_url) or bad_args or bad_env:
+            reasons: list[str] = []
+            if not has_cmd and not has_url:
+                reasons.append("missing non-empty `command` or `url`")
+            if bad_args:
+                reasons.append("`args` must be a list of strings")
+            if bad_env:
+                reasons.append("`env` must be a mapping of string keys to string values")
+            findings.append(
+                Finding(
+                    rule_id="MCP_CONFIG_INVALID_SERVER",
+                    severity=Severity.ERROR,
+                    category="mcp",
+                    message=f"MCP server entry `{srv}` is invalid ({'; '.join(reasons)}).",
+                    path=rel_path,
+                    target=srv,
+                    suggestion="Fix `command`/`url`, `args`, and `env` types in `mcpServers`.",
+                    metadata={"detail_key": f"invalid:{srv}"},
+                )
+            )
+
+        if isinstance(env, dict):
+            for env_key, env_val in sorted(env.items()):
+                if (
+                    isinstance(env_key, str)
+                    and isinstance(env_val, str)
+                    and _is_hardcoded_secret(env_key, env_val)
+                ):
+                    findings.append(
+                        Finding(
+                            rule_id="MCP_CONFIG_HARDCODED_SECRET",
+                            severity=Severity.ERROR,
+                            category="security",
+                            message=(
+                                f"MCP server `{srv}` appears to hardcode a plaintext secret "
+                                f"in env var `{env_key}`."
+                            ),
+                            path=rel_path,
+                            target=srv,
+                            suggestion=(
+                                f"Replace the literal value with `${{{env_key}}}` or load "
+                                "it from your secret manager."
+                            ),
+                            metadata={"detail_key": f"secret:{srv}:{env_key}"},
+                        )
+                    )
+
+        is_sse_type = str(cfg.get("type", "")).lower() == "sse"
+        is_sse_url = has_url and str(url).rstrip("/").lower().endswith("/sse")
+        if is_sse_type or is_sse_url:
+            findings.append(
+                Finding(
+                    rule_id="MCP_CONFIG_DEPRECATED_SSE_URL",
+                    severity=Severity.WARNING,
+                    category="mcp",
+                    message=(
+                        f"MCP server `{srv}` uses deprecated HTTP+SSE configuration; "
+                        "prefer Streamable HTTP."
+                    ),
+                    path=rel_path,
+                    target=srv,
+                    suggestion="Migrate endpoint configuration to Streamable HTTP (`/mcp`).",
+                    metadata={"detail_key": f"sse:{srv}"},
+                )
+            )
+
+        if has_cmd and isinstance(args, list) and all(isinstance(a, str) for a in args):
+            pkg = _extract_runner_package(str(cmd), args)
+            if pkg and not _is_pinned_package(str(cmd), pkg):
+                findings.append(
+                    Finding(
+                        rule_id="MCP_CONFIG_UNPINNED_NPX",
+                        severity=Severity.INFO,
+                        category="security",
+                        message=(
+                            f"MCP server `{srv}` invokes `{Path(str(cmd)).name}` with "
+                            f"unpinned package `{pkg}`."
+                        ),
+                        path=rel_path,
+                        target=srv,
+                        suggestion=(
+                            "Pin an explicit version (e.g. `@scope/pkg@1.2.3` or `pkg==1.2.3`)."
+                        ),
+                        metadata={"detail_key": f"unpinned:{srv}:{pkg}"},
+                    )
+                )
+
+
 def scan_mcp_tools(
     target: Path,
     *,
     cross_server: bool = False,
     ignore_paths: list[str] | None = None,
 ) -> tuple[list[ToolSpec], list[Finding]]:
-    """Scan JSON tool manifests and Python/TS/JS MCP definitions under target."""
+    """Scan JSON tool manifests, mcpServers configs, and Python/TS/JS MCP definitions."""
     tools: list[ToolSpec] = []
     findings: list[Finding] = []
 
@@ -794,6 +990,9 @@ def scan_mcp_tools(
                     )
                 )
             continue
+
+        if isinstance(data, dict) and isinstance(data.get("mcpServers"), dict):
+            _audit_mcp_servers_config(data, rel_path, findings)
 
         if json_path.name == "server.json" and isinstance(data, dict):
             srv_name = data.get("name")

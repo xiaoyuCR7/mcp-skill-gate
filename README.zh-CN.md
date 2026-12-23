@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-**面向 MCP Servers 与 `SKILL.md` Agent Skills 的零配置静态检查、触发冲突检测、确定性磁带回放与回归对比门禁工具。**
+**面向 MCP Servers 与 `SKILL.md` Agent Skills 的零配置静态检查、安全扫描、上下文 Token 审计、触发冲突检测、确定性磁带回放与回归对比门禁工具。**
 
 [![CI](https://github.com/xiaoyuCR7/mcp-skill-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaoyuCR7/mcp-skill-gate/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -10,13 +10,18 @@
 [![Status: v0.1.0](https://img.shields.io/badge/version-0.1.0-purple.svg)](CHANGELOG.md)
 [![Runtime Deps: PyYAML Only](https://img.shields.io/badge/runtime-PyYAML%20only-green.svg)](pyproject.toml)
 
-在代码合入 `main` 之前捕获损坏的 `SKILL.md` frontmatter、缺少类型或缺少防护的 MCP 工具、成对的触发词冲突、静默的技能路由回归，以及异常的 token / 成本飙升——Layer 0 检查与确定性 JSONL 磁带回放全程**无需 API Key**。
+![mcp-skill-gate 终端演示](docs/assets/terminal-demo.svg)
+
+在代码合入 `main` 之前捕获损坏的 `SKILL.md` frontmatter、缺少类型或缺少防护的 MCP 工具、**工具投毒 / 隐藏 Unicode / 明文密钥泄漏**、**上下文 Token 膨胀**、成对的触发词冲突、静默的技能路由回归，以及异常的 token / 成本飙升——Layer 0 检查与确定性 JSONL 磁带回放全程**无需 API Key**。
 
 ---
 
 ## 为什么选择 `mcp-skill-gate`？
 
-- **统一的 MCP + `SKILL.md` 门禁**：一次扫描覆盖 Python MCP、TypeScript/JavaScript MCP、JSON 工具清单、`server.json` 与 `SKILL.md` 技能文件。
+- **统一的 MCP + `SKILL.md` + 客户端配置门禁**：一次扫描覆盖 Python MCP、TypeScript/JavaScript MCP、JSON 工具清单、`server.json`、`mcpServers` 客户端配置（`.mcp.json`、`claude_desktop_config.json`、`.cursor/mcp.json`）与 `SKILL.md` 技能文件。
+- **内置静态安全扫描（共 51 条规则）**：检测 Trojan-Source 双向控制/零宽/Tag 块隐藏字符、`<IMPORTANT>`/提示词覆盖投毒、跨工具劫持、凭据外泄指令、`curl | sh` 管道执行、过宽 `allowed-tools`、配置明文密钥与未锁定版本的 `npx`/`uvx` 包。
+- **3 秒本机体检（`--installed`）**：一条命令一键审计 `~/.claude/skills`、`~/.codex/skills`、`~/.cursor/skills`、`~/.agents/skills` 以及项目/桌面端 MCP 配置。
+- **上下文 Token 占用与预算门禁**：估算工具与技能常驻目录 token 消耗，输出最重 Top 5 排行榜，并支持 `--max-catalog-tokens` 硬门禁。
 - **跨实体触发词冲突检测**：基于 Jaccard + TF-IDF 余弦相似度（支持英文词元与中文/CJK 双字切片），默认按服务/包根目录隔离检测 skill–skill、tool–tool 与 skill–tool 重叠。
 - **带漂移校验的确定性 CI 回放**：可将 OpenAI / Anthropic 兼容接口的真实响应录制为追加写入式 JSONL 磁带（含 `catalog_sha` 定义哈希），在无 Key 的 CI 中严格离线回放。
 - **零重型运行时依赖**：仅依赖 Python 标准库 + `PyYAML`，无需 Pydantic、无需 Node 运行时、无外部 CDN，HTML 报告零 `<script>`。
@@ -27,8 +32,9 @@
 
 ```text
                 ┌──────────────────────────┐
-  SKILL.md ───► │  Layer 0: 静态审计        │ ──► findings、触发冲突、SARIF / HTML
-  MCP tools ──► │  (lint & conflict.py)    │
+  SKILL.md ───► │  Layer 0: 静态审计        │ ──► findings、安全告警、触发冲突、
+  MCP tools ──► │  (lint、security、budget  │     token 占用、SARIF / HTML
+  .mcp.json ──► │   & conflict.py)         │
                 └──────────────────────────┘
                              │
                              ▼
@@ -53,7 +59,7 @@
 发布至 PyPI 后，可直接通过 `uvx` 运行或使用 `pip` 安装：
 
 ```bash
-uvx mcp-skill-gate demo --no-color
+uvx mcp-skill-gate lint --installed
 # 或
 pip install mcp-skill-gate
 ```
@@ -78,27 +84,37 @@ mcp-skill-gate demo --no-color
 # 0. 生成默认配置文件 .mcp-skill-gate.yaml
 mcp-skill-gate init
 
-# 1. Layer 0 静态检查（Python + TS/JS MCP 工具 + SKILL.md）与基线锁定
+# 1. Layer 0 静态、安全与 Token 预算检查（默认扫描当前目录 `.`）
+mcp-skill-gate lint --max-catalog-tokens 8000 --fail-on error
+
+# 2. 一键审计本机已安装的 Claude Code / Codex / Cursor 技能与 MCP 配置
+mcp-skill-gate lint --installed
+
+# 3. 查询全部 51 条内置规则（完整手册见 docs/RULES.md）
+mcp-skill-gate rules --category security
+mcp-skill-gate rules --rule SEC_TOOL_POISONING
+
+# 4. 基线抑制（增量接入 CI）
 mcp-skill-gate lint . --write-baseline .mcp-skill-gate-baseline.json
 mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
 
-# 2. 录制并严格回放确定性 JSONL 磁带
+# 5. 录制并严格回放确定性 JSONL 磁带
 mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
   --cassette examples/eval_suite/sample.cassette.jsonl --mode record
 mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
   --cassette examples/eval_suite/sample.cassette.jsonl --mode strict --fail-on-failure
 
-# 3. 对比基线与候选报告，对回归或成本涨幅进行门禁拦截
+# 6. 对比基线与候选报告，对回归或成本涨幅进行门禁拦截
 mcp-skill-gate diff examples/eval_suite/baseline.json examples/eval_suite/candidate.json \
   --max-cost-delta-pct 20 --fail-on-regression
 ```
 
 `lint`、`eval` 与 `diff` 均支持以下 `--format` 输出格式：
-- `terminal` — 清晰的 ANSI 终端汇总表（支持 `--no-color`、按 `--fail-on` 显示状态并输出基线抑制数量）
-- `json` — 确定性、机器可读的 JSON
+- `terminal` — 清晰的 ANSI 终端汇总表（支持 `--no-color`、按 `--fail-on` 显示状态、展示上下文 Token 占用与基线抑制数）
+- `json` — 确定性、机器可读的 JSON（含 `token_budget` 明细）
 - `pr-comment` — 可直接贴入 GitHub PR 的 Markdown 表格评论（自动转义 `|` 与换行）
 - `junit` — 适用于通用 CI 系统的 JUnit XML
-- `sarif` — 适用于 GitHub Code Scanning 的 SARIF 2.1.0（含 `partialFingerprints` 告警去重指纹）
+- `sarif` — 适用于 GitHub Code Scanning 的 SARIF 2.1.0（含 `partialFingerprints`、`fullDescription` 与指向 `docs/RULES.md` 的 `helpUri`）
 - `html` — 零依赖单文件报告（内联 SVG 条形图，自适应明暗主题，零 `<script>`、零 CDN）
 
 ---
@@ -140,12 +156,14 @@ Routing Changes:
 
 ---
 
-## 规范与语言支持（2026 年底）
+## 规则手册与安全覆盖
 
-**当前核心定位与语言支持：** 以**静态检查 + 触发冲突检测 + 基线 CI 门禁**作为零 API Key 核心，当前支持 **Python MCP**、**TypeScript/JavaScript MCP**、**JSON 工具清单** 与 **`SKILL.md`**；Go/Rust 扫描器与实时 stdio/HTTP MCP 适配器仍在规划中。
+全部 **51 条内置规则**见 [`docs/RULES.md`](docs/RULES.md) 或执行 `mcp-skill-gate rules` 查看：
 
-- **MCP（`2026-07-28`）**：校验 `title`、`outputSchema`（非 `null` 对象）、`x-mcp-header`、`annotations` 冲突（`readOnlyHint` 与 `destructiveHint`，覆盖 Python `ToolAnnotations(...)` 与字典写法）、底层 `types.Tool(...)` 定义、推荐的零参数 `{"type": "object", "additionalProperties": false}` 输入 schema、已弃用的 `HTTP+SSE` 传输用法（Python 走 AST 检测、TS/JS 去注释后检测），以及 `server.json` Registry 清单。
+- **安全扫描（`SEC_*`、`MCP_CONFIG_HARDCODED_SECRET`、`MCP_CONFIG_UNPINNED_NPX`）**：Trojan-Source 双向控制/零宽/Tag 块隐藏字符、`<IMPORTANT>`/`<SYSTEM>` 工具投毒、提示词覆盖与隐瞒指令、跨工具劫持、凭据外泄指令（`~/.ssh`、`~/.aws/credentials`、`.env` + 网络/编码动作）、`curl | sh` 管道执行、过宽 `allowed-tools`（`*`、`Bash(*)`）、`mcpServers.env` 明文密钥以及未固定版本的 `npx`/`uvx` 命令。
+- **MCP（`2026-07-28`）**：校验 `title`、`outputSchema`（非 `null` 对象）、`x-mcp-header`、`annotations` 冲突（`readOnlyHint` 与 `destructiveHint`，覆盖 Python `ToolAnnotations(...)` 与字典写法）、底层 `types.Tool(...)` 定义、推荐的零参数 `{"type": "object", "additionalProperties": false}` schema、已弃用的 `HTTP+SSE` 传输用法（Python 走 AST 检测、TS/JS 去注释后检测）、`mcpServers` 配置合法性与 SSE URL，以及 `server.json` Registry 清单。
 - **Agent Skills（`SKILL.md` / `agentskills.io`）**：校验 `SKILL.md` 文件名大小写（`SKILL_INVALID_FILENAME`）、`name`（`<= 64` 字符且与父目录同名）、`description`（`<= 1024` 字符）、`compatibility`（`<= 500` 字符）、`metadata` 映射、扩展布尔字段（`disable-model-invocation`、`user-invocable`）、中英文边界提示词、URL 解码后的相对链接，并自动跳过行内代码链接与 `[Title](URL)` 等占位链接。
+- **上下文预算（`MCP_BLOATED_TOOL_SCHEMA`、`MCP_SERVER_TOKEN_BLOAT`）**：估算中英文常驻目录 token，告警单工具膨胀（`> 800` tokens）与单服务膨胀（`> 8,000` tokens），并将超出 `--max-catalog-tokens` / `max_catalog_tokens` 设为 `ERROR`。
 - **目录过滤与安全遍历**：默认跳过 `tests/`、`test/`、`__tests__/`、`snapshots/` 与 `__snapshots__/`；不跟随符号链接（`followlinks=False`）；单文件上限 2 MiB；完整保留 `.claude/skills/`、`.agents/skills/`、`.cursor/skills/` 等点号目录路径。
 
 ---
@@ -166,6 +184,7 @@ collision_threshold:
   moderate_jaccard: 0.35
   high_jaccard: 0.55
 cross_server_collisions: false
+max_catalog_tokens: 12000
 ```
 
 未知配置字段与非法阈值（`moderate > high`）会立即报错退出。默认按服务端/包根目录限定触发词冲突与重名工具检测范围，避免多服务 monorepo 与 `examples/` 目录产生跨服务误报。如需全局跨服务检测，可显式传入 `--cross-server-collisions`。
@@ -200,7 +219,7 @@ mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
 
 ---
 
-## GitHub Action 与 `pre-commit` 接入
+## 集成方式：GitHub Action、`pre-commit` 与官方 Agent Skill
 
 ### GitHub Action（`action.yml`）
 
@@ -242,6 +261,10 @@ repos:
       - id: mcp-skill-gate
 ```
 
+### 官方 Agent Skill
+
+仓库内置符合 `agentskills.io` 规范的官方技能 [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skill-gate/SKILL.md)，可让 Claude Code、Codex 与 Cursor 直接自动运行 `mcp-skill-gate lint`、`--installed`、`rules`、`eval` 与 `diff`。
+
 ---
 
 ## 外部开源仓库实测结果
@@ -259,19 +282,18 @@ repos:
 ## 路线图
 
 ### `v0.1.0` 与 `Unreleased` 已上线
-- Layer 0 静态检查（`SKILL.md`、Python / TS / JS / JSON MCP 工具 schema、`server.json`、ASCII + CJK 双字 Jaccard/TF-IDF 触发冲突检测）
+- Layer 0 静态检查（`SKILL.md`、Python / TS / JS / JSON MCP 工具 schema、`server.json`、`mcpServers` 配置、ASCII + CJK 双字 Jaccard/TF-IDF 触发冲突检测）
+- 静态安全扫描（隐藏 Unicode、工具投毒、跨工具劫持、凭据外泄、`curl | sh`、过宽 `allowed-tools`、明文密钥、未锁定 `npx`/`uvx`）
+- 上下文 Token 占用榜单与 `--max-catalog-tokens` / `max_catalog_tokens` 预算门禁
+- `mcp-skill-gate lint --installed` 本机体检、默认 `.` 路径、`mcp-skill-gate rules` 命令、[`docs/RULES.md`](docs/RULES.md) 与官方技能 [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skill-gate/SKILL.md)
 - `.mcp-skill-gate.yaml` 配置、`mcp-skill-gate init`、基线抑制与 `.pre-commit-hooks.yaml`
-- 无 Pydantic 的轻量 YAML 评测套件加载与校验器（`spec.py`）
-- 追加写入式 JSONL 磁带录制与回放器（`cassette.py`），支持规范化 JSON SHA-256 指纹与 `catalog_sha` 漂移检测
-- 确定性 `OfflineHeuristicBackend`、`CassetteBackend` 与零依赖 OpenAI / Anthropic HTTP 录制后端（含参考定价估算）
-- 基线与候选报告回归对比门禁（`diff.py`），支持 `--fail-on-regression` 与 `--max-cost-delta-pct`
-- 报告器：`terminal`、`json`、`pr-comment`、`junit`、`sarif`（含 `partialFingerprints`）、`html`（明暗主题、内联 SVG、零 JS / 零 CDN）
+- 无 Pydantic 的 YAML 评测套件加载器（`spec.py`）、带 `catalog_sha` 漂移检测的 JSONL 磁带（`cassette.py`）、OpenAI / Anthropic HTTP 录制后端（含参考定价估算）与回归对比门禁（`diff.py`）
+- 报告器：`terminal`、`json`、`pr-comment`、`junit`、`sarif`（含 `partialFingerprints` 与 `helpUri`）、`html`（明暗主题、内联 SVG、零 JS / 零 CDN）
 - 加固版复合 `action.yml`、包内嵌演示固件、多系统多 Python 版本 CI 矩阵及 PyPI Trusted Publishing 发版工作流
 
 ### `v0.2.0` 计划中
 - 实时 MCP stdio/HTTP `RunnerBackend` 与 schema 内省适配器（免手写解析器即可覆盖 Go / Rust / Java MCP 服务）
-- MCP 工具投毒 / Prompt 注入静态安全规则与上下文 token 占用榜单
-- `mcp-skill-gate lint --installed`（本机 Claude Code / Codex / Cursor / `.mcp.json` 一键体检）与 `rules` 规则手册命令
+- `mcp-skill-gate lint --fix` 安全自动修复（名称规范化、移除 `outputSchema: null`、补齐零参数 `additionalProperties: false`）
 - 可选依赖（`[embeddings]`）的向量语义冲突评分
 
 ---

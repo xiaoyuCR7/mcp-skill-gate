@@ -19,6 +19,7 @@ from mcp_skill_gate.evaluator import (
     RunnerBackend,
     evaluate_suite,
 )
+from mcp_skill_gate.installed import run_installed_audit
 from mcp_skill_gate.live_backends import (
     DEFAULT_ANTHROPIC_BASE_URL,
     DEFAULT_ANTHROPIC_MODEL,
@@ -48,10 +49,18 @@ from mcp_skill_gate.reporters import (
     format_sarif,
     format_terminal,
 )
+from mcp_skill_gate.rules import (
+    get_rule,
+    list_rules,
+    render_rules_markdown,
+    render_rules_terminal,
+    rule_help_uri,
+)
 from mcp_skill_gate.runner import run_layer0_audit
 from mcp_skill_gate.spec import SpecValidationError, load_eval_suite
 
 _FORMAT_CHOICES = ("terminal", "json", "sarif", "html", "junit", "pr-comment")
+_RULE_CATEGORIES = ("skill", "mcp", "conflict", "security", "budget")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -73,9 +82,30 @@ def build_parser() -> argparse.ArgumentParser:
     # lint
     lint_parser = subparsers.add_parser(
         "lint",
-        help="Run Layer 0 static checks on a directory or file.",
+        help="Run Layer 0 static, security, and token-budget checks on a path or installed agents.",
     )
-    lint_parser.add_argument("path", help="Path to SKILL.md, MCP tool file, or directory.")
+    lint_parser.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Path to SKILL.md, MCP tool file, or directory (default: .).",
+    )
+    lint_parser.add_argument(
+        "--installed",
+        action="store_true",
+        help="Audit locally installed Claude/Codex/Cursor skills and MCP client configs.",
+    )
+    lint_parser.add_argument(
+        "--home",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    lint_parser.add_argument(
+        "--max-catalog-tokens",
+        type=int,
+        default=None,
+        help="Fail with ERROR when estimated total catalog tokens exceed this budget.",
+    )
     lint_parser.add_argument(
         "--config",
         help="Path to .mcp-skill-gate.yaml config file (auto-discovered at scan root if omitted).",
@@ -106,6 +136,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit non-zero when findings reach this severity (default: error).",
     )
     lint_parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output.")
+
+    # rules
+    rules_parser = subparsers.add_parser(
+        "rules",
+        help="List and inspect built-in lint, security, collision, and token-budget rules.",
+    )
+    rules_parser.add_argument(
+        "--category",
+        choices=_RULE_CATEGORIES,
+        default=None,
+        help="Filter rules by category.",
+    )
+    rules_parser.add_argument(
+        "--format",
+        choices=("terminal", "json", "markdown"),
+        default="terminal",
+        help="Output format (default: terminal).",
+    )
+    rules_parser.add_argument(
+        "--rule",
+        default=None,
+        help="Inspect a single rule by exact rule ID.",
+    )
+    rules_parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output.")
 
     # eval
     eval_parser = subparsers.add_parser(
@@ -309,6 +363,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"mcp-skill-gate {__version__}")
         return 0
 
+    if args.command == "rules":
+        if args.rule:
+            rule = get_rule(args.rule.strip().upper())
+            if rule is None:
+                print(f"Error: Unknown rule ID '{args.rule}'.", file=sys.stderr)
+                return 2
+            selected = [rule]
+        else:
+            selected = list_rules(category=args.category)
+
+        if args.format == "json":
+            payload = [
+                {
+                    "rule_id": r.rule_id,
+                    "default_severity": r.default_severity.value,
+                    "category": r.category,
+                    "title": r.title,
+                    "description": r.description,
+                    "fix": r.fix,
+                    "spec_ref": r.spec_ref,
+                    "help_uri": rule_help_uri(r.rule_id),
+                }
+                for r in selected
+            ]
+            print(json.dumps(payload, indent=2))
+        elif args.format == "markdown":
+            print(render_rules_markdown(selected))
+        else:
+            use_color = (not args.no_color) and sys.stdout.isatty()
+            print(render_rules_terminal(selected, color=use_color))
+        return 0
+
     if args.command == "init":
         out_path = Path(args.output)
         if out_path.exists() and not args.force:
@@ -355,12 +441,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "lint":
         try:
-            report = run_layer0_audit(
-                args.path,
-                config_path=args.config,
-                baseline_path=args.baseline,
-                cross_server_collisions=args.cross_server_collisions,
-            )
+            if args.installed:
+                home_path = Path(args.home) if args.home else None
+                report = run_installed_audit(
+                    home=home_path,
+                    config_path=args.config,
+                    baseline_path=args.baseline,
+                    cross_server_collisions=args.cross_server_collisions,
+                    max_catalog_tokens=args.max_catalog_tokens,
+                )
+            else:
+                report = run_layer0_audit(
+                    args.path,
+                    config_path=args.config,
+                    baseline_path=args.baseline,
+                    cross_server_collisions=args.cross_server_collisions,
+                    max_catalog_tokens=args.max_catalog_tokens,
+                )
             if args.write_baseline:
                 write_baseline(args.write_baseline, report)
             fmt = "json" if args.json else ("sarif" if args.sarif else args.format)

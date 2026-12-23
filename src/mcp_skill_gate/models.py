@@ -156,6 +156,7 @@ class Report:
     collisions: list[Collision] = field(default_factory=list)
     duration_ms: float = 0.0
     suppressed_count: int = 0
+    token_budget: dict[str, Any] = field(default_factory=dict)
 
     @property
     def error_count(self) -> int:
@@ -190,10 +191,14 @@ class Report:
         }
         if self.suppressed_count > 0:
             payload["suppressed"] = self.suppressed_count
+        if self.token_budget:
+            payload["estimated_catalog_tokens"] = int(
+                self.token_budget.get("total_catalog_tokens", 0)
+            )
         return payload
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "tool": "mcp-skill-gate",
             "version": __version__,
             "layer": 0,
@@ -204,3 +209,6 @@ class Report:
             "collisions": [col.to_dict() for col in self.collisions],
             "findings": [finding.to_dict() for finding in self.findings],
         }
+        if self.token_budget:
+            payload["token_budget"] = self.token_budget
+        return payload

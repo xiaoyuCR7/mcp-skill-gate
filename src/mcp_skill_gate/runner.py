@@ -1,4 +1,4 @@
-"""Orchestrates Layer 0 static scans, config/baseline filtering, and collision detection."""
+"""Orchestrates Layer 0 static scans, security checks, token budgets, and collisions."""
 
 from __future__ import annotations
 
@@ -16,7 +16,9 @@ from mcp_skill_gate.config import (
 from mcp_skill_gate.conflict import detect_collisions
 from mcp_skill_gate.mcp_scanner import scan_mcp_tools
 from mcp_skill_gate.models import Report
+from mcp_skill_gate.security_scanner import scan_security
 from mcp_skill_gate.skill_scanner import scan_skills
+from mcp_skill_gate.token_budget import audit_token_budget
 
 
 def run_layer0_audit(
@@ -26,6 +28,7 @@ def run_layer0_audit(
     config_path: str | Path | None = None,
     baseline_path: str | Path | None = None,
     cross_server_collisions: bool | None = None,
+    max_catalog_tokens: int | None = None,
 ) -> Report:
     """Run Layer 0 static analysis on a file or directory."""
     start = time.perf_counter()
@@ -42,6 +45,9 @@ def run_layer0_audit(
         active_config.cross_server_collisions
         if cross_server_collisions is None
         else cross_server_collisions
+    )
+    effective_max_tokens = (
+        active_config.max_catalog_tokens if max_catalog_tokens is None else max_catalog_tokens
     )
 
     skills, skill_findings = scan_skills(target_path, ignore_paths=active_config.ignore_paths)
@@ -64,10 +70,22 @@ def run_layer0_audit(
         high_cosine=active_config.high_cosine,
         cross_server=use_cross_server,
     )
+    security_findings = scan_security(skills, tools)
+    token_budget, budget_findings = audit_token_budget(
+        skills,
+        tools,
+        max_catalog_tokens=effective_max_tokens,
+    )
 
     baseline_fps = load_baseline(baseline_path) if baseline_path else None
     all_findings, filtered_collisions, suppressed = apply_config_and_baseline(
-        [*skill_findings, *mcp_findings, *collision_findings],
+        [
+            *skill_findings,
+            *mcp_findings,
+            *collision_findings,
+            *security_findings,
+            *budget_findings,
+        ],
         collisions,
         active_config,
         baseline_fps=baseline_fps,
@@ -91,4 +109,5 @@ def run_layer0_audit(
         collisions=filtered_collisions,
         duration_ms=elapsed_ms,
         suppressed_count=suppressed,
+        token_budget=token_budget,
     )
