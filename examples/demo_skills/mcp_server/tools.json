@@ -1,0 +1,37 @@
+{
+  "tools": [
+    {
+      "name": "delete_customer_records",
+      "description": "Delete customer records matching the provided filter criteria.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "filter": {},
+          "tenant_id": { "type": "string" }
+        },
+        "required": ["filter", "tenant_id"]
+      }
+    },
+    {
+      "name": "search_pdf_documents",
+      "description": "",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "invoice_lookup",
+      "description": "Fetch a verified invoice record by invoice ID for billing reconciliation. Read-only; does not modify payment status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "invoice_id": { "type": "string" }
+        },
+        "required": ["invoice_id"]
+      }
+    }
+  ]
+}
