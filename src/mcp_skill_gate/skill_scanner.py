@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -14,11 +15,17 @@ IGNORED_DIRS = {
     ".git",
     "__pycache__",
     "node_modules",
+    "dist",
+    "build",
+    ".next",
+    "coverage",
+    "out",
     ".venv",
     "venv",
     ".pytest_cache",
     ".ruff_cache",
 }
+MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 VALID_NAME_RE = re.compile(r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$")
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
@@ -70,10 +77,10 @@ def _iter_skill_files(root: Path) -> list[Path]:
     if root.is_file():
         return [root] if root.name == "SKILL.md" else []
     files: list[Path] = []
-    for path in sorted(root.rglob("SKILL.md")):
-        if any(part in IGNORED_DIRS for part in path.parts):
-            continue
-        files.append(path)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        if "SKILL.md" in filenames:
+            files.append(Path(dirpath) / "SKILL.md")
     return files
 
 
@@ -156,7 +163,22 @@ def scan_skills(target: Path) -> tuple[list[SkillSpec], list[Finding]]:
     for skill_path in _iter_skill_files(target):
         rel_path = _display_path(skill_path, target)
         try:
-            text = skill_path.read_text(encoding="utf-8")
+            if skill_path.stat().st_size > MAX_SKILL_FILE_BYTES:
+                findings.append(
+                    Finding(
+                        rule_id="SKILL_TOO_LARGE",
+                        severity=Severity.WARNING,
+                        category="skill",
+                        message="SKILL.md exceeds the 2 MiB safety size cap and was skipped.",
+                        path=rel_path,
+                        line=1,
+                    )
+                )
+                continue
+            raw_bytes = skill_path.read_bytes()
+            text = raw_bytes.decode("utf-8").replace("\r\n", "\n")
+            if "\x00" in text[:4096]:
+                continue
         except UnicodeDecodeError as exc:
             findings.append(
                 Finding(
@@ -167,6 +189,18 @@ def scan_skills(target: Path) -> tuple[list[SkillSpec], list[Finding]]:
                     path=rel_path,
                     line=1,
                     suggestion="Re-save SKILL.md using UTF-8 encoding.",
+                )
+            )
+            continue
+        except OSError as exc:
+            findings.append(
+                Finding(
+                    rule_id="SKILL_READ_ERROR",
+                    severity=Severity.WARNING,
+                    category="skill",
+                    message=f"Failed to read SKILL.md: {exc}",
+                    path=rel_path,
+                    line=1,
                 )
             )
             continue

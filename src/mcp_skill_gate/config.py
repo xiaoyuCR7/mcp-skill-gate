@@ -77,6 +77,8 @@ def load_config(path: str | Path) -> GateConfig:
     try:
         raw_text = cfg_path.read_text(encoding="utf-8")
         data = yaml.safe_load(raw_text)
+    except (UnicodeDecodeError, OSError) as exc:
+        raise ConfigError(f"Cannot read config {cfg_path}: {exc}") from exc
     except yaml.YAMLError as exc:
         raise ConfigError(f"Invalid YAML in config {cfg_path}: {exc}") from exc
 
@@ -193,7 +195,9 @@ def resolve_server_scope(rel_path: str, root: Path, *, kind: str = "tool") -> st
 
     # When scanning standalone scripts inside multi-server container dirs (e.g. examples/),
     # treat each Python server file as its own scope unless a package marker unified it.
-    if kind == "tool" and normalized.endswith(".py"):
+    if kind == "tool" and normalized.endswith(
+        (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+    ):
         root_name = root_resolved.name.lower()
         if root_name in MULTI_SERVER_CONTAINER_DIRS or any(
             p.lower() in MULTI_SERVER_CONTAINER_DIRS for p in parts[:-1]
@@ -259,6 +263,8 @@ def load_baseline(path: str | Path) -> set[str]:
         raise FileNotFoundError(f"Baseline file does not exist: {bl_path}")
     try:
         data = json.loads(bl_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, OSError) as exc:
+        raise ConfigError(f"Cannot read baseline {bl_path}: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise ConfigError(f"Invalid JSON in baseline {bl_path}: {exc}") from exc
     if not isinstance(data, dict):
@@ -316,3 +322,29 @@ def apply_config_and_baseline(
     ]
 
     return filtered_findings, filtered_collisions, suppressed
+
+
+STARTER_CONFIG_TEMPLATE = """# mcp-skill-gate configuration
+# Docs: https://github.com/xiaoyuCR7/mcp-skill-gate
+
+# Rule IDs to silence across the repository (optional).
+ignore_rules: []
+  # - SKILL_MISSING_BOUNDARIES
+  # - MCP_SHORT_DESCRIPTION
+
+# Relative glob patterns to skip when auditing (optional).
+ignore_paths: []
+  # - "examples/**"
+  # - "fixtures/**"
+
+# Override default severity per rule: error | warning | info (optional).
+severity_overrides: {}
+  # MCP_INVALID_NAME: info
+
+# Trigger collision similarity threshold (0.0 - 1.0).
+# Can also be a mapping with moderate_jaccard, high_jaccard, moderate_cosine, high_cosine.
+collision_threshold: 0.28
+
+# Set true to flag collisions/duplicates across separate package/server roots.
+cross_server_collisions: false
+"""

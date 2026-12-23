@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 from collections import Counter
 from pathlib import Path
@@ -11,16 +12,23 @@ from typing import Any
 
 from mcp_skill_gate.config import resolve_server_scope
 from mcp_skill_gate.models import Finding, Severity, ToolSpec
+from mcp_skill_gate.ts_mcp_scanner import scan_ts_js_mcp_files
 
 IGNORED_DIRS = {
     ".git",
     "__pycache__",
     "node_modules",
+    "dist",
+    "build",
+    ".next",
+    "coverage",
+    "out",
     ".venv",
     "venv",
     ".pytest_cache",
     ".ruff_cache",
 }
+MAX_SOURCE_BYTES = 2 * 1024 * 1024  # 2 MiB
 VALID_TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$")
 REVERSE_DNS_SERVER_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+/[a-zA-Z0-9._-]+$")
 PY_TYPE_TOKEN_RE = re.compile(r"\b(str|int|float|bool|list|List|dict|Dict|Any|None)\b")
@@ -80,11 +88,29 @@ def _iter_files(root: Path, suffix: str) -> list[Path]:
     if root.is_file():
         return [root] if root.suffix == suffix else []
     files: list[Path] = []
-    for path in sorted(root.rglob(f"*{suffix}")):
-        if any(part in IGNORED_DIRS for part in path.parts):
-            continue
-        files.append(path)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        base = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname.endswith(suffix):
+                files.append(base / fname)
     return files
+
+
+def _read_text_safe(path: Path) -> tuple[str | None, str | None]:
+    """Read a UTF-8 text file safely with size cap and binary skip."""
+    try:
+        if path.stat().st_size > MAX_SOURCE_BYTES:
+            return None, "too_large"
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        return None, f"os_error: {exc}"
+    if b"\x00" in raw_bytes[:4096]:
+        return None, "binary"
+    try:
+        return raw_bytes.decode("utf-8"), None
+    except UnicodeDecodeError as exc:
+        return None, f"encoding: {exc}"
 
 
 def _looks_like_tool_dict(obj: Any) -> bool:
@@ -436,18 +462,18 @@ def scan_mcp_tools(
         ):
             continue
         rel_path = _display_path(json_path, target)
-        try:
-            raw = json_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError as exc:
-            findings.append(
-                Finding(
-                    rule_id="MCP_ENCODING",
-                    severity=Severity.ERROR,
-                    category="mcp",
-                    message=f"JSON file is not valid UTF-8: {exc}",
-                    path=rel_path,
+        raw, read_err = _read_text_safe(json_path)
+        if read_err is not None:
+            if read_err.startswith("encoding:"):
+                findings.append(
+                    Finding(
+                        rule_id="MCP_ENCODING",
+                        severity=Severity.ERROR,
+                        category="mcp",
+                        message=f"JSON file is not valid UTF-8: {read_err[10:]}",
+                        path=rel_path,
+                    )
                 )
-            )
             continue
         try:
             data = json.loads(raw)
@@ -545,18 +571,18 @@ def scan_mcp_tools(
         ):
             continue
         rel_path = _display_path(py_path, target)
-        try:
-            raw = py_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError as exc:
-            findings.append(
-                Finding(
-                    rule_id="MCP_ENCODING",
-                    severity=Severity.ERROR,
-                    category="mcp",
-                    message=f"Python file is not valid UTF-8: {exc}",
-                    path=rel_path,
+        raw, read_err = _read_text_safe(py_path)
+        if read_err is not None:
+            if read_err.startswith("encoding:"):
+                findings.append(
+                    Finding(
+                        rule_id="MCP_ENCODING",
+                        severity=Severity.ERROR,
+                        category="mcp",
+                        message=f"Python file is not valid UTF-8: {read_err[10:]}",
+                        path=rel_path,
+                    )
                 )
-            )
             continue
         if DEPRECATED_SSE_RE.search(raw):
             findings.append(
@@ -579,6 +605,10 @@ def scan_mcp_tools(
         except SyntaxError:
             continue
         tools.extend(_python_tools_from_ast(tree, rel_path))
+
+    ts_tools, ts_findings = scan_ts_js_mcp_files(target)
+    tools.extend(ts_tools)
+    findings.extend(ts_findings)
 
     seen_names: dict[tuple[str, str], str] = {}
     prefix_counts: Counter[tuple[str, str]] = Counter()

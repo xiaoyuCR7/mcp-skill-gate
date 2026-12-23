@@ -10,7 +10,7 @@ from pathlib import Path
 
 from mcp_skill_gate import __version__
 from mcp_skill_gate.cassette import Cassette, CassetteError
-from mcp_skill_gate.config import ConfigError, write_baseline
+from mcp_skill_gate.config import STARTER_CONFIG_TEMPLATE, ConfigError, write_baseline
 from mcp_skill_gate.demo import run_full_demo
 from mcp_skill_gate.diff import diff_report_files
 from mcp_skill_gate.evaluator import (
@@ -190,6 +190,22 @@ def build_parser() -> argparse.ArgumentParser:
     demo_parser.add_argument("--html", help="Write a standalone HTML report to this path.")
     demo_parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output.")
 
+    # init
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Scaffold a starter .mcp-skill-gate.yaml configuration file.",
+    )
+    init_parser.add_argument(
+        "--output",
+        default=".mcp-skill-gate.yaml",
+        help="Destination path for the starter config (default: .mcp-skill-gate.yaml).",
+    )
+    init_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite the destination file if it already exists.",
+    )
+
     # version
     subparsers.add_parser("version", help="Print the installed mcp-skill-gate version.")
 
@@ -271,6 +287,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"mcp-skill-gate {__version__}")
         return 0
 
+    if args.command == "init":
+        out_path = Path(args.output)
+        if out_path.exists() and not args.force:
+            print(
+                f"Error: {out_path} already exists. Pass --force to overwrite.",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(STARTER_CONFIG_TEMPLATE, encoding="utf-8")
+        except OSError as exc:
+            print(f"Error: Failed to write config {out_path}: {exc}", file=sys.stderr)
+            return 2
+        print(f"Created starter config: {out_path}")
+        return 0
+
     if args.command == "demo":
         try:
             bundle = run_full_demo()
@@ -310,7 +343,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if args.write_baseline:
                 write_baseline(args.write_baseline, report)
-        except (FileNotFoundError, ConfigError) as exc:
+        except (FileNotFoundError, ConfigError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
@@ -330,7 +363,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cassette = Cassette(args.cassette, mode=args.mode)
                 backend = CassetteBackend(cassette, fallback=backend)
             report = evaluate_suite(suite, backend=backend)
-        except (FileNotFoundError, SpecValidationError, CassetteError, LiveBackendError) as exc:
+        except (
+            FileNotFoundError,
+            SpecValidationError,
+            CassetteError,
+            LiveBackendError,
+            OSError,
+        ) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
@@ -347,7 +386,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.candidate,
                 max_cost_delta_pct=args.max_cost_delta_pct,
             )
-        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
