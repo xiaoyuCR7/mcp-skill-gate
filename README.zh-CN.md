@@ -6,7 +6,8 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
-[![Status: v0.1.0 Alpha](https://img.shields.io/badge/version-0.1.0-purple.svg)](CHANGELOG.md)
+[![Status: v0.1.0](https://img.shields.io/badge/version-0.1.0-purple.svg)](CHANGELOG.md)
+[![Runtime Deps: PyYAML Only](https://img.shields.io/badge/runtime-PyYAML%20only-green.svg)](pyproject.toml)
 
 在代码合入 `main` 之前捕获损坏的 `SKILL.md` frontmatter、缺少类型或缺少防护的 MCP 工具、成对的触发词冲突、静默的技能路由回归，以及异常的 token / 成本飙升——Layer 0 检查与确定性 JSONL 磁带回放全程**无需 API Key**。
 
@@ -56,8 +57,12 @@ mcp-skill-gate demo --no-color
 也可以分步单独运行：
 
 ```bash
-# 1. Layer 0 静态检查与触发词冲突检测
-mcp-skill-gate lint ./examples/demo_skills --format terminal
+# 0. 生成默认配置文件 .mcp-skill-gate.yaml（三行接入日常工作流）
+mcp-skill-gate init
+
+# 1. Layer 0 静态检查（Python + TS/JS MCP 工具 + SKILL.md）与基线锁定
+mcp-skill-gate lint . --write-baseline .mcp-skill-gate.baseline.json
+mcp-skill-gate lint . --baseline .mcp-skill-gate.baseline.json --fail-on error
 
 # 2. 录制并严格回放确定性 JSONL 磁带
 mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
@@ -230,3 +235,29 @@ mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
 ```bash
 python3 -m build
 ```
+
+---
+
+## `pre-commit` 接入
+
+在 `.pre-commit-config.yaml` 中加入：
+
+```yaml
+repos:
+  - repo: https://github.com/xiaoyuCR7/mcp-skill-gate
+    rev: main
+    hooks:
+      - id: mcp-skill-gate
+```
+
+---
+
+## 外部开源仓库实测结果
+
+| 仓库 | 语言 | 工具 / 技能数 | Findings | Collisions | 耗时 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `modelcontextprotocol/typescript-sdk`（全量） | TypeScript + `SKILL.md` | 123 tools / 7 skills | 95 | 20 | 515.2 ms |
+| `modelcontextprotocol/servers` `v2.9.0` | TypeScript + Python + `SKILL.md` | 73 tools（54 TS, 19 Py）/ 11 skills | 69 | 36 | 248.5 ms |
+| `modelcontextprotocol/python-sdk`（`examples/`） | Python | 119 tools | 76 | 55 | 120.7 ms |
+| `PrefectHQ/fastmcp`（`examples/`） | Python + `SKILL.md` | 162 tools / 2 skills | 45 | 26 | 115.6 ms |
+| `anthropics/skills` | `SKILL.md` | 20 skills | 16 | 0 | 244.1 ms |

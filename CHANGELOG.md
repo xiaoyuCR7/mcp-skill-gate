@@ -38,3 +38,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Treated container directories (`examples/`, `snippets/`, `demos/`) with a shared `pyproject.toml` as multi-server containers so independent snippet scripts do not falsely collide with each other.
+- **Zero-dependency TypeScript / JavaScript MCP scanner** (`src/mcp_skill_gate/ts_mcp_scanner.py`): extracts `server.registerTool(...)`, `server.tool(...)`, and `ListToolsRequestSchema` handler tools with local `const` resolution, Zod `z.object(...)` schema parsing, string concatenation, annotations, `SSEServerTransport` deprecation warnings, and `package.json` server scoping while skipping `node_modules/`, `dist/`, `build/`, `.next/`, `coverage/`, `*.d.ts`, and `*.min.js`.
+- **Daily-driver onboarding**: added `mcp-skill-gate init` (safe overwrite check with `--force`) and `.pre-commit-hooks.yaml`.
+- **Defensive hardening**: safe symlink-free walking (`os.walk(followlinks=False)`), 2 MiB file size cap, binary null-byte skip, CRLF normalization, UTF-8/`OSError` clean CLI errors, deterministic report ordering, and non-dict JSON root guards in `diff`.
