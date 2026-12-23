@@ -16,13 +16,18 @@ STOPWORDS = {
     "an",
     "and",
     "are",
+    "array",
     "as",
     "at",
+    "basic",
     "be",
+    "boolean",
     "by",
     "can",
+    "demo",
     "do",
     "does",
+    "example",
     "for",
     "from",
     "get",
@@ -30,6 +35,7 @@ STOPWORDS = {
     "helps",
     "if",
     "in",
+    "integer",
     "into",
     "is",
     "it",
@@ -37,11 +43,17 @@ STOPWORDS = {
     "may",
     "no",
     "not",
+    "number",
+    "object",
     "of",
     "on",
-    "or",
     "only",
+    "or",
+    "return",
+    "returns",
+    "simple",
     "skill",
+    "string",
     "that",
     "the",
     "their",
@@ -52,6 +64,8 @@ STOPWORDS = {
     "used",
     "user",
     "using",
+    "value",
+    "values",
     "when",
     "with",
     "without",
@@ -106,6 +120,26 @@ def _cosine_similarity(vec_a: dict[str, float], vec_b: dict[str, float]) -> floa
     return dot / (norm_a * norm_b)
 
 
+def _scopes_compatible(
+    kind_a: str,
+    scope_a: str,
+    kind_b: str,
+    scope_b: str,
+    *,
+    cross_server: bool,
+) -> bool:
+    if cross_server:
+        return True
+    # Always compare skills against skills in the same root/package scope.
+    if kind_a == "skill" and kind_b == "skill":
+        return scope_a == scope_b or scope_a == "." or scope_b == "."
+    # Tools compare only within the same server/package scope.
+    if kind_a == "tool" and kind_b == "tool":
+        return scope_a == scope_b
+    # Skill-tool pairs compare when they share the same scope or sit at the repo root.
+    return scope_a == scope_b or scope_a == "." or scope_b == "."
+
+
 def detect_collisions(
     skills: list[SkillSpec],
     tools: list[ToolSpec],
@@ -114,30 +148,38 @@ def detect_collisions(
     high_jaccard: float = 0.45,
     moderate_cosine: float = 0.35,
     high_cosine: float = 0.55,
+    cross_server: bool = False,
 ) -> tuple[list[Collision], list[Finding]]:
-    """Detect pairwise trigger description collisions across skills and tools."""
-    entries: list[tuple[str, str, str, list[str]]] = []
+    """Detect pairwise trigger description collisions scoped by server/package root.
+
+    By default, tools belonging to different standalone servers (e.g. separate
+    packages or example scripts) are not compared against each other. Pass
+    `cross_server=True` to opt into monorepo-wide cross-server collision checks.
+    """
+    entries: list[tuple[str, str, str, str, list[str]]] = []
     for skill in skills:
         tokens = tokenize(f"{skill.name} {skill.description}")
-        entries.append(("skill", skill.name, skill.path, tokens))
+        entries.append(("skill", skill.name, skill.path, ".", tokens))
     for tool in tools:
         tokens = tokenize(f"{tool.name} {tool.description}")
-        entries.append(("tool", tool.name, tool.path, tokens))
+        entries.append(("tool", tool.name, tool.path, tool.scope or ".", tokens))
 
     if len(entries) < 2:
         return [], []
 
-    tfidf_vecs = _compute_tfidf_vectors([entry[3] for entry in entries])
+    tfidf_vecs = _compute_tfidf_vectors([entry[4] for entry in entries])
     collisions: list[Collision] = []
     findings: list[Finding] = []
 
     for i in range(len(entries)):
-        kind_a, name_a, path_a, tok_list_a = entries[i]
+        kind_a, name_a, path_a, scope_a, tok_list_a = entries[i]
         set_a = set(tok_list_a)
         for j in range(i + 1, len(entries)):
-            kind_b, name_b, path_b, tok_list_b = entries[j]
+            kind_b, name_b, path_b, scope_b, tok_list_b = entries[j]
             # Skip exact same name & path duplicates (handled by duplicate rules).
             if kind_a == kind_b and name_a == name_b and path_a == path_b:
+                continue
+            if not _scopes_compatible(kind_a, scope_a, kind_b, scope_b, cross_server=cross_server):
                 continue
             set_b = set(tok_list_b)
             shared = sorted(set_a & set_b)

@@ -92,6 +92,7 @@ class ToolSpec:
     annotations: dict[str, Any] = field(default_factory=dict)
     title: str | None = None
     output_schema: Any = None
+    scope: str = "."
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -106,6 +107,8 @@ class ToolSpec:
             payload["title"] = self.title
         if self.output_schema is not None:
             payload["has_output_schema"] = True
+        if self.scope != ".":
+            payload["scope"] = self.scope
         return payload
 
 
@@ -147,6 +150,7 @@ class Report:
     tools: list[ToolSpec] = field(default_factory=list)
     collisions: list[Collision] = field(default_factory=list)
     duration_ms: float = 0.0
+    suppressed_count: int = 0
 
     @property
     def error_count(self) -> int:
@@ -169,7 +173,7 @@ class Report:
         return self.error_count > 0
 
     def summary(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "skills_scanned": len(self.skills),
             "tools_scanned": len(self.tools),
             "findings_total": len(self.findings),
@@ -179,6 +183,9 @@ class Report:
             "collisions": len(self.collisions),
             "duration_ms": round(self.duration_ms, 2),
         }
+        if self.suppressed_count > 0:
+            payload["suppressed"] = self.suppressed_count
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         return {
