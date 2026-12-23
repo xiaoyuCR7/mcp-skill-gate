@@ -1,5 +1,7 @@
 # skill-eval-gate
 
+English | [简体中文](README.zh-CN.md)
+
 **Zero-config static lint, trigger-conflict detector, deterministic cassette replay, and regression diff gate for MCP Servers & `SKILL.md` Agent Skills.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -112,25 +114,6 @@ pdf-merge-positive       PASS     TP   pdf-editor           search_pdf_documents
 invoice-lookup-id        PASS     TP   —                    invoice_lookup               $ 0.000072
 distractor-weather       PASS     TN   —                    —                            $ 0.000054
 ```
-
----
-
-## Real-World Dogfood Result
-
-Verified against a fresh read-only clone of [`xiaoyuCR7/general-novel-skill`](https://github.com/xiaoyuCR7/general-novel-skill) at commit `47e8a1b` (v9.5.0):
-
-| Metric | Verified Result |
-| --- | ---: |
-| `SKILL.md` skills scanned | 1 |
-| MCP tools scanned (`mcp_server/server.py`) | 29 |
-| Total findings | 16 (4 errors, 10 warnings, 2 info) |
-| Trigger collisions detected | 8 (4 high-overlap `error`, 4 moderate `warning`) |
-| Wall-clock scan duration | **36.56 ms** |
-
-Notable real findings surfaced automatically:
-- 4 high-overlap tool-tool trigger collisions (`error`): `novel_style_fingerprint` <-> `novel_style_library` (Jaccard `0.50`, TF-IDF `0.46`), plus the `novel_context_manager` / `novel_editorial_manager` / `novel_timeline_manager` triad (Jaccard `0.50`, TF-IDF `0.42`).
-- 6 `MCP_SHORT_DESCRIPTION` warnings (descriptions under 20 chars) and 1 `MCP_PREFIX_CROWDING` info (`29` tools sharing `novel_*`).
-- 1 `SKILL_MISSING_BOUNDARIES` info on the root `SKILL.md`.
 
 ---
 
