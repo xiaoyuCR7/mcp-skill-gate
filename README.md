@@ -135,7 +135,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: xiaoyuCR7/mcp-skill-gate@v0.1.0
+      - uses: xiaoyuCR7/mcp-skill-gate@main  # pin to @v0.1.0 once the release tag is published
         with:
           command: lint
           target: .
@@ -256,10 +256,12 @@ repos:
 
 ## Verified External OSS Scans
 
+**Current Core & Language Scope:** Static lint, trigger-collision detection, and baseline CI gating run with zero API keys across **Python MCP**, **TypeScript/JavaScript MCP**, and **`SKILL.md`**. Go/Rust scanners and live stdio/HTTP MCP server adapters are planned.
+
 | Repository | Languages | Tools / Skills | Findings | Collisions | Runtime |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `modelcontextprotocol/typescript-sdk` (full) | TypeScript + `SKILL.md` | 123 tools / 7 skills | 95 | 20 | 515.2 ms |
-| `modelcontextprotocol/servers` `v2.9.0` | TypeScript + Python + `SKILL.md` | 73 tools (54 TS, 19 Py) / 11 skills | 69 | 36 | 248.5 ms |
-| `modelcontextprotocol/python-sdk` (`examples/`) | Python | 119 tools | 76 | 55 | 120.7 ms |
-| `PrefectHQ/fastmcp` (`examples/`) | Python + `SKILL.md` | 162 tools / 2 skills | 45 | 26 | 115.6 ms |
-| `anthropics/skills` | `SKILL.md` | 20 skills | 16 | 0 | 244.1 ms |
+| `modelcontextprotocol/typescript-sdk` (full) | TypeScript + `SKILL.md` | 123 tools / 7 skills | 95 | 20 | 421.3 ms |
+| `modelcontextprotocol/servers` `v2.9.0` | TypeScript + Python + `SKILL.md` | 73 tools (54 TS, 19 Py) / 11 skills | 67 | 34 | 198.5 ms |
+| `modelcontextprotocol/python-sdk` (`examples/`) | Python | 119 tools | 77 | 56 | 100.0 ms |
+| `PrefectHQ/fastmcp` (`examples/`) | Python + `SKILL.md` | 162 tools / 2 skills | 40 | 26 | 103.0 ms |
+| `anthropics/skills` | `SKILL.md` | 20 skills | 16 | 0 | 205.1 ms |

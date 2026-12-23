@@ -135,7 +135,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: xiaoyuCR7/mcp-skill-gate@v0.1.0
+      - uses: xiaoyuCR7/mcp-skill-gate@main  # 发布 v0.1.0 tag 后可固定为 @v0.1.0
         with:
           command: lint
           target: .
@@ -253,10 +253,12 @@ repos:
 
 ## 外部开源仓库实测结果
 
+**当前核心定位与语言支持：** 以**静态检查 + 触发冲突检测 + 基线 CI 门禁**作为零 API Key 核心，当前支持 **Python MCP**、**TypeScript/JavaScript MCP** 与 **`SKILL.md`**；Go/Rust 扫描器与实时 stdio/HTTP MCP 适配器仍在规划中。
+
 | 仓库 | 语言 | 工具 / 技能数 | Findings | Collisions | 耗时 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `modelcontextprotocol/typescript-sdk`（全量） | TypeScript + `SKILL.md` | 123 tools / 7 skills | 95 | 20 | 515.2 ms |
-| `modelcontextprotocol/servers` `v2.9.0` | TypeScript + Python + `SKILL.md` | 73 tools（54 TS, 19 Py）/ 11 skills | 69 | 36 | 248.5 ms |
-| `modelcontextprotocol/python-sdk`（`examples/`） | Python | 119 tools | 76 | 55 | 120.7 ms |
-| `PrefectHQ/fastmcp`（`examples/`） | Python + `SKILL.md` | 162 tools / 2 skills | 45 | 26 | 115.6 ms |
-| `anthropics/skills` | `SKILL.md` | 20 skills | 16 | 0 | 244.1 ms |
+| `modelcontextprotocol/typescript-sdk`（全量） | TypeScript + `SKILL.md` | 123 tools / 7 skills | 95 | 20 | 421.3 ms |
+| `modelcontextprotocol/servers` `v2.9.0` | TypeScript + Python + `SKILL.md` | 73 tools（54 TS, 19 Py）/ 11 skills | 67 | 34 | 198.5 ms |
+| `modelcontextprotocol/python-sdk`（`examples/`） | Python | 119 tools | 77 | 56 | 100.0 ms |
+| `PrefectHQ/fastmcp`（`examples/`） | Python + `SKILL.md` | 162 tools / 2 skills | 40 | 26 | 103.0 ms |
+| `anthropics/skills` | `SKILL.md` | 20 skills | 16 | 0 | 205.1 ms |
