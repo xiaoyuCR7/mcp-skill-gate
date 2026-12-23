@@ -1,0 +1,8 @@
+- id: mcp-skill-gate
+  name: mcp-skill-gate lint
+  description: Static lint and trigger-conflict gate for MCP Servers and SKILL.md Agent Skills.
+  entry: mcp-skill-gate lint .
+  language: python
+  pass_filenames: false
+  always_run: true
+  types_or: [markdown, python, json, ts, tsx, javascript]

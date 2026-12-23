@@ -69,6 +69,15 @@ def run_layer0_audit(
         baseline_fps=baseline_fps,
     )
 
+    skills.sort(key=lambda s: (s.path, s.name))
+    tools.sort(key=lambda t: (t.path, t.line or 0, t.name))
+    all_findings.sort(
+        key=lambda f: (f.path, f.line or 0, f.severity.value, f.rule_id, f.target or "", f.message)
+    )
+    filtered_collisions.sort(
+        key=lambda c: (c.left_path, c.right_path, c.left_name, c.right_name)
+    )
+
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     return Report(
         target=target_path.as_posix(),
