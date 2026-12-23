@@ -1,0 +1,345 @@
+"""Baseline vs candidate regression diff gate for eval and lint reports."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(slots=True)
+class RoutingChange:
+    """Skill or tool routing change between baseline and candidate."""
+
+    case_id: str
+    field: str
+    baseline: Any
+    candidate: Any
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "field": self.field,
+            "baseline": self.baseline,
+            "candidate": self.candidate,
+        }
+
+
+@dataclass(slots=True)
+class ArgMutation:
+    """Tool argument mutation between baseline and candidate."""
+
+    case_id: str
+    tool: str
+    baseline_args: dict[str, Any]
+    candidate_args: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "tool": self.tool,
+            "baseline_args": self.baseline_args,
+            "candidate_args": self.candidate_args,
+        }
+
+
+@dataclass(slots=True)
+class DiffReport:
+    """Structured regression diff verdict comparing baseline vs candidate."""
+
+    kind: str  # "eval" or "lint"
+    baseline_label: str
+    candidate_label: str
+    verdict: str  # "PASS" or "REGRESSION"
+    reasons: list[str] = field(default_factory=list)
+    new_failures: list[str] = field(default_factory=list)
+    new_passes: list[str] = field(default_factory=list)
+    routing_changes: list[RoutingChange] = field(default_factory=list)
+    arg_mutations: list[ArgMutation] = field(default_factory=list)
+    deltas: dict[str, Any] = field(default_factory=dict)
+    max_cost_delta_pct: float | None = None
+
+    def should_fail(self, *, fail_on_regression: bool = True) -> bool:
+        return fail_on_regression and self.verdict == "REGRESSION"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tool": "skill-eval-gate",
+            "version": "0.1.0",
+            "kind": f"diff-{self.kind}",
+            "baseline": self.baseline_label,
+            "candidate": self.candidate_label,
+            "verdict": self.verdict,
+            "reasons": list(self.reasons),
+            "new_failures": list(self.new_failures),
+            "new_passes": list(self.new_passes),
+            "routing_changes": [rc.to_dict() for rc in self.routing_changes],
+            "arg_mutations": [am.to_dict() for am in self.arg_mutations],
+            "deltas": dict(self.deltas),
+            "max_cost_delta_pct": self.max_cost_delta_pct,
+        }
+
+
+def _pct_delta(base: float, cand: float) -> float | None:
+    if base == 0:
+        return None if cand == 0 else 100.0
+    return ((cand - base) / base) * 100.0
+
+
+def _detect_report_kind(payload: dict[str, Any]) -> str:
+    if payload.get("kind") == "eval" or "cases" in payload:
+        return "eval"
+    if payload.get("layer") == 0 or "findings" in payload:
+        return "lint"
+    raise ValueError("Unsupported report format: expected eval ('cases') or lint ('findings').")
+
+
+def _tool_names(case_dict: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for item in case_dict.get("actual_tools", []):
+        if isinstance(item, dict) and "name" in item:
+            names.append(str(item["name"]))
+        elif isinstance(item, str):
+            names.append(item)
+    return names
+
+
+def _tool_args_map(case_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for item in case_dict.get("actual_tools", []):
+        if isinstance(item, dict) and "name" in item:
+            result[str(item["name"])] = dict(item.get("args") or {})
+    return result
+
+
+def diff_eval_reports(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    baseline_label: str = "baseline",
+    candidate_label: str = "candidate",
+    max_cost_delta_pct: float | None = None,
+) -> DiffReport:
+    """Compare two eval report dicts and detect regressions, routing drift, and cost deltas."""
+    base_cases = {c["id"]: c for c in baseline.get("cases", [])}
+    cand_cases = {c["id"]: c for c in candidate.get("cases", [])}
+
+    new_failures: list[str] = []
+    new_passes: list[str] = []
+    routing_changes: list[RoutingChange] = []
+    arg_mutations: list[ArgMutation] = []
+
+    for case_id in sorted(set(base_cases) & set(cand_cases)):
+        b = base_cases[case_id]
+        c = cand_cases[case_id]
+        b_pass = bool(b.get("passed", False))
+        c_pass = bool(c.get("passed", False))
+        if b_pass and not c_pass:
+            new_failures.append(case_id)
+        elif not b_pass and c_pass:
+            new_passes.append(case_id)
+
+        if b.get("actual_skill") != c.get("actual_skill"):
+            routing_changes.append(
+                RoutingChange(
+                    case_id=case_id,
+                    field="skill",
+                    baseline=b.get("actual_skill"),
+                    candidate=c.get("actual_skill"),
+                )
+            )
+        b_tools = _tool_names(b)
+        c_tools = _tool_names(c)
+        if b_tools != c_tools:
+            routing_changes.append(
+                RoutingChange(
+                    case_id=case_id,
+                    field="tools",
+                    baseline=b_tools,
+                    candidate=c_tools,
+                )
+            )
+
+        b_args = _tool_args_map(b)
+        c_args = _tool_args_map(c)
+        for tool_name in sorted(set(b_args) & set(c_args)):
+            if b_args[tool_name] != c_args[tool_name]:
+                arg_mutations.append(
+                    ArgMutation(
+                        case_id=case_id,
+                        tool=tool_name,
+                        baseline_args=b_args[tool_name],
+                        candidate_args=c_args[tool_name],
+                    )
+                )
+
+    b_sum = baseline.get("summary", {})
+    c_sum = candidate.get("summary", {})
+    b_steps = int(b_sum.get("total_steps", sum(c.get("steps", 0) for c in base_cases.values())))
+    c_steps = int(c_sum.get("total_steps", sum(c.get("steps", 0) for c in cand_cases.values())))
+    b_tokens = int(b_sum.get("total_tokens", sum(c.get("tokens", 0) for c in base_cases.values())))
+    c_tokens = int(c_sum.get("total_tokens", sum(c.get("tokens", 0) for c in cand_cases.values())))
+    b_cost = float(
+        b_sum.get("total_cost_usd", sum(c.get("cost_usd", 0.0) for c in base_cases.values()))
+    )
+    c_cost = float(
+        c_sum.get("total_cost_usd", sum(c.get("cost_usd", 0.0) for c in cand_cases.values()))
+    )
+
+    cost_pct = _pct_delta(b_cost, c_cost)
+    deltas = {
+        "steps": {"baseline": b_steps, "candidate": c_steps, "delta": c_steps - b_steps},
+        "tokens": {"baseline": b_tokens, "candidate": c_tokens, "delta": c_tokens - b_tokens},
+        "cost_usd": {
+            "baseline": round(b_cost, 6),
+            "candidate": round(c_cost, 6),
+            "delta": round(c_cost - b_cost, 6),
+            "delta_pct": round(cost_pct, 2) if cost_pct is not None else None,
+        },
+        "trigger_f1": {
+            "baseline": b_sum.get("trigger_f1"),
+            "candidate": c_sum.get("trigger_f1"),
+        },
+    }
+
+    reasons: list[str] = []
+    if new_failures:
+        reasons.append(f"{len(new_failures)} newly failing case(s): {', '.join(new_failures)}")
+    if (
+        max_cost_delta_pct is not None
+        and cost_pct is not None
+        and cost_pct > max_cost_delta_pct
+    ):
+        reasons.append(
+            f"Cost delta +{cost_pct:.1f}% exceeds max threshold +{max_cost_delta_pct:.1f}%"
+        )
+
+    verdict = "REGRESSION" if reasons else "PASS"
+    return DiffReport(
+        kind="eval",
+        baseline_label=baseline_label,
+        candidate_label=candidate_label,
+        verdict=verdict,
+        reasons=reasons,
+        new_failures=new_failures,
+        new_passes=new_passes,
+        routing_changes=routing_changes,
+        arg_mutations=arg_mutations,
+        deltas=deltas,
+        max_cost_delta_pct=max_cost_delta_pct,
+    )
+
+
+def _finding_key(item: dict[str, Any]) -> str:
+    return (
+        f"{item.get('severity')}:{item.get('rule_id')}"
+        f":{item.get('path')}:{item.get('target') or ''}"
+    )
+
+
+def diff_lint_reports(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    baseline_label: str = "baseline",
+    candidate_label: str = "candidate",
+) -> DiffReport:
+    """Compare two Layer 0 lint report dicts and detect new errors/collisions."""
+    base_findings = {_finding_key(f): f for f in baseline.get("findings", [])}
+    cand_findings = {_finding_key(f): f for f in candidate.get("findings", [])}
+
+    new_keys = sorted(set(cand_findings) - set(base_findings))
+    fixed_keys = sorted(set(base_findings) - set(cand_findings))
+    new_errors = [k for k in new_keys if cand_findings[k].get("severity") == "error"]
+
+    b_sum = baseline.get("summary", {})
+    c_sum = candidate.get("summary", {})
+    deltas = {
+        "errors": {
+            "baseline": int(b_sum.get("errors", 0)),
+            "candidate": int(c_sum.get("errors", 0)),
+            "delta": int(c_sum.get("errors", 0)) - int(b_sum.get("errors", 0)),
+        },
+        "warnings": {
+            "baseline": int(b_sum.get("warnings", 0)),
+            "candidate": int(c_sum.get("warnings", 0)),
+            "delta": int(c_sum.get("warnings", 0)) - int(b_sum.get("warnings", 0)),
+        },
+        "collisions": {
+            "baseline": int(b_sum.get("collisions", 0)),
+            "candidate": int(c_sum.get("collisions", 0)),
+            "delta": int(c_sum.get("collisions", 0)) - int(b_sum.get("collisions", 0)),
+        },
+    }
+
+    reasons: list[str] = []
+    if new_errors:
+        reasons.append(f"{len(new_errors)} newly introduced lint error(s)")
+
+    verdict = "REGRESSION" if reasons else "PASS"
+    return DiffReport(
+        kind="lint",
+        baseline_label=baseline_label,
+        candidate_label=candidate_label,
+        verdict=verdict,
+        reasons=reasons,
+        new_failures=new_errors,
+        new_passes=fixed_keys,
+        deltas=deltas,
+    )
+
+
+def diff_reports(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    baseline_label: str = "baseline",
+    candidate_label: str = "candidate",
+    max_cost_delta_pct: float | None = None,
+) -> DiffReport:
+    """Auto-detect eval vs lint report JSON and compute regression diff."""
+    b_kind = _detect_report_kind(baseline)
+    c_kind = _detect_report_kind(candidate)
+    if b_kind != c_kind:
+        raise ValueError(
+            f"Cannot diff mismatched report types: baseline is '{b_kind}', candidate is '{c_kind}'."
+        )
+    if b_kind == "eval":
+        return diff_eval_reports(
+            baseline,
+            candidate,
+            baseline_label=baseline_label,
+            candidate_label=candidate_label,
+            max_cost_delta_pct=max_cost_delta_pct,
+        )
+    return diff_lint_reports(
+        baseline,
+        candidate,
+        baseline_label=baseline_label,
+        candidate_label=candidate_label,
+    )
+
+
+def diff_report_files(
+    baseline_path: str | Path,
+    candidate_path: str | Path,
+    *,
+    max_cost_delta_pct: float | None = None,
+) -> DiffReport:
+    """Load two JSON report files from disk and compute their regression diff."""
+    b_path = Path(baseline_path)
+    c_path = Path(candidate_path)
+    if not b_path.is_file():
+        raise FileNotFoundError(f"Baseline report not found: {b_path}")
+    if not c_path.is_file():
+        raise FileNotFoundError(f"Candidate report not found: {c_path}")
+    baseline = json.loads(b_path.read_text(encoding="utf-8"))
+    candidate = json.loads(c_path.read_text(encoding="utf-8"))
+    return diff_reports(
+        baseline,
+        candidate,
+        baseline_label=b_path.name,
+        candidate_label=c_path.name,
+        max_cost_delta_pct=max_cost_delta_pct,
+    )
