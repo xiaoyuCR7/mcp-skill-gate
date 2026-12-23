@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "skill-eval-gate"
+name = "mcp-skill-gate"
 version = "0.1.0"
 description = "Zero-config static lint, trigger-conflict detector, and cross-model regression gate for MCP Servers & SKILL.md Agent Skills."
 readme = "README.md"
@@ -38,15 +38,15 @@ dev = [
 ]
 
 [project.scripts]
-skill-eval-gate = "skill_eval_gate.cli:main"
+mcp-skill-gate = "mcp_skill_gate.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/xiaoyuCR7/skill-eval-gate"
-Repository = "https://github.com/xiaoyuCR7/skill-eval-gate"
-Issues = "https://github.com/xiaoyuCR7/skill-eval-gate/issues"
+Homepage = "https://github.com/xiaoyuCR7/mcp-skill-gate"
+Repository = "https://github.com/xiaoyuCR7/mcp-skill-gate"
+Issues = "https://github.com/xiaoyuCR7/mcp-skill-gate/issues"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/skill_eval_gate"]
+packages = ["src/mcp_skill_gate"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -60,4 +60,4 @@ target-version = "py311"
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
-"src/skill_eval_gate/reporters.py" = ["E501"]
+"src/mcp_skill_gate/reporters.py" = ["E501"]

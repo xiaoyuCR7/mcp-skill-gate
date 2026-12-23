@@ -1,4 +1,4 @@
-name: "skill-eval-gate"
+name: "mcp-skill-gate"
 description: "Static lint, trigger-conflict detector, deterministic eval replay, and regression diff gate for MCP Servers and SKILL.md Agent Skills."
 author: "Evan A. Xiong"
 
@@ -60,13 +60,13 @@ runs:
       with:
         python-version: ${{ inputs.python-version }}
 
-    - name: Install skill-eval-gate
+    - name: Install mcp-skill-gate
       shell: bash
       run: |
         python -m pip install --upgrade pip
         pip install "${{ github.action_path }}"
 
-    - name: Run skill-eval-gate
+    - name: Run mcp-skill-gate
       shell: bash
       run: |
         set -euo pipefail
@@ -98,4 +98,4 @@ runs:
             exit 2
             ;;
         esac
-        skill-eval-gate "${ARGS[@]}"
+        mcp-skill-gate "${ARGS[@]}"
