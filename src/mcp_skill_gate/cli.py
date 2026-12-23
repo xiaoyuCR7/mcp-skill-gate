@@ -10,9 +10,24 @@ from pathlib import Path
 
 from mcp_skill_gate import __version__
 from mcp_skill_gate.cassette import Cassette, CassetteError
+from mcp_skill_gate.config import ConfigError, write_baseline
 from mcp_skill_gate.demo import run_full_demo
 from mcp_skill_gate.diff import diff_report_files
-from mcp_skill_gate.evaluator import CassetteBackend, OfflineHeuristicBackend, evaluate_suite
+from mcp_skill_gate.evaluator import (
+    CassetteBackend,
+    OfflineHeuristicBackend,
+    RunnerBackend,
+    evaluate_suite,
+)
+from mcp_skill_gate.live_backends import (
+    DEFAULT_ANTHROPIC_BASE_URL,
+    DEFAULT_ANTHROPIC_MODEL,
+    DEFAULT_OPENAI_BASE_URL,
+    DEFAULT_OPENAI_MODEL,
+    AnthropicCompatibleBackend,
+    LiveBackendError,
+    OpenAICompatibleBackend,
+)
 from mcp_skill_gate.reporters import (
     format_diff_html,
     format_diff_json,
@@ -61,6 +76,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run Layer 0 static checks on a directory or file.",
     )
     lint_parser.add_argument("path", help="Path to SKILL.md, MCP tool file, or directory.")
+    lint_parser.add_argument(
+        "--config",
+        help="Path to .mcp-skill-gate.yaml config file (auto-discovered at scan root if omitted).",
+    )
+    lint_parser.add_argument(
+        "--baseline",
+        help="Suppress known legacy findings listed in this baseline JSON file.",
+    )
+    lint_parser.add_argument(
+        "--write-baseline",
+        help="Write current findings' stable fingerprints to this baseline JSON file.",
+    )
+    lint_parser.add_argument(
+        "--cross-server-collisions",
+        action="store_true",
+        default=None,
+        help="Check trigger collisions and duplicate tool names across separate servers/packages.",
+    )
     lint_parser.add_argument("--format", choices=_FORMAT_CHOICES, default="terminal")
     lint_parser.add_argument("--json", action="store_true", help="Shortcut for --format json.")
     lint_parser.add_argument("--sarif", action="store_true", help="Shortcut for --format sarif.")
@@ -86,6 +119,30 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("record", "replay", "strict"),
         default="replay",
         help="Cassette mode when --cassette is provided (default: replay).",
+    )
+    eval_parser.add_argument(
+        "--provider",
+        choices=("offline", "openai", "anthropic"),
+        default="offline",
+        help="Evaluation backend provider (default: offline).",
+    )
+    eval_parser.add_argument(
+        "--model",
+        help="Model name when using --provider openai or anthropic.",
+    )
+    eval_parser.add_argument(
+        "--base-url",
+        help="Custom API base URL for OpenAI/Anthropic-compatible endpoints.",
+    )
+    eval_parser.add_argument(
+        "--api-key-env",
+        help="Env var holding the API key (default: OPENAI_API_KEY / ANTHROPIC_API_KEY).",
+    )
+    eval_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="HTTP timeout in seconds for live providers (default: 30.0).",
     )
     eval_parser.add_argument("--format", choices=_FORMAT_CHOICES, default="terminal")
     eval_parser.add_argument("--json", action="store_true", help="Shortcut for --format json.")
@@ -137,6 +194,24 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("version", help="Print the installed mcp-skill-gate version.")
 
     return parser
+
+
+def _build_eval_backend(args: argparse.Namespace) -> RunnerBackend:
+    if args.provider == "openai":
+        return OpenAICompatibleBackend(
+            model=args.model or DEFAULT_OPENAI_MODEL,
+            base_url=args.base_url or DEFAULT_OPENAI_BASE_URL,
+            api_key_env=args.api_key_env or "OPENAI_API_KEY",
+            timeout=args.timeout,
+        )
+    if args.provider == "anthropic":
+        return AnthropicCompatibleBackend(
+            model=args.model or DEFAULT_ANTHROPIC_MODEL,
+            base_url=args.base_url or DEFAULT_ANTHROPIC_BASE_URL,
+            api_key_env=args.api_key_env or "ANTHROPIC_API_KEY",
+            timeout=args.timeout,
+        )
+    return OfflineHeuristicBackend()
 
 
 def _render_lint(report, fmt: str, *, no_color: bool) -> str:
@@ -227,8 +302,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "lint":
         try:
-            report = run_layer0_audit(args.path)
-        except FileNotFoundError as exc:
+            report = run_layer0_audit(
+                args.path,
+                config_path=args.config,
+                baseline_path=args.baseline,
+                cross_server_collisions=args.cross_server_collisions,
+            )
+            if args.write_baseline:
+                write_baseline(args.write_baseline, report)
+        except (FileNotFoundError, ConfigError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
@@ -236,17 +318,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit(_render_lint(report, fmt, no_color=args.no_color), args.output)
         if args.html:
             Path(args.html).write_text(format_html(report), encoding="utf-8")
+        if args.write_baseline and not args.baseline:
+            return 0
         return 1 if report.should_fail(args.fail_on) else 0
 
     if args.command == "eval":
         try:
             suite = load_eval_suite(args.suite)
-            backend = OfflineHeuristicBackend()
+            backend = _build_eval_backend(args)
             if args.cassette:
                 cassette = Cassette(args.cassette, mode=args.mode)
                 backend = CassetteBackend(cassette, fallback=backend)
             report = evaluate_suite(suite, backend=backend)
-        except (FileNotFoundError, SpecValidationError, CassetteError) as exc:
+        except (FileNotFoundError, SpecValidationError, CassetteError, LiveBackendError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 

@@ -9,6 +9,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from mcp_skill_gate.config import resolve_server_scope
 from mcp_skill_gate.models import Finding, Severity, ToolSpec
 
 IGNORED_DIRS = {
@@ -27,7 +28,7 @@ DEPRECATED_SSE_RE = re.compile(
     r"\bSseServerTransport\b|\.sse_app\s*\(|transport\s*=\s*['\"]sse['\"]"
 )
 
-TEST_FIXTURE_DIRS = frozenset({"tests", "test", "snapshots", "__snapshots__"})
+TEST_FIXTURE_DIRS = frozenset({"tests", "test", "__tests__", "snapshots", "__snapshots__"})
 
 MIN_TOOL_DESCRIPTION_CHARS = 20
 
@@ -420,7 +421,9 @@ def _audit_single_tool(tool: ToolSpec, findings: list[Finding]) -> None:
             )
 
 
-def scan_mcp_tools(target: Path) -> tuple[list[ToolSpec], list[Finding]]:
+def scan_mcp_tools(
+    target: Path, *, cross_server: bool = False
+) -> tuple[list[ToolSpec], list[Finding]]:
     """Scan JSON tool manifests and Python @mcp.tool definitions under target."""
     tools: list[ToolSpec] = []
     findings: list[Finding] = []
@@ -536,7 +539,10 @@ def scan_mcp_tools(target: Path) -> tuple[list[ToolSpec], list[Finding]]:
 
     for py_path in _iter_files(target, ".py"):
         # Avoid flagging test files unless target itself is a single Python file.
-        if target.is_dir() and ("tests" in py_path.parts or py_path.name.startswith("test_")):
+        if target.is_dir() and (
+            any(part in TEST_FIXTURE_DIRS for part in py_path.parts)
+            or py_path.name.startswith("test_")
+        ):
             continue
         rel_path = _display_path(py_path, target)
         try:
@@ -574,12 +580,15 @@ def scan_mcp_tools(target: Path) -> tuple[list[ToolSpec], list[Finding]]:
             continue
         tools.extend(_python_tools_from_ast(tree, rel_path))
 
-    seen_names: dict[str, str] = {}
-    prefix_counts: Counter[str] = Counter()
+    seen_names: dict[tuple[str, str], str] = {}
+    prefix_counts: Counter[tuple[str, str]] = Counter()
     for tool in tools:
+        tool.scope = resolve_server_scope(tool.path, target, kind="tool")
         _audit_single_tool(tool, findings)
         if tool.name:
-            if tool.name in seen_names:
+            dedup_scope = "." if cross_server else tool.scope
+            key = (dedup_scope, tool.name)
+            if key in seen_names:
                 findings.append(
                     Finding(
                         rule_id="MCP_DUPLICATE_TOOL_NAME",
@@ -587,7 +596,7 @@ def scan_mcp_tools(target: Path) -> tuple[list[ToolSpec], list[Finding]]:
                         category="mcp",
                         message=(
                             f"Duplicate MCP tool name `{tool.name}` "
-                            f"(also declared in {seen_names[tool.name]})."
+                            f"(also declared in {seen_names[key]})."
                         ),
                         path=tool.path,
                         line=tool.line,
@@ -598,11 +607,11 @@ def scan_mcp_tools(target: Path) -> tuple[list[ToolSpec], list[Finding]]:
                     )
                 )
             else:
-                seen_names[tool.name] = tool.path
+                seen_names[key] = tool.path
             if "_" in tool.name:
-                prefix_counts[tool.name.split("_", 1)[0]] += 1
+                prefix_counts[(dedup_scope, tool.name.split("_", 1)[0])] += 1
 
-    for prefix, count in sorted(prefix_counts.items()):
+    for (scope_key, prefix), count in sorted(prefix_counts.items()):
         if count >= 4:
             findings.append(
                 Finding(
@@ -613,7 +622,7 @@ def scan_mcp_tools(target: Path) -> tuple[list[ToolSpec], list[Finding]]:
                         f"{count} tools share the `{prefix}_*` prefix; "
                         "verify descriptions disambiguate clearly."
                     ),
-                    path=_display_path(target, target) if target.is_file() else ".",
+                    path=_display_path(target, target) if target.is_file() else scope_key,
                     target=f"{prefix}_*",
                 )
             )
