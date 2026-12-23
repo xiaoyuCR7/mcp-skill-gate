@@ -30,6 +30,32 @@ _VALID_SEVERITIES = {
     "info": Severity.INFO,
 }
 
+_ALLOWED_CONFIG_KEYS = frozenset(
+    {
+        "ignore_rules",
+        "ignore_paths",
+        "severity_overrides",
+        "collision_threshold",
+        "cross_server_collisions",
+    }
+)
+_ALLOWED_THRESHOLD_KEYS = frozenset(
+    {
+        "moderate_jaccard",
+        "high_jaccard",
+        "moderate_cosine",
+        "high_cosine",
+    }
+)
+_MESSAGE_SENSITIVE_RULES = frozenset(
+    {
+        "MCP_UNTYPED_SCHEMA",
+        "MCP_INVALID_HEADER_HINT",
+        "SKILL_BROKEN_LINK",
+        "SKILL_INVALID_FIELD_TYPE",
+    }
+)
+
 
 class ConfigError(ValueError):
     """Raised when a .mcp-skill-gate.yaml config or baseline file is invalid."""
@@ -48,6 +74,14 @@ class GateConfig:
     high_cosine: float = 0.55
     cross_server_collisions: bool = False
     source_path: str | None = None
+
+
+def _strip_leading_dot_slash(path_str: str) -> str:
+    """Normalize separators and remove leading `./` or `/` without corrupting `.claude/`."""
+    s = path_str.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/")
 
 
 def discover_config_path(target: Path) -> Path | None:
@@ -87,6 +121,14 @@ def load_config(path: str | Path) -> GateConfig:
     if not isinstance(data, dict):
         raise ConfigError(f"Config {cfg_path} must be a YAML mapping.")
 
+    unknown_keys = sorted(k for k in data if k not in _ALLOWED_CONFIG_KEYS)
+    if unknown_keys:
+        allowed = ", ".join(sorted(_ALLOWED_CONFIG_KEYS))
+        raise ConfigError(
+            f"Unknown config key(s) in {cfg_path}: {', '.join(unknown_keys)}. "
+            f"Allowed keys: {allowed}."
+        )
+
     cfg = GateConfig(source_path=cfg_path.as_posix())
 
     if "ignore_rules" in data:
@@ -125,6 +167,13 @@ def load_config(path: str | Path) -> GateConfig:
             cfg.high_jaccard = min(1.0, max(val, cfg.high_jaccard))
             cfg.high_cosine = min(1.0, max(val, cfg.high_cosine))
         elif isinstance(thresh, dict):
+            unknown_t = sorted(k for k in thresh if k not in _ALLOWED_THRESHOLD_KEYS)
+            if unknown_t:
+                allowed_t = ", ".join(sorted(_ALLOWED_THRESHOLD_KEYS))
+                raise ConfigError(
+                    f"Unknown collision_threshold key(s): {', '.join(unknown_t)}. "
+                    f"Allowed keys: {allowed_t}."
+                )
             if "moderate_jaccard" in thresh:
                 cfg.moderate_jaccard = _require_threshold(
                     thresh["moderate_jaccard"], "collision_threshold.moderate_jaccard"
@@ -144,6 +193,17 @@ def load_config(path: str | Path) -> GateConfig:
         else:
             raise ConfigError("Config 'collision_threshold' must be a float or mapping.")
 
+    if cfg.moderate_jaccard > cfg.high_jaccard:
+        raise ConfigError(
+            f"Config 'collision_threshold.moderate_jaccard' ({cfg.moderate_jaccard}) "
+            f"must be <= 'high_jaccard' ({cfg.high_jaccard})."
+        )
+    if cfg.moderate_cosine > cfg.high_cosine:
+        raise ConfigError(
+            f"Config 'collision_threshold.moderate_cosine' ({cfg.moderate_cosine}) "
+            f"must be <= 'high_cosine' ({cfg.high_cosine})."
+        )
+
     if "cross_server_collisions" in data:
         val = data["cross_server_collisions"]
         if not isinstance(val, bool):
@@ -153,15 +213,29 @@ def load_config(path: str | Path) -> GateConfig:
     return cfg
 
 
-def path_is_ignored(rel_path: str, patterns: list[str]) -> bool:
+def path_is_ignored(rel_path: str, patterns: list[str] | None) -> bool:
     """Return True if a POSIX relative path matches any ignore_paths glob pattern."""
     if not patterns:
         return False
-    normalized = rel_path.replace("\\", "/").lstrip("./")
+    normalized = _strip_leading_dot_slash(rel_path)
     for pattern in patterns:
-        pat = pattern.replace("\\", "/").lstrip("./")
+        pat = _strip_leading_dot_slash(pattern)
+        if not pat:
+            continue
         if fnmatch.fnmatch(normalized, pat):
             return True
+        if pat.startswith("**/"):
+            inner_pat = pat[3:]
+            if fnmatch.fnmatch(normalized, inner_pat):
+                return True
+            if inner_pat.endswith("/**"):
+                prefix = inner_pat[:-3]
+                if normalized == prefix or normalized.startswith(prefix + "/"):
+                    return True
+        if pat.endswith("/**"):
+            prefix = pat[:-3]
+            if normalized == prefix or normalized.startswith(prefix + "/"):
+                return True
         if pat.endswith("/") and normalized.startswith(pat):
             return True
         if "/" not in pat and any(fnmatch.fnmatch(part, pat) for part in normalized.split("/")):
@@ -175,7 +249,7 @@ def resolve_server_scope(rel_path: str, root: Path, *, kind: str = "tool") -> st
     Prevents unrelated standalone servers inside multi-server repositories
     (such as `examples/` or `packages/`) from colliding with each other.
     """
-    normalized = rel_path.replace("\\", "/").lstrip("./")
+    normalized = _strip_leading_dot_slash(rel_path)
     if not normalized or normalized == ".":
         return "."
 
@@ -193,10 +267,10 @@ def resolve_server_scope(rel_path: str, root: Path, *, kind: str = "tool") -> st
             return current.relative_to(root_resolved).as_posix()
         current = current.parent
 
-    # When scanning standalone scripts inside multi-server container dirs (e.g. examples/),
-    # treat each Python server file as its own scope unless a package marker unified it.
+    # When scanning standalone scripts/manifests inside multi-server container dirs
+    # (e.g. examples/), treat each server file as its own scope unless a package marker unified it.
     if kind == "tool" and normalized.endswith(
-        (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+        (".py", ".json", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
     ):
         root_name = root_resolved.name.lower()
         if root_name in MULTI_SERVER_CONTAINER_DIRS or any(
@@ -209,13 +283,15 @@ def resolve_server_scope(rel_path: str, root: Path, *, kind: str = "tool") -> st
 
 def finding_fingerprint(finding: Finding) -> str:
     """Compute a stable SHA-256 fingerprint independent of volatile line numbers."""
+    detail_key = finding.metadata.get("detail_key") if finding.metadata else None
     key_parts = [
         finding.rule_id,
-        finding.path.replace("\\", "/"),
+        _strip_leading_dot_slash(finding.path),
         finding.target or "",
     ]
-    # Include normalized message only when no target is present to distinguish siblings.
-    if not finding.target:
+    if detail_key is not None and str(detail_key) != "":
+        key_parts.append(str(detail_key))
+    elif not finding.target or finding.rule_id in _MESSAGE_SENSITIVE_RULES:
         key_parts.append(finding.message.strip())
     payload = "|".join(key_parts).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:24]
@@ -239,7 +315,7 @@ def write_baseline(path: str | Path, report: Report) -> Path:
                 "fingerprint": fp,
                 "rule_id": finding.rule_id,
                 "severity": finding.severity.value,
-                "path": finding.path.replace("\\", "/"),
+                "path": _strip_leading_dot_slash(finding.path),
                 "target": finding.target,
             }
         )
@@ -304,7 +380,7 @@ def apply_config_and_baseline(
             continue
         filtered_findings.append(finding)
 
-    # Keep collisions aligned with filtered paths and remaining collision findings.
+    # Always keep collisions aligned with filtered findings (config ignore_rules & baseline).
     active_collision_keys = {
         (f.path, f.target)
         for f in filtered_findings
@@ -315,10 +391,7 @@ def apply_config_and_baseline(
         for col in collisions
         if not path_is_ignored(col.left_path, config.ignore_paths)
         and not path_is_ignored(col.right_path, config.ignore_paths)
-        and (
-            baseline_fps is None
-            or (col.left_path, f"{col.left_name} <-> {col.right_name}") in active_collision_keys
-        )
+        and (col.left_path, f"{col.left_name} <-> {col.right_name}") in active_collision_keys
     ]
 
     return filtered_findings, filtered_collisions, suppressed

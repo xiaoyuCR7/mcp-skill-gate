@@ -144,6 +144,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=30.0,
         help="HTTP timeout in seconds for live providers (default: 30.0).",
     )
+    eval_parser.add_argument(
+        "--input-cost-per-1m",
+        type=float,
+        default=None,
+        help="Override input token price (USD per 1M tokens) for live providers.",
+    )
+    eval_parser.add_argument(
+        "--output-cost-per-1m",
+        type=float,
+        default=None,
+        help="Override output token price (USD per 1M tokens) for live providers.",
+    )
     eval_parser.add_argument("--format", choices=_FORMAT_CHOICES, default="terminal")
     eval_parser.add_argument("--json", action="store_true", help="Shortcut for --format json.")
     eval_parser.add_argument("--output", help="Write primary report output to this file path.")
@@ -219,6 +231,8 @@ def _build_eval_backend(args: argparse.Namespace) -> RunnerBackend:
             base_url=args.base_url or DEFAULT_OPENAI_BASE_URL,
             api_key_env=args.api_key_env or "OPENAI_API_KEY",
             timeout=args.timeout,
+            input_cost_per_1m=args.input_cost_per_1m,
+            output_cost_per_1m=args.output_cost_per_1m,
         )
     if args.provider == "anthropic":
         return AnthropicCompatibleBackend(
@@ -226,22 +240,24 @@ def _build_eval_backend(args: argparse.Namespace) -> RunnerBackend:
             base_url=args.base_url or DEFAULT_ANTHROPIC_BASE_URL,
             api_key_env=args.api_key_env or "ANTHROPIC_API_KEY",
             timeout=args.timeout,
+            input_cost_per_1m=args.input_cost_per_1m,
+            output_cost_per_1m=args.output_cost_per_1m,
         )
     return OfflineHeuristicBackend()
 
 
-def _render_lint(report, fmt: str, *, no_color: bool) -> str:
+def _render_lint(report, fmt: str, *, no_color: bool, fail_on: str = "error") -> str:
     if fmt == "json":
         return format_json(report)
     if fmt == "sarif":
         return format_sarif(report)
     if fmt == "html":
-        return format_html(report)
+        return format_html(report, fail_on=fail_on)
     if fmt == "junit":
         return format_junit(report)
     if fmt == "pr-comment":
-        return format_pr_comment(report)
-    return format_terminal(report, color=(not no_color) and sys.stdout.isatty())
+        return format_pr_comment(report, fail_on=fail_on)
+    return format_terminal(report, color=(not no_color) and sys.stdout.isatty(), fail_on=fail_on)
 
 
 def _render_eval(report, fmt: str, *, no_color: bool) -> str:
@@ -272,9 +288,15 @@ def _render_diff(report, fmt: str, *, no_color: bool) -> str:
     return format_diff_terminal(report, color=(not no_color) and sys.stdout.isatty())
 
 
+def _write_text_file(path: str | Path, content: str) -> None:
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(content, encoding="utf-8")
+
+
 def _emit(rendered: str, output_path: str | None) -> None:
     if output_path:
-        Path(output_path).write_text(rendered, encoding="utf-8")
+        _write_text_file(output_path, rendered)
     else:
         print(rendered)
 
@@ -296,8 +318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 2
         try:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(STARTER_CONFIG_TEMPLATE, encoding="utf-8")
+            _write_text_file(out_path, STARTER_CONFIG_TEMPLATE)
         except OSError as exc:
             print(f"Error: Failed to write config {out_path}: {exc}", file=sys.stderr)
             return 2
@@ -307,12 +328,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "demo":
         try:
             bundle = run_full_demo()
-        except (FileNotFoundError, SpecValidationError, ValueError) as exc:
+            if args.html:
+                _write_text_file(args.html, format_html(bundle.lint_report))
+        except (FileNotFoundError, SpecValidationError, ValueError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-
-        if args.html:
-            Path(args.html).write_text(format_html(bundle.lint_report), encoding="utf-8")
 
         if args.json:
             payload = {
@@ -343,14 +363,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if args.write_baseline:
                 write_baseline(args.write_baseline, report)
+            fmt = "json" if args.json else ("sarif" if args.sarif else args.format)
+            _emit(
+                _render_lint(report, fmt, no_color=args.no_color, fail_on=args.fail_on),
+                args.output,
+            )
+            if args.html:
+                _write_text_file(args.html, format_html(report, fail_on=args.fail_on))
         except (FileNotFoundError, ConfigError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
-        fmt = "json" if args.json else ("sarif" if args.sarif else args.format)
-        _emit(_render_lint(report, fmt, no_color=args.no_color), args.output)
-        if args.html:
-            Path(args.html).write_text(format_html(report), encoding="utf-8")
         if args.write_baseline and not args.baseline:
             return 0
         return 1 if report.should_fail(args.fail_on) else 0
@@ -363,6 +386,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cassette = Cassette(args.cassette, mode=args.mode)
                 backend = CassetteBackend(cassette, fallback=backend)
             report = evaluate_suite(suite, backend=backend)
+            fmt = "json" if args.json else args.format
+            _emit(_render_eval(report, fmt, no_color=args.no_color), args.output)
+            if args.html:
+                _write_text_file(args.html, format_eval_html(report))
         except (
             FileNotFoundError,
             SpecValidationError,
@@ -373,10 +400,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
-        fmt = "json" if args.json else args.format
-        _emit(_render_eval(report, fmt, no_color=args.no_color), args.output)
-        if args.html:
-            Path(args.html).write_text(format_eval_html(report), encoding="utf-8")
         return 1 if (args.fail_on_failure and report.should_fail()) else 0
 
     if args.command == "diff":
@@ -386,14 +409,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.candidate,
                 max_cost_delta_pct=args.max_cost_delta_pct,
             )
+            fmt = "json" if args.json else args.format
+            _emit(_render_diff(report, fmt, no_color=args.no_color), args.output)
+            if args.html:
+                _write_text_file(args.html, format_diff_html(report))
         except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
-        fmt = "json" if args.json else args.format
-        _emit(_render_diff(report, fmt, no_color=args.no_color), args.output)
-        if args.html:
-            Path(args.html).write_text(format_diff_html(report), encoding="utf-8")
         return 1 if report.should_fail(fail_on_regression=args.fail_on_regression) else 0
 
     return 2

@@ -5,6 +5,45 @@ All notable changes to `mcp-skill-gate` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Repository configuration** (`.mcp-skill-gate.yaml` / `--config`): supports `ignore_rules`, `ignore_paths` (glob including `**/...` and `.../**`), `severity_overrides`, `collision_threshold`, and `cross_server_collisions`, auto-discovered at the scan root.
+- **Baseline suppression** (`--write-baseline`, `--baseline`): writes and loads stable SHA-256 finding fingerprints independent of volatile line-number shifts so CI gates fail only on newly introduced issues.
+- **Zero-dependency TypeScript / JavaScript MCP scanner** (`src/mcp_skill_gate/ts_mcp_scanner.py`): extracts `server.registerTool(...)`, `server.tool(...)`, and `ListToolsRequestSchema` handler tools (including local `const` strings/objects/Zod schemas/tool arrays, `z.coerce.*`, `z.date()`, `outputSchema`, and annotations) with `package.json` server scoping while skipping generated and test directories.
+- **Zero-dependency live recording backends** (`src/mcp_skill_gate/live_backends.py`): supports `--provider openai` and `--provider anthropic` (OpenAI/Anthropic-compatible HTTP APIs via stdlib `urllib.request`, API keys read strictly from environment variables) with built-in model list pricing and `--input-cost-per-1m` / `--output-cost-per-1m` overrides.
+- **Daily-driver onboarding**: added `mcp-skill-gate init` (safe overwrite check with `--force`), `.pre-commit-hooks.yaml`, repo-root `.mcp-skill-gate.yaml`, GitHub issue/PR templates (`bug_report.yml`, `false_positive.yml`), and tag-based Release/PyPI Trusted Publishing workflow (`.github/workflows/release.yml`).
+- **CJK trigger & boundary support**: added CJK bigram tokenization in `conflict.py` / `evaluator.py` and Chinese negative boundary cues in `skill_scanner.py`.
+- **Single-source version module** (`src/mcp_skill_gate/_version.py`) used across JSON, SARIF, HTML, and CLI outputs.
+- **Bundled wheel-safe demo fixtures** (`src/mcp_skill_gate/_demo_data/`), ensuring `mcp-skill-gate demo` works from isolated wheel / `pip` / `uvx` installs without the source repository's `examples/` directory.
+- **Cross-platform CI matrix**: expanded `.github/workflows/ci.yml` to Python `3.11`–`3.13` across Ubuntu, macOS, and Windows, plus an isolated wheel smoke test and action dogfooding job.
+
+### Changed
+- **Server-scoped collision & duplicate detection**: scopes `MCP_DUPLICATE_TOOL_NAME` and pairwise trigger collisions by package/server root by default (with `--cross-server-collisions` opt-in), skips Jest `__tests__` directories, and includes `.json` manifests in multi-server container directory scoping.
+- **Actionable fix suggestions & reporter polish**: surfaced concrete `suggestion` hints across `terminal`, `json`, `pr-comment`, `sarif`, and `html` reports; honored `--fail-on` on lint status badges; displayed baseline `suppressed_count`; escaped Markdown table cells in PR comments; added SARIF `partialFingerprints` and normalized artifact URIs; widened eval terminal case column to avoid truncating IDs.
+- **Live model defaults**: updated default Anthropic model to `claude-sonnet-4-5` and omitted `temperature` for OpenAI reasoning models (`o1*`, `o3*`, `o4*`, `gpt-5*`).
+- **Early path filtering & strict config validation**: applied `ignore_paths` inside scanners before parsing/duplicate detection, rejected unknown config keys and inverted thresholds (`moderate > high`), and kept `report.collisions` aligned when collision rules are ignored via `ignore_rules`.
+- **Cassette drift protection**: added `catalog_sha` (SHA-256 of scanned skill/tool definitions) to cassette request fingerprints so editing `SKILL.md` or tool schemas fails `--mode strict` replay instead of silently passing stale recordings.
+- **Demo fixture accuracy**: renamed `examples/demo_skills/clean_invoice/` to `invoice-extractor/` for zero-warning `agentskills.io` parity, corrected `examples/eval_suite/candidate.json` summary metrics, and re-recorded `sample.cassette.jsonl`.
+- **Documentation & hook polish**: reorganized `README.md` / `README.zh-CN.md` with synchronized roadmaps and removed `always_run: true` from `.pre-commit-hooks.yaml` so `types_or` filtering works.
+
+### Fixed
+- Fixed `.lstrip("./")` corrupting dot-prefixed paths such as `.claude/skills/...`, `.agents/skills/...`, and `.cursor/skills/...` in `config.py`.
+- Fixed `finding_fingerprint` and `diff_lint_reports` colliding when multiple findings share the same `rule_id`, `path`, and `target` (e.g. multiple untyped params on one tool or multiple broken links in one `SKILL.md`).
+- Fixed `MCP_RISKY_TOOL_NO_GUARDRAIL` substring false positives (e.g. `rag_retrieval` matching `eval`, `dropdown` matching `drop`, `swipe` matching `wipe`) by switching to identifier-token and phrase matching.
+- Fixed Python AST type mapping for generic containers (`list[str]` → `array`, `dict[str, int]` → `object`), `Optional`/`Union`/`Annotated`, forward-ref strings, `posonlyargs`/`kwonlyargs`, `Context`-annotated parameters, `@mcp.tool(annotations=...)` dicts and `ToolAnnotations(...)` calls, and low-level `types.Tool(...)` calls.
+- Fixed deprecated SSE transport false positives in Python comments/docstrings (AST-based check) and TS/JS comments (comment-masked check), and added exact line numbers in both scanners.
+- Fixed TS/JS regex literals containing quotes (e.g. `s.replace(/'/g, "")`) breaking delimiter matching and dropping tools inside handlers.
+- Fixed `SKILL.md` inline backtick links (`` `[Guide](missing.md)` ``) being flagged as broken, added URL decoding for `%20` relative links, and detected wrong-case `skill.md` filenames (`SKILL_INVALID_FILENAME`).
+- Fixed tool-only eval cases missing expected tools being classified as `tn` instead of `fn`, skewing `trigger_recall`.
+- Fixed `diff_eval_reports` ignoring newly added failing cases and returning a fake `100.0%` delta when baseline cost is `$0.00`.
+- Fixed CLI `--output` / `--html` failing when parent directories do not yet exist and caught `OSError` cleanly.
+- Filtered pure numeric/date tokens (e.g. `2026`, `07`, `28`) out of trigger-collision tokenization, recognized `@mcp.tool(version=...)` during duplicate-name checks, stabilized collision/HTML tie-breaker sorting, and hardened file walking (`followlinks=False`, 2 MiB size cap, binary null-byte skip, CRLF normalization).
+- Resolved module-level Python `input_schema`/`output_schema` dict constants in low-level `types.Tool(...)` calls, TS/JS backtick template literals with `${CONST}` string interpolation, and TS/JS `{ ...config }` object spreads in `registerTool` and `ListToolsRequestSchema` handlers.
+
+### Security
+- Hardened `action.yml` against GitHub Actions shell injection by passing all `${{ inputs.* }}` and `${{ github.action_path }}` strictly through `env:` variables; removed redundant `pip install --upgrade pip`, added `config`/`baseline`/`cross-server-collisions`/`provider`/`model`/`step-summary` inputs, and exposed `exit-code` and `report-path` outputs.
+
 ## [0.1.0] - 2026-12-23
 
 ### Added
@@ -26,20 +65,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skipped markdown template placeholder links (`[Title](URL)`, `<url>`, `path/to/...`) in `SKILL_BROKEN_LINK` checks.
 - Skipped `tests/` and `snapshots/` JSON fixture files during directory MCP scans to prevent snapshot collisions with production tools.
 - Fixed Python annotation type mapping to match exact type tokens instead of substring checks.
-## [Unreleased]
-
-### Added
-- **Repository configuration** (`.mcp-skill-gate.yaml` / `--config`): supports `ignore_rules`, `ignore_paths` (glob), `severity_overrides`, `collision_threshold`, and `cross_server_collisions`, auto-discovered at the scan root.
-- **Baseline suppression** (`--write-baseline`, `--baseline`): writes and loads stable SHA-256 finding fingerprints independent of volatile line-number shifts so CI gates fail only on newly introduced issues.
-- **Zero-dependency live recording backends** (`src/mcp_skill_gate/live_backends.py`): supports `--provider openai` and `--provider anthropic` (OpenAI/Anthropic-compatible HTTP APIs via stdlib `urllib.request`, API keys read strictly from environment variables) to record real responses into deterministic JSONL cassettes for strict offline CI replay.
-
-### Changed
-- **Server-scoped collision & duplicate detection**: scopes `MCP_DUPLICATE_TOOL_NAME` and pairwise trigger collisions by package/server root by default (with `--cross-server-collisions` opt-in), skips Jest `__tests__` directories, and refines generic boilerplate stopwords.
-
-### Fixed
-- Treated container directories (`examples/`, `snippets/`, `demos/`) with a shared `pyproject.toml` as multi-server containers so independent snippet scripts do not falsely collide with each other.
-- **Zero-dependency TypeScript / JavaScript MCP scanner** (`src/mcp_skill_gate/ts_mcp_scanner.py`): extracts `server.registerTool(...)`, `server.tool(...)`, and `ListToolsRequestSchema` handler tools with local `const` resolution, Zod `z.object(...)` schema parsing, string concatenation, annotations, `SSEServerTransport` deprecation warnings, and `package.json` server scoping while skipping `node_modules/`, `dist/`, `build/`, `.next/`, `coverage/`, `*.d.ts`, and `*.min.js`.
-- **Daily-driver onboarding**: added `mcp-skill-gate init` (safe overwrite check with `--force`) and `.pre-commit-hooks.yaml`.
-- **Defensive hardening**: safe symlink-free walking (`os.walk(followlinks=False)`), 2 MiB file size cap, binary null-byte skip, CRLF normalization, UTF-8/`OSError` clean CLI errors, deterministic report ordering, and non-dict JSON root guards in `diff`.
-- **Determinism & accuracy fixes**: filtered pure numeric/date tokens (e.g. `2026`, `07`, `28`) out of trigger-collision tokenization, recognized `@mcp.tool(version=...)` during duplicate-name checks (eliminating false positives on FastMCP versioned tools), added exact line numbers to `MCP_DEPRECATED_SSE_TRANSPORT` in Python and TS/JS, and stabilized collision/HTML tie-breaker sorting.
-- **Actionable fix suggestions**: surfaced concrete `suggestion` hints across `terminal`, `json`, `pr-comment`, `sarif`, and `html` reports.

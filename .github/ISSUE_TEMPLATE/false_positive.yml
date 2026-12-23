@@ -1,0 +1,26 @@
+name: False Positive / Rule Accuracy
+description: Report a static lint false positive or missed detection on a real SKILL.md or MCP tool.
+title: "[False Positive]: "
+labels: ["accuracy"]
+body:
+  - type: input
+    id: rule_id
+    attributes:
+      label: Rule ID
+      placeholder: "e.g. MCP_RISKY_TOOL_NO_GUARDRAIL, COLLISION_HIGH, SKILL_BROKEN_LINK"
+    validations:
+      required: true
+  - type: textarea
+    id: snippet
+    attributes:
+      label: Minimal snippet that triggered the finding
+      description: Paste the smallest possible Python, TypeScript, JSON, or SKILL.md snippet.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Why should this not trigger (or why was it missed)?
+    validations:
+      required: true

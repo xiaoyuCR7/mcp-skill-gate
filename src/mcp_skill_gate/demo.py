@@ -22,12 +22,17 @@ class DemoBundle:
 
 
 def get_examples_dir() -> Path:
-    """Locate the bundled `examples` directory."""
+    """Locate the bundled demo fixtures directory (package `_demo_data` or repo `examples`)."""
+    bundled = Path(__file__).resolve().parent / "_demo_data"
+    if bundled.is_dir():
+        return bundled
     repo_root = Path(__file__).resolve().parents[2]
     candidate = repo_root / "examples"
     if candidate.is_dir():
         return candidate
-    raise FileNotFoundError(f"Examples directory not found at {candidate}.")
+    raise FileNotFoundError(
+        f"Demo fixtures directory not found at {bundled} or {candidate}."
+    )
 
 
 def get_demo_fixtures_dir() -> Path:

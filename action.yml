@@ -16,7 +16,7 @@ inputs:
     required: false
     default: "."
   baseline:
-    description: "Baseline JSON report path (required when command is diff)."
+    description: "Baseline JSON path (used for lint --baseline suppression or diff baseline)."
     required: false
     default: ""
   candidate:
@@ -47,10 +47,38 @@ inputs:
     description: "Maximum allowed candidate cost increase (%) for diff command."
     required: false
     default: ""
+  config:
+    description: "Optional path to .mcp-skill-gate.yaml config file for lint."
+    required: false
+    default: ""
+  cross-server-collisions:
+    description: "Set to 'true' to detect collisions and duplicates across separate servers."
+    required: false
+    default: "false"
+  provider:
+    description: "Eval backend provider: offline, openai, or anthropic."
+    required: false
+    default: "offline"
+  model:
+    description: "Optional model name when provider is openai or anthropic."
+    required: false
+    default: ""
+  step-summary:
+    description: "Append a summary to GITHUB_STEP_SUMMARY when running in GitHub Actions."
+    required: false
+    default: "true"
   python-version:
     description: "Python version to install."
     required: false
-    default: "3.11"
+    default: "3.12"
+
+outputs:
+  exit-code:
+    description: "Exit code returned by mcp-skill-gate."
+    value: ${{ steps.run_gate.outputs.exit-code }}
+  report-path:
+    description: "Path to the generated report file (empty if written only to stdout)."
+    value: ${{ steps.run_gate.outputs.report-path }}
 
 runs:
   using: "composite"
@@ -62,40 +90,121 @@ runs:
 
     - name: Install mcp-skill-gate
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
       run: |
-        python -m pip install --upgrade pip
-        pip install "${{ github.action_path }}"
+        python -m pip install --no-cache-dir "$ACTION_PATH"
 
     - name: Run mcp-skill-gate
+      id: run_gate
       shell: bash
+      env:
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_CANDIDATE: ${{ inputs.candidate }}
+        INPUT_CASSETTE: ${{ inputs.cassette }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_MAX_COST_DELTA_PCT: ${{ inputs.max-cost-delta-pct }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_CROSS_SERVER: ${{ inputs.cross-server-collisions }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
       run: |
         set -euo pipefail
-        CMD="${{ inputs.command }}"
-        ARGS=("$CMD" "--format" "${{ inputs.format }}" "--no-color")
-        if [ -n "${{ inputs.output }}" ]; then
-          ARGS+=("--output" "${{ inputs.output }}")
-        fi
-        case "$CMD" in
+        ARGS=()
+        case "$INPUT_COMMAND" in
           lint)
-            ARGS=("lint" "${{ inputs.target }}" "--format" "${{ inputs.format }}" "--fail-on" "${{ inputs.fail-on }}" "--no-color")
-            [ -n "${{ inputs.output }}" ] && ARGS+=("--output" "${{ inputs.output }}")
+            ARGS=("lint" "$INPUT_TARGET" "--format" "$INPUT_FORMAT" "--fail-on" "$INPUT_FAIL_ON" "--no-color")
+            if [ -n "$INPUT_CONFIG" ]; then
+              ARGS+=("--config" "$INPUT_CONFIG")
+            fi
+            if [ -n "$INPUT_BASELINE" ]; then
+              ARGS+=("--baseline" "$INPUT_BASELINE")
+            fi
+            if [ "$INPUT_CROSS_SERVER" = "true" ]; then
+              ARGS+=("--cross-server-collisions")
+            fi
+            if [ -n "$INPUT_OUTPUT" ]; then
+              ARGS+=("--output" "$INPUT_OUTPUT")
+            fi
             ;;
           eval)
-            ARGS=("eval" "${{ inputs.target }}" "--format" "${{ inputs.format }}" "--mode" "${{ inputs.mode }}" "--fail-on-failure" "--no-color")
-            [ -n "${{ inputs.cassette }}" ] && ARGS+=("--cassette" "${{ inputs.cassette }}")
-            [ -n "${{ inputs.output }}" ] && ARGS+=("--output" "${{ inputs.output }}")
+            ARGS=("eval" "$INPUT_TARGET" "--format" "$INPUT_FORMAT" "--mode" "$INPUT_MODE" "--provider" "$INPUT_PROVIDER" "--fail-on-failure" "--no-color")
+            if [ -n "$INPUT_MODEL" ]; then
+              ARGS+=("--model" "$INPUT_MODEL")
+            fi
+            if [ -n "$INPUT_CASSETTE" ]; then
+              ARGS+=("--cassette" "$INPUT_CASSETTE")
+            fi
+            if [ -n "$INPUT_OUTPUT" ]; then
+              ARGS+=("--output" "$INPUT_OUTPUT")
+            fi
             ;;
           diff)
-            ARGS=("diff" "${{ inputs.baseline }}" "${{ inputs.candidate }}" "--format" "${{ inputs.format }}" "--fail-on-regression" "--no-color")
-            [ -n "${{ inputs.max-cost-delta-pct }}" ] && ARGS+=("--max-cost-delta-pct" "${{ inputs.max-cost-delta-pct }}")
-            [ -n "${{ inputs.output }}" ] && ARGS+=("--output" "${{ inputs.output }}")
+            ARGS=("diff" "$INPUT_BASELINE" "$INPUT_CANDIDATE" "--format" "$INPUT_FORMAT" "--fail-on-regression" "--no-color")
+            if [ -n "$INPUT_MAX_COST_DELTA_PCT" ]; then
+              ARGS+=("--max-cost-delta-pct" "$INPUT_MAX_COST_DELTA_PCT")
+            fi
+            if [ -n "$INPUT_OUTPUT" ]; then
+              ARGS+=("--output" "$INPUT_OUTPUT")
+            fi
             ;;
           demo)
             ARGS=("demo" "--no-color")
             ;;
           *)
-            echo "Unsupported command: $CMD" >&2
+            echo "Unsupported command: $INPUT_COMMAND" >&2
             exit 2
             ;;
         esac
-        mcp-skill-gate "${ARGS[@]}"
+
+        CAPTURED_OUT="$(mktemp)"
+        trap 'rm -f "$CAPTURED_OUT"' EXIT
+
+        set +e
+        if [ -n "$INPUT_OUTPUT" ]; then
+          mcp-skill-gate "${ARGS[@]}"
+          EXIT_CODE=$?
+        else
+          mcp-skill-gate "${ARGS[@]}" | tee "$CAPTURED_OUT"
+          EXIT_CODE=${PIPESTATUS[0]}
+        fi
+        set -e
+
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          {
+            echo "exit-code=${EXIT_CODE}"
+            echo "report-path=${INPUT_OUTPUT}"
+          } >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ "$INPUT_STEP_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          if [ -n "$INPUT_OUTPUT" ] && [ -f "$INPUT_OUTPUT" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
+            cat "$INPUT_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+          elif [ -z "$INPUT_OUTPUT" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
+            cat "$CAPTURED_OUT" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### mcp-skill-gate (\`${INPUT_COMMAND}\`)"
+              echo ""
+              echo "- Exit code: \`${EXIT_CODE}\`"
+              if [ -n "$INPUT_OUTPUT" ]; then
+                echo "- Report path: \`${INPUT_OUTPUT}\`"
+              elif [ -s "$CAPTURED_OUT" ]; then
+                echo ""
+                echo '```text'
+                head -n 80 "$CAPTURED_OUT"
+                echo '```'
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+        fi
+
+        exit "$EXIT_CODE"

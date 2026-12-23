@@ -1,5 +1,6 @@
 """mcp-skill-gate: static lint, eval replay, and regression gate for MCP & SKILL.md."""
 
+from mcp_skill_gate._version import __version__
 from mcp_skill_gate.cassette import Cassette, CassetteEntry, CassetteError, CassetteMismatchError
 from mcp_skill_gate.diff import DiffReport, diff_report_files, diff_reports
 from mcp_skill_gate.evaluator import (
@@ -41,5 +42,3 @@ __all__ = [
     "evaluate_suite",
     "load_eval_suite",
 ]
-
-__version__ = "0.1.0"

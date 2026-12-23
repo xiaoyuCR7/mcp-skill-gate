@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from mcp_skill_gate._version import __version__
+
 
 class Severity(StrEnum):
     """Severity level for an audit finding."""
@@ -193,7 +195,7 @@ class Report:
     def to_dict(self) -> dict[str, Any]:
         return {
             "tool": "mcp-skill-gate",
-            "version": "0.1.0",
+            "version": __version__,
             "layer": 0,
             "target": self.target,
             "summary": self.summary(),

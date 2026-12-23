@@ -1,0 +1,6 @@
+# mcp-skill-gate repository configuration
+# Ignore intentionally broken demo fixtures so `mcp-skill-gate lint .` exits cleanly.
+
+ignore_paths:
+  - "examples/demo_skills/**"
+  - "src/mcp_skill_gate/_demo_data/**"

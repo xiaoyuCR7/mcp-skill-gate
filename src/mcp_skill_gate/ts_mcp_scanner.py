@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from mcp_skill_gate.config import path_is_ignored
 from mcp_skill_gate.models import Finding, Severity, ToolSpec
 
 TS_JS_EXTENSIONS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"})
@@ -39,22 +40,23 @@ _LIST_TOOLS_HANDLER_RE = re.compile(
 _CONST_OBJ_RE = re.compile(
     r"\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*\{"
 )
+_CONST_ARR_RE = re.compile(
+    r"\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*\["
+)
 _CONST_STR_RE = re.compile(
     r"""\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(['"`])((?:\\.|(?!\2).)*?)\2"""
 )
 _CONST_ZOD_RE = re.compile(
     r"\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*z\.object\s*\("
 )
-_ZOD_FIELD_RE = re.compile(
-    r"""(?:^|[,{\n])\s*(?:(['"])([A-Za-z0-9_.-]+)\1|([A-Za-z_$][A-Za-z0-9_$]*))\s*:\s*z\.([a-zA-Z]+)([^,\n}]*)"""
-)
-_PROP_KEY_RE = re.compile(
-    r"""(?:^|[,{\n])\s*(?:(['"])([A-Za-z0-9_.-]+)\1|([A-Za-z_$][A-Za-z0-9_$]*))\s*:"""
-)
 _TOOL_NAME_FILTER_RE = re.compile(r"(?:\.registerTool|\.tool|ListToolsRequestSchema)")
 _NON_TOOL_RECEIVERS = frozenset({
     "console", "math", "json", "object", "array", "string", "promise",
     "path", "fs", "process", "zod", "z", "expect", "assert", "it", "describe", "test",
+})
+_REGEX_PRECEDING_CHARS = frozenset("([,{;:=!?&|^~+-%<>\n")
+_REGEX_PRECEDING_KEYWORDS = frozenset({
+    "return", "case", "throw", "in", "of", "typeof", "void", "delete", "await", "yield",
 })
 
 _ZOD_TYPE_MAP = {
@@ -68,6 +70,7 @@ _ZOD_TYPE_MAP = {
     "enum": "string",
     "nativeEnum": "string",
     "literal": "string",
+    "date": "string",
 }
 
 
@@ -108,8 +111,59 @@ def iter_ts_js_files(root: Path) -> list[Path]:
     return files
 
 
+def _can_start_regex(src: str, idx: int) -> bool:
+    """Return True if a '/' at src[idx] can lexically start a JS/TS regex literal."""
+    j = idx - 1
+    saw_newline = False
+    while j >= 0 and src[j] in (" ", "\t", "\r", "\n"):
+        if src[j] == "\n":
+            saw_newline = True
+        j -= 1
+    if j < 0:
+        return True
+    prev = src[j]
+    if prev in _REGEX_PRECEDING_CHARS:
+        return True
+    if saw_newline:
+        return True
+    if prev.isalnum() or prev in ("_", "$"):
+        end = j + 1
+        while j >= 0 and (src[j].isalnum() or src[j] in ("_", "$")):
+            j -= 1
+        word = src[j + 1 : end]
+        return word in _REGEX_PRECEDING_KEYWORDS
+    return False
+
+
+def _skip_regex_literal(src: str, start: int) -> int:
+    """Return index immediately after a JS/TS regex literal starting at start, or -1."""
+    n = len(src)
+    i = start + 1
+    in_class = False
+    while i < n:
+        c = src[i]
+        if c == "\n":
+            return -1
+        if c == "\\" and i + 1 < n:
+            if src[i + 1] == "\n":
+                return -1
+            i += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif c == "/" and not in_class:
+            i += 1
+            while i < n and src[i].isalpha():
+                i += 1
+            return i
+        i += 1
+    return -1
+
+
 def _mask_comments(src: str) -> str:
-    """Replace // and /* */ comments with spaces while preserving line numbers and strings."""
+    """Replace // and /* */ comments with spaces while preserving line numbers, strings, regex."""
     out: list[str] = []
     n = len(src)
     i = 0
@@ -152,13 +206,20 @@ def _mask_comments(src: str) -> str:
                 out.append("\n" if c == "\n" else " ")
                 i += 1
             continue
+        # Regex literal
+        if ch == "/" and _can_start_regex(src, i):
+            end = _skip_regex_literal(src, i)
+            if end != -1:
+                out.append(src[i:end])
+                i = end
+                continue
         out.append(ch)
         i += 1
     return "".join(out)
 
 
 def _find_matching(src: str, open_idx: int, open_ch: str, close_ch: str) -> int:
-    """Find matching closing delimiter starting at open_idx, ignoring strings."""
+    """Find matching closing delimiter starting at open_idx, ignoring strings and regexes."""
     depth = 0
     n = len(src)
     i = open_idx
@@ -176,6 +237,11 @@ def _find_matching(src: str, open_idx: int, open_ch: str, close_ch: str) -> int:
                 if c == quote:
                     break
             continue
+        if ch == "/" and _can_start_regex(src, i):
+            end = _skip_regex_literal(src, i)
+            if end != -1:
+                i = end
+                continue
         if ch == open_ch:
             depth += 1
         elif ch == close_ch:
@@ -187,7 +253,7 @@ def _find_matching(src: str, open_idx: int, open_ch: str, close_ch: str) -> int:
 
 
 def _split_top_level(text: str, sep: str = ",") -> list[str]:
-    """Split text on sep at bracket/brace/paren depth 0, respecting string literals."""
+    """Split text on sep at depth 0, respecting string and regex literals."""
     parts: list[str] = []
     start = 0
     depth_paren = 0
@@ -209,6 +275,11 @@ def _split_top_level(text: str, sep: str = ",") -> list[str]:
                 if c == quote:
                     break
             continue
+        if ch == "/" and _can_start_regex(text, i):
+            end = _skip_regex_literal(text, i)
+            if end != -1:
+                i = end
+                continue
         if ch == "(":
             depth_paren += 1
         elif ch == ")":
@@ -255,7 +326,6 @@ def _eval_string_expr(expr: str, str_consts: dict[str, str] | None = None) -> st
     if str_consts and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", s):
         return str_consts.get(s)
 
-    # Split on top-level '+' to handle "line 1 " + "line 2"
     parts = _split_top_level(s, sep="+")
     if len(parts) > 1:
         resolved: list[str] = []
@@ -269,21 +339,35 @@ def _eval_string_expr(expr: str, str_consts: dict[str, str] | None = None) -> st
     if len(s) >= 2 and s[0] in ("'", '"', "`") and s[-1] == s[0]:
         inner = s[1:-1]
         if s[0] == "`" and "${" in inner:
-            return None
+            if str_consts:
+                inner = re.sub(
+                    r"\$\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\}",
+                    lambda m: str_consts[m.group(1)] if m.group(1) in str_consts else m.group(0),
+                    inner,
+                )
+            if "${" in inner:
+                return None
         return _unescape_js_string(inner)
     return None
 
 
-def _extract_object_props(obj_text: str) -> dict[str, str]:
+def _extract_object_props(
+    obj_text: str,
+    obj_consts: dict[str, dict[str, str]] | None = None,
+) -> dict[str, str]:
     """Extract top-level key -> raw value expression mapping from a JS/TS object literal."""
     body = obj_text.strip()
     if body.startswith("{") and body.endswith("}"):
         body = body[1:-1]
     props: dict[str, str] = {}
     for entry in _split_top_level(body, sep=","):
-        if not entry or entry.startswith("..."):
+        if not entry:
             continue
-        # Find first top-level ':'
+        if entry.startswith("..."):
+            spread_name = entry[3:].strip()
+            if obj_consts and spread_name in obj_consts:
+                props.update(obj_consts[spread_name])
+            continue
         depth_p = depth_b = depth_k = 0
         colon_idx = -1
         i = 0
@@ -317,7 +401,6 @@ def _extract_object_props(obj_text: str) -> dict[str, str]:
                 break
             i += 1
         if colon_idx == -1:
-            # Shorthand property like `{ inputSchema }`
             key = entry.strip()
             if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", key):
                 props[key] = key
@@ -367,7 +450,7 @@ def _zod_object_to_json_schema(obj_body: str) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
             continue
         prop: dict[str, Any] = {}
-        zmatch = re.match(r"z\.([A-Za-z]+)\s*\(", val)
+        zmatch = re.match(r"z\.(?:coerce\.)?([A-Za-z]+)\s*\(", val)
         if zmatch:
             zkind = zmatch.group(1)
             mapped = _ZOD_TYPE_MAP.get(zkind)
@@ -378,7 +461,6 @@ def _zod_object_to_json_schema(obj_body: str) -> dict[str, Any]:
             elif zkind not in ("any", "unknown"):
                 prop["type"] = "string"
         else:
-            # Non-zod reference; leave untyped only if clearly dynamic.
             prop["type"] = "string"
 
         is_optional = ".optional(" in val or ".default(" in val or ".nullish(" in val
@@ -396,12 +478,10 @@ def _parse_input_schema(
     s = raw.strip()
     if not s:
         return None
-    # Direct local schema const reference (e.g. EchoSchema or EchoSchema.shape)
     ref_match = re.fullmatch(r"([A-Za-z_$][A-Za-z0-9_$]*)(?:\.shape)?", s)
     if ref_match and ref_match.group(1) in zod_consts:
         return zod_consts[ref_match.group(1)]
 
-    # Wrapper helper like jsonSchema2020(ReadTextFileArgsSchema.shape)
     wrap_match = re.match(r"[A-Za-z_$][A-Za-z0-9_$]*\s*\((.*)\)\s*$", s, re.DOTALL)
     if wrap_match and not s.startswith("z."):
         inner = wrap_match.group(1).strip()
@@ -411,7 +491,6 @@ def _parse_input_schema(
         if inner.startswith("{") and "z." in inner:
             return _zod_object_to_json_schema(inner)
 
-    # Inline z.object({ ... })
     if s.startswith("z.object("):
         open_idx = s.find("(")
         close_idx = _find_matching(s, open_idx, "(", ")")
@@ -421,7 +500,6 @@ def _parse_input_schema(
                 return _zod_object_to_json_schema(inner)
         return {"type": "object", "properties": {}, "required": []}
 
-    # Bare object literal: either Zod shape `{ a: z.string() }` or JSON Schema `{ type: "object" }`
     if s.startswith("{") and s.endswith("}"):
         props = _extract_object_props(s)
         if props.get("type") and _eval_string_expr(props["type"]) == "object":
@@ -451,9 +529,27 @@ def _parse_input_schema(
     return None
 
 
+def _parse_output_schema(
+    raw: str | None, zod_consts: dict[str, dict[str, Any]]
+) -> Any:
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s == "null":
+        return "null"
+    return _parse_input_schema(s, zod_consts)
+
+
 def _collect_local_consts(
     clean: str,
-) -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, dict[str, Any]]]:
+) -> tuple[
+    dict[str, str],
+    dict[str, dict[str, str]],
+    dict[str, dict[str, Any]],
+    dict[str, list[str]],
+]:
     str_consts: dict[str, str] = {}
     for m in _CONST_STR_RE.finditer(clean):
         var_name, quote, inner = m.group(1), m.group(2), m.group(3)
@@ -479,7 +575,16 @@ def _collect_local_consts(
         if close_idx != -1:
             obj_consts.setdefault(var_name, _extract_object_props(clean[open_idx : close_idx + 1]))
 
-    return str_consts, obj_consts, zod_consts
+    arr_consts: dict[str, list[str]] = {}
+    for m in _CONST_ARR_RE.finditer(clean):
+        var_name = m.group(1)
+        open_idx = m.end() - 1
+        close_idx = _find_matching(clean, open_idx, "[", "]")
+        if close_idx != -1:
+            items = _split_top_level(clean[open_idx + 1 : close_idx], sep=",")
+            arr_consts.setdefault(var_name, items)
+
+    return str_consts, obj_consts, zod_consts, arr_consts
 
 
 def _line_of(src: str, offset: int) -> int:
@@ -492,7 +597,7 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
         return []
 
     clean = _mask_comments(raw.replace("\r\n", "\n"))
-    str_consts, obj_consts, zod_consts = _collect_local_consts(clean)
+    str_consts, obj_consts, zod_consts, arr_consts = _collect_local_consts(clean)
     tools: list[ToolSpec] = []
     seen_keys: set[tuple[str, int]] = set()
 
@@ -516,7 +621,7 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
             continue
         cfg_raw = args[1].strip()
         if cfg_raw.startswith("{"):
-            props = _extract_object_props(cfg_raw)
+            props = _extract_object_props(cfg_raw, obj_consts=obj_consts)
         elif re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", cfg_raw) and cfg_raw in obj_consts:
             props = obj_consts[cfg_raw]
         else:
@@ -524,6 +629,7 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
         title = _eval_string_expr(props.get("title", ""), str_consts)
         desc = _eval_string_expr(props.get("description", ""), str_consts) or ""
         input_schema = _parse_input_schema(props.get("inputSchema"), zod_consts)
+        output_schema = _parse_output_schema(props.get("outputSchema"), zod_consts)
         annotations = _parse_annotations(props.get("annotations"))
         _append(
             ToolSpec(
@@ -535,6 +641,7 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
                 source="typescript",
                 annotations=annotations,
                 title=title.strip() if title else None,
+                output_schema=output_schema,
             )
         )
 
@@ -555,7 +662,6 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
         desc = ""
         input_schema: dict[str, Any] | None = None
         annotations: dict[str, Any] = {}
-        # Drop trailing handler callback (arrow/function/identifier)
         middle = args[1:-1] if len(args) >= 3 else []
         for idx, arg in enumerate(middle):
             s = arg.strip()
@@ -589,32 +695,48 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
             )
         )
 
-    # 3. server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...] }))
+    # 3. server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...] | TOOLS }))
     for m in _LIST_TOOLS_HANDLER_RE.finditer(clean):
         open_idx = clean.find("(", m.start())
         close_idx = _find_matching(clean, open_idx, "(", ")")
         if close_idx == -1:
             continue
         handler_body = clean[open_idx:close_idx]
+        candidate_groups: list[tuple[int, list[str]]] = []
+
         for tmatch in re.finditer(r"\btools\s*:\s*\[", handler_body):
             arr_start = tmatch.end() - 1
             arr_end = _find_matching(handler_body, arr_start, "[", "]")
-            if arr_end == -1:
-                continue
-            items = _split_top_level(handler_body[arr_start + 1 : arr_end], sep=",")
+            if arr_end != -1:
+                items = _split_top_level(handler_body[arr_start + 1 : arr_end], sep=",")
+                candidate_groups.append((open_idx + tmatch.start(), items))
+
+        for tmatch in re.finditer(r"\btools\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)", handler_body):
+            ref_name = tmatch.group(1)
+            if ref_name in arr_consts:
+                candidate_groups.append((open_idx + tmatch.start(), arr_consts[ref_name]))
+
+        for tmatch in re.finditer(r"\{\s*tools\s*\}", handler_body):
+            if "tools" in arr_consts:
+                candidate_groups.append((open_idx + tmatch.start(), arr_consts["tools"]))
+
+        for abs_pos, items in candidate_groups:
             for item in items:
                 s = item.strip()
-                if not s.startswith("{"):
+                if s.startswith("{"):
+                    props = _extract_object_props(s, obj_consts=obj_consts)
+                elif re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", s) and s in obj_consts:
+                    props = obj_consts[s]
+                else:
                     continue
-                props = _extract_object_props(s)
                 tool_name = _eval_string_expr(props.get("name", ""), str_consts)
                 if not tool_name:
                     continue
                 title = _eval_string_expr(props.get("title", ""), str_consts)
                 desc = _eval_string_expr(props.get("description", ""), str_consts) or ""
                 input_schema = _parse_input_schema(props.get("inputSchema"), zod_consts)
+                output_schema = _parse_output_schema(props.get("outputSchema"), zod_consts)
                 annotations = _parse_annotations(props.get("annotations"))
-                abs_pos = open_idx + tmatch.start()
                 _append(
                     ToolSpec(
                         name=tool_name.strip(),
@@ -625,13 +747,18 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
                         source="typescript",
                         annotations=annotations,
                         title=title.strip() if title else None,
+                        output_schema=output_schema,
                     )
                 )
 
     return tools
 
 
-def scan_ts_js_mcp_files(target: Path) -> tuple[list[ToolSpec], list[Finding]]:
+def scan_ts_js_mcp_files(
+    target: Path,
+    *,
+    ignore_paths: list[str] | None = None,
+) -> tuple[list[ToolSpec], list[Finding]]:
     """Scan TypeScript/JavaScript files under target for MCP tools and SSE deprecations."""
     tools: list[ToolSpec] = []
     findings: list[Finding] = []
@@ -641,6 +768,9 @@ def scan_ts_js_mcp_files(target: Path) -> tuple[list[ToolSpec], list[Finding]]:
             rel_path = fpath.relative_to(target).as_posix() if target.is_dir() else fpath.name
         except ValueError:
             rel_path = fpath.as_posix()
+
+        if path_is_ignored(rel_path, ignore_paths):
+            continue
 
         try:
             st = fpath.stat()
@@ -667,9 +797,10 @@ def scan_ts_js_mcp_files(target: Path) -> tuple[list[ToolSpec], list[Finding]]:
             )
             continue
 
-        sse_match = _DEPRECATED_TS_SSE_RE.search(raw)
+        clean = _mask_comments(raw.replace("\r\n", "\n"))
+        sse_match = _DEPRECATED_TS_SSE_RE.search(clean)
         if sse_match:
-            sse_line = raw.count("\n", 0, sse_match.start()) + 1
+            sse_line = _line_of(clean, sse_match.start())
             findings.append(
                 Finding(
                     rule_id="MCP_DEPRECATED_SSE_TRANSPORT",

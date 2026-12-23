@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a crash, incorrect CLI behavior, or broken reporter output.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Command run and minimal `SKILL.md` / MCP tool fixture.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "mcp-skill-gate 0.1.0, Python 3.12, Ubuntu 24.04"
+    validations:
+      required: true

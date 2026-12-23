@@ -7,6 +7,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from mcp_skill_gate._version import __version__
+
+_MESSAGE_SENSITIVE_RULES = frozenset(
+    {
+        "MCP_UNTYPED_SCHEMA",
+        "MCP_INVALID_HEADER_HINT",
+        "SKILL_BROKEN_LINK",
+        "SKILL_INVALID_FIELD_TYPE",
+    }
+)
+
 
 @dataclass(slots=True)
 class RoutingChange:
@@ -66,7 +77,7 @@ class DiffReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "tool": "mcp-skill-gate",
-            "version": "0.1.0",
+            "version": __version__,
             "kind": f"diff-{self.kind}",
             "baseline": self.baseline_label,
             "candidate": self.candidate_label,
@@ -83,7 +94,7 @@ class DiffReport:
 
 def _pct_delta(base: float, cand: float) -> float | None:
     if base == 0:
-        return None if cand == 0 else 100.0
+        return None
     return ((cand - base) / base) * 100.0
 
 
@@ -136,6 +147,9 @@ def diff_eval_reports(
     routing_changes: list[RoutingChange] = []
     arg_mutations: list[ArgMutation] = []
 
+    added_cases = sorted(set(cand_cases) - set(base_cases))
+    removed_cases = sorted(set(base_cases) - set(cand_cases))
+
     for case_id in sorted(set(base_cases) & set(cand_cases)):
         b = base_cases[case_id]
         c = cand_cases[case_id]
@@ -180,6 +194,12 @@ def diff_eval_reports(
                     )
                 )
 
+    for case_id in added_cases:
+        c = cand_cases[case_id]
+        if not bool(c.get("passed", False)):
+            new_failures.append(case_id)
+    new_failures.sort()
+
     b_sum = baseline.get("summary", {})
     c_sum = candidate.get("summary", {})
     b_steps = int(b_sum.get("total_steps", sum(c.get("steps", 0) for c in base_cases.values())))
@@ -194,7 +214,7 @@ def diff_eval_reports(
     )
 
     cost_pct = _pct_delta(b_cost, c_cost)
-    deltas = {
+    deltas: dict[str, Any] = {
         "steps": {"baseline": b_steps, "candidate": c_steps, "delta": c_steps - b_steps},
         "tokens": {"baseline": b_tokens, "candidate": c_tokens, "delta": c_tokens - b_tokens},
         "cost_usd": {
@@ -208,18 +228,21 @@ def diff_eval_reports(
             "candidate": c_sum.get("trigger_f1"),
         },
     }
+    if added_cases:
+        deltas["added_cases"] = added_cases
+    if removed_cases:
+        deltas["removed_cases"] = removed_cases
 
     reasons: list[str] = []
     if new_failures:
         reasons.append(f"{len(new_failures)} newly failing case(s): {', '.join(new_failures)}")
-    if (
-        max_cost_delta_pct is not None
-        and cost_pct is not None
-        and cost_pct > max_cost_delta_pct
-    ):
-        reasons.append(
-            f"Cost delta +{cost_pct:.1f}% exceeds max threshold +{max_cost_delta_pct:.1f}%"
-        )
+    if max_cost_delta_pct is not None:
+        if cost_pct is not None and cost_pct > max_cost_delta_pct:
+            reasons.append(
+                f"Cost delta +{cost_pct:.1f}% exceeds max threshold +{max_cost_delta_pct:.1f}%"
+            )
+        elif b_cost == 0 and c_cost > 0:
+            reasons.append(f"Cost increased from $0.000000 to ${c_cost:.6f}")
 
     verdict = "REGRESSION" if reasons else "PASS"
     return DiffReport(
@@ -238,10 +261,16 @@ def diff_eval_reports(
 
 
 def _finding_key(item: dict[str, Any]) -> str:
-    return (
-        f"{item.get('severity')}:{item.get('rule_id')}"
-        f":{item.get('path')}:{item.get('target') or ''}"
-    )
+    rule_id = item.get("rule_id")
+    target = item.get("target") or ""
+    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    detail_key = meta.get("detail_key")
+    base = f"{item.get('severity')}:{rule_id}:{item.get('path')}:{target}"
+    if detail_key is not None and str(detail_key) != "":
+        return f"{base}:{detail_key}"
+    if not target or rule_id in _MESSAGE_SENSITIVE_RULES:
+        return f"{base}:{str(item.get('message') or '').strip()}"
+    return base
 
 
 def diff_lint_reports(

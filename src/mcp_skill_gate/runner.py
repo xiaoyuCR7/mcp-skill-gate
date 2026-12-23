@@ -44,8 +44,12 @@ def run_layer0_audit(
         else cross_server_collisions
     )
 
-    skills, skill_findings = scan_skills(target_path)
-    tools, mcp_findings = scan_mcp_tools(target_path, cross_server=use_cross_server)
+    skills, skill_findings = scan_skills(target_path, ignore_paths=active_config.ignore_paths)
+    tools, mcp_findings = scan_mcp_tools(
+        target_path,
+        cross_server=use_cross_server,
+        ignore_paths=active_config.ignore_paths,
+    )
 
     if active_config.ignore_paths:
         skills = [s for s in skills if not path_is_ignored(s.path, active_config.ignore_paths)]

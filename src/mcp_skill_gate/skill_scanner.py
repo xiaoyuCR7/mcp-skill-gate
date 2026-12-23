@@ -6,9 +6,11 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 
+from mcp_skill_gate.config import path_is_ignored
 from mcp_skill_gate.models import Finding, Severity, SkillSpec
 
 IGNORED_DIRS = {
@@ -28,6 +30,7 @@ IGNORED_DIRS = {
 MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 VALID_NAME_RE = re.compile(r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$")
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+INLINE_CODE_RE = re.compile(r"`[^`]*`")
 FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
 MAX_SKILL_LINES = 500
@@ -70,17 +73,28 @@ BOUNDARY_CUES = (
     "out of scope",
     "do not trigger",
     "skip when",
+    "不要用于",
+    "不要使用",
+    "不适用于",
+    "请勿用于",
+    "仅用于",
+    "适用场景",
+    "不适用",
+    "禁止用于",
+    "不要触发",
+    "使用边界",
 )
 
 
 def _iter_skill_files(root: Path) -> list[Path]:
     if root.is_file():
-        return [root] if root.name == "SKILL.md" else []
+        return [root] if root.name.lower() == "skill.md" else []
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
-        if "SKILL.md" in filenames:
-            files.append(Path(dirpath) / "SKILL.md")
+        for fname in sorted(filenames):
+            if fname.lower() == "skill.md":
+                files.append(Path(dirpath) / fname)
     return files
 
 
@@ -124,7 +138,8 @@ def _extract_relative_links(body: str) -> list[str]:
             continue
         if in_code_block:
             continue
-        for raw_target in MARKDOWN_LINK_RE.findall(line):
+        line_no_inline_code = INLINE_CODE_RE.sub("", line)
+        for raw_target in MARKDOWN_LINK_RE.findall(line_no_inline_code):
             stripped_raw = raw_target.strip()
             # Skip angle-bracket or brace template placeholders like <url> or {path}
             if (
@@ -136,7 +151,9 @@ def _extract_relative_links(body: str) -> list[str]:
             if (
                 not target
                 or target.startswith("#")
-                or target.startswith(("http://", "https://", "mailto:", "file://"))
+                or target.startswith(
+                    ("http://", "https://", "mailto:", "file://", "tel:", "data:", "javascript:")
+                )
             ):
                 continue
             target_no_anchor = target.split("#", 1)[0].split("?", 1)[0]
@@ -154,7 +171,11 @@ def _extract_relative_links(body: str) -> list[str]:
     return links
 
 
-def scan_skills(target: Path) -> tuple[list[SkillSpec], list[Finding]]:
+def scan_skills(
+    target: Path,
+    *,
+    ignore_paths: list[str] | None = None,
+) -> tuple[list[SkillSpec], list[Finding]]:
     """Scan a file or directory for SKILL.md files and return specs + findings."""
     skills: list[SkillSpec] = []
     findings: list[Finding] = []
@@ -162,6 +183,23 @@ def scan_skills(target: Path) -> tuple[list[SkillSpec], list[Finding]]:
 
     for skill_path in _iter_skill_files(target):
         rel_path = _display_path(skill_path, target)
+        if path_is_ignored(rel_path, ignore_paths):
+            continue
+        if skill_path.name != "SKILL.md":
+            findings.append(
+                Finding(
+                    rule_id="SKILL_INVALID_FILENAME",
+                    severity=Severity.ERROR,
+                    category="skill",
+                    message=(
+                        f"Skill file `{skill_path.name}` must be named `SKILL.md` "
+                        "(case-sensitive per agentskills.io spec)."
+                    ),
+                    path=rel_path,
+                    line=1,
+                    suggestion="Rename the file to `SKILL.md`.",
+                )
+            )
         try:
             if skill_path.stat().st_size > MAX_SKILL_FILE_BYTES:
                 findings.append(
@@ -299,7 +337,7 @@ def scan_skills(target: Path) -> tuple[list[SkillSpec], list[Finding]]:
                 )
             parent_dir = skill_path.parent.name
             if (
-                skill_path.name == "SKILL.md"
+                skill_path.name.lower() == "skill.md"
                 and parent_dir
                 and parent_dir not in {".", ""}
                 and parent_dir != name
@@ -416,6 +454,7 @@ def scan_skills(target: Path) -> tuple[list[SkillSpec], list[Finding]]:
                         path=rel_path,
                         line=1,
                         target=name or None,
+                        metadata={"detail_key": "compatibility"},
                     )
                 )
             elif len(compat) > MAX_COMPATIBILITY_CHARS:
@@ -444,6 +483,7 @@ def scan_skills(target: Path) -> tuple[list[SkillSpec], list[Finding]]:
                         path=rel_path,
                         line=1,
                         target=name or None,
+                        metadata={"detail_key": bool_field},
                     )
                 )
         if "metadata" in frontmatter and not isinstance(frontmatter["metadata"], dict):
@@ -456,6 +496,7 @@ def scan_skills(target: Path) -> tuple[list[SkillSpec], list[Finding]]:
                     path=rel_path,
                     line=1,
                     target=name or None,
+                    metadata={"detail_key": "metadata"},
                 )
             )
 
@@ -498,7 +539,7 @@ def scan_skills(target: Path) -> tuple[list[SkillSpec], list[Finding]]:
 
         links = _extract_relative_links(body)
         for link in links:
-            resolved = (skill_path.parent / link).resolve()
+            resolved = (skill_path.parent / unquote(link)).resolve()
             if not resolved.exists():
                 findings.append(
                     Finding(
@@ -509,6 +550,7 @@ def scan_skills(target: Path) -> tuple[list[SkillSpec], list[Finding]]:
                         path=rel_path,
                         target=name or None,
                         suggestion="Fix the relative path or commit the referenced asset.",
+                        metadata={"detail_key": link},
                     )
                 )
 

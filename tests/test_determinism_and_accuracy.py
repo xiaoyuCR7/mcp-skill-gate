@@ -122,7 +122,8 @@ server.tool("beta_two", "Delete workspace note permanently.", {}, async () => ({
     outputs: list[str] = []
     for seed in ("0", "1", "42", "999"):
         env = os.environ.copy()
-        env["PYTHONPATH"] = repo_src
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [repo_src, existing_pp]))
         env["PYTHONHASHSEED"] = seed
         proc = subprocess.run(
             [sys.executable, "-m", "mcp_skill_gate", "lint", str(tmp_path), "--format", "json"],
