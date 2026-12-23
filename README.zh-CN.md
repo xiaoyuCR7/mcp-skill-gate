@@ -178,3 +178,55 @@ jobs:
 - **MCP（`2026-07-28`）**：校验 `title`、`outputSchema`（非 `null` 对象）、`x-mcp-header`、`annotations` 冲突（`readOnlyHint` 与 `destructiveHint`）、推荐的零参数 `{"type": "object", "additionalProperties": false}` 输入 schema、已弃用的 `HTTP+SSE` 传输用法（建议使用 Streamable HTTP），以及 `server.json` Registry 清单。
 - **Agent Skills（`SKILL.md` / `agentskills.io`）**：校验 `name`（`<= 64` 字符且与父目录同名）、`description`（`<= 1024` 字符）、`compatibility`（`<= 500` 字符）、`metadata` 映射、扩展布尔字段（`disable-model-invocation`、`user-invocable`），并跳过 `[Title](URL)` 等 Markdown 模板占位链接。
 - **目录过滤**：目录级 MCP 扫描默认跳过 `tests/`、`test/`、`snapshots/` 与 `__snapshots__/` 下的 JSON 测试快照文件，避免快照与正式工具定义产生误报冲突。
+---
+
+## 配置文件、基线抑制与实时录制
+
+### `.mcp-skill-gate.yaml`（扫描根目录自动发现，或通过 `--config <path>` 指定）
+
+```yaml
+ignore_rules:
+  - SKILL_MISSING_BOUNDARIES
+ignore_paths:
+  - "vendor/**"
+severity_overrides:
+  MCP_SHORT_DESCRIPTION: info
+collision_threshold:
+  moderate_jaccard: 0.35
+  high_jaccard: 0.55
+cross_server_collisions: false
+```
+
+默认按服务端/包根目录限定触发词冲突与重名工具检测范围，避免多服务 monorepo 与 `examples/` 目录产生跨服务误报。如需全局跨服务检测，可显式传入 `--cross-server-collisions`。
+
+### 基线抑制（增量接入 CI）
+
+```bash
+# 1. 生成与行号无关的稳定指纹基线
+mcp-skill-gate lint . --write-baseline .mcp-skill-gate-baseline.json
+
+# 2. CI 仅对新增问题返回非零退出码
+mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
+```
+
+### 实时录制评测（`eval --mode record`）
+
+内置基于 Python 标准库 `urllib.request` 的零依赖 HTTP 后端，支持 OpenAI 与 Anthropic 兼容接口（API Key 仅从环境变量读取，绝不写入磁带），录制后可在无 Key 的 CI 中严格离线回放：
+
+```bash
+export OPENAI_API_KEY="sk-..."
+mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
+  --provider openai --model gpt-4o-mini \
+  --cassette eval.cassette.jsonl --mode record
+
+# CI 严格离线回放（无需 API Key）
+mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
+  --provider openai --model gpt-4o-mini \
+  --cassette eval.cassette.jsonl --mode strict --fail-on-failure
+```
+
+可通过 `pip install .`、`pipx`/`uvx` 安装运行，或使用 `python3 -m build` 构建 wheel 与 sdist：
+
+```bash
+python3 -m build
+```

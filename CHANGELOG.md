@@ -26,3 +26,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skipped markdown template placeholder links (`[Title](URL)`, `<url>`, `path/to/...`) in `SKILL_BROKEN_LINK` checks.
 - Skipped `tests/` and `snapshots/` JSON fixture files during directory MCP scans to prevent snapshot collisions with production tools.
 - Fixed Python annotation type mapping to match exact type tokens instead of substring checks.
+## [Unreleased]
+
+### Added
+- **Repository configuration** (`.mcp-skill-gate.yaml` / `--config`): supports `ignore_rules`, `ignore_paths` (glob), `severity_overrides`, `collision_threshold`, and `cross_server_collisions`, auto-discovered at the scan root.
+- **Baseline suppression** (`--write-baseline`, `--baseline`): writes and loads stable SHA-256 finding fingerprints independent of volatile line-number shifts so CI gates fail only on newly introduced issues.
+- **Zero-dependency live recording backends** (`src/mcp_skill_gate/live_backends.py`): supports `--provider openai` and `--provider anthropic` (OpenAI/Anthropic-compatible HTTP APIs via stdlib `urllib.request`, API keys read strictly from environment variables) to record real responses into deterministic JSONL cassettes for strict offline CI replay.
+
+### Changed
+- **Server-scoped collision & duplicate detection**: scopes `MCP_DUPLICATE_TOOL_NAME` and pairwise trigger collisions by package/server root by default (with `--cross-server-collisions` opt-in), skips Jest `__tests__` directories, and refines generic boilerplate stopwords.
+
+### Fixed
+- Treated container directories (`examples/`, `snippets/`, `demos/`) with a shared `pyproject.toml` as multi-server containers so independent snippet scripts do not falsely collide with each other.

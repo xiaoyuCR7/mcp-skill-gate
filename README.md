@@ -178,3 +178,57 @@ jobs:
 - **MCP (`2026-07-28`)**: validates `title`, `outputSchema` (non-null object), `x-mcp-header`, `annotations` conflicts (`readOnlyHint` vs `destructiveHint`), recommended zero-argument `{"type": "object", "additionalProperties": false}` input schemas, deprecated `HTTP+SSE` transport idioms (prefer Streamable HTTP), and `server.json` Registry manifests.
 - **Agent Skills (`SKILL.md` / `agentskills.io`)**: validates `name` (`<= 64` chars, matches parent directory), `description` (`<= 1024` chars), `compatibility` (`<= 500` chars), `metadata` mappings, boolean extended fields (`disable-model-invocation`, `user-invocable`), and skips markdown template placeholder links such as `[Title](URL)`.
 - **Directory Hygiene**: skips `tests/`, `test/`, `snapshots/`, and `__snapshots__/` JSON fixture files during directory MCP scans so test snapshots do not collide with production tool definitions.
+---
+
+## Configuration, Baselines & Live Recording
+
+### `.mcp-skill-gate.yaml` (auto-discovered at scan root, or `--config <path>`)
+
+```yaml
+ignore_rules:
+  - SKILL_MISSING_BOUNDARIES
+ignore_paths:
+  - "vendor/**"
+severity_overrides:
+  MCP_SHORT_DESCRIPTION: info
+collision_threshold:
+  moderate_jaccard: 0.35
+  high_jaccard: 0.55
+cross_server_collisions: false
+```
+
+By default, trigger collisions and duplicate tool names are scoped per server/package root so multi-server monorepos and `examples/` directories stay clean. Pass `--cross-server-collisions` to opt into monorepo-wide checks.
+
+### Baseline suppression for incremental CI adoption
+
+```bash
+# 1. Capture existing findings using stable line-independent fingerprints
+mcp-skill-gate lint . --write-baseline .mcp-skill-gate-baseline.json
+
+# 2. Gate CI so only newly introduced issues fail the build
+mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
+```
+
+### Live eval recording (`eval --mode record`)
+
+Record responses from any OpenAI-compatible or Anthropic-compatible HTTP endpoint using Python's stdlib (`urllib.request`, API keys read strictly from environment variables and never written to cassettes), then replay strictly offline in CI:
+
+```bash
+export OPENAI_API_KEY="sk-..."
+mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
+  --provider openai --model gpt-4o-mini \
+  --cassette eval.cassette.jsonl --mode record
+
+# Strict offline replay in CI (zero API keys needed)
+mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
+  --provider openai --model gpt-4o-mini \
+  --cassette eval.cassette.jsonl --mode strict --fail-on-failure
+```
+
+Install via `pipx` / `uvx` once published, or build locally with `python3 -m build`:
+
+```bash
+pip install .
+# or build wheel + sdist
+python3 -m build
+```
