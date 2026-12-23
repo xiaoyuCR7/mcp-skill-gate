@@ -158,6 +158,7 @@ def _python_tools_from_ast(tree: ast.AST, rel_path: str) -> list[ToolSpec]:
 
         tool_name = _decorator_kwarg_str(matched_dec, "name") or node.name
         tool_title = _decorator_kwarg_str(matched_dec, "title")
+        tool_version = _decorator_kwarg_str(matched_dec, "version")
         description = _decorator_kwarg_str(matched_dec, "description") or (
             ast.get_docstring(node) or ""
         )
@@ -206,6 +207,7 @@ def _python_tools_from_ast(tree: ast.AST, rel_path: str) -> list[ToolSpec]:
                 line=node.lineno,
                 source="python",
                 title=tool_title.strip() if tool_title else None,
+                version=tool_version.strip() if tool_version else None,
             )
         )
     return tools
@@ -221,6 +223,7 @@ def _audit_single_tool(tool: ToolSpec, findings: list[Finding]) -> None:
                 message="MCP tool definition has an empty `name`.",
                 path=tool.path,
                 line=tool.line,
+                suggestion="Set a non-empty snake_case or kebab-case tool `name`.",
             )
         )
         return
@@ -238,6 +241,7 @@ def _audit_single_tool(tool: ToolSpec, findings: list[Finding]) -> None:
                 path=tool.path,
                 line=tool.line,
                 target=tool.name,
+                suggestion=f"Rename `{tool.name}` to lowercase snake_case or kebab-case.",
             )
         )
 
@@ -304,6 +308,11 @@ def _audit_single_tool(tool: ToolSpec, findings: list[Finding]) -> None:
                         path=tool.path,
                         line=tool.line,
                         target=tool.name,
+                        suggestion=(
+                            'Add `properties`, or use '
+                            '`{"type": "object", "additionalProperties": false}` '
+                            "for zero-argument tools."
+                        ),
                     )
                 )
         elif isinstance(props, dict):
@@ -584,7 +593,9 @@ def scan_mcp_tools(
                     )
                 )
             continue
-        if DEPRECATED_SSE_RE.search(raw):
+        sse_match = DEPRECATED_SSE_RE.search(raw)
+        if sse_match:
+            sse_line = raw.count("\n", 0, sse_match.start()) + 1
             findings.append(
                 Finding(
                     rule_id="MCP_DEPRECATED_SSE_TRANSPORT",
@@ -595,6 +606,7 @@ def scan_mcp_tools(
                         "(MCP 2026-07-28 spec)."
                     ),
                     path=rel_path,
+                    line=sse_line,
                     suggestion="Migrate from SSE transport to stateless Streamable HTTP.",
                 )
             )
@@ -610,14 +622,14 @@ def scan_mcp_tools(
     tools.extend(ts_tools)
     findings.extend(ts_findings)
 
-    seen_names: dict[tuple[str, str], str] = {}
+    seen_names: dict[tuple[str, str, str], str] = {}
     prefix_counts: Counter[tuple[str, str]] = Counter()
     for tool in tools:
         tool.scope = resolve_server_scope(tool.path, target, kind="tool")
         _audit_single_tool(tool, findings)
         if tool.name:
             dedup_scope = "." if cross_server else tool.scope
-            key = (dedup_scope, tool.name)
+            key = (dedup_scope, tool.name, tool.version or "")
             if key in seen_names:
                 findings.append(
                     Finding(
@@ -654,6 +666,9 @@ def scan_mcp_tools(
                     ),
                     path=_display_path(target, target) if target.is_file() else scope_key,
                     target=f"{prefix}_*",
+                    suggestion=(
+                        f"Add explicit scope/boundary wording to distinguish `{prefix}_*` tools."
+                    ),
                 )
             )
 
