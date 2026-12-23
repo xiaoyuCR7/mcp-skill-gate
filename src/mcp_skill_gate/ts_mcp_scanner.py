@@ -667,7 +667,9 @@ def scan_ts_js_mcp_files(target: Path) -> tuple[list[ToolSpec], list[Finding]]:
             )
             continue
 
-        if _DEPRECATED_TS_SSE_RE.search(raw):
+        sse_match = _DEPRECATED_TS_SSE_RE.search(raw)
+        if sse_match:
+            sse_line = raw.count("\n", 0, sse_match.start()) + 1
             findings.append(
                 Finding(
                     rule_id="MCP_DEPRECATED_SSE_TRANSPORT",
@@ -678,6 +680,7 @@ def scan_ts_js_mcp_files(target: Path) -> tuple[list[ToolSpec], list[Finding]]:
                         "(MCP 2026-07-28 spec)."
                     ),
                     path=rel_path,
+                    line=sse_line,
                     suggestion="Migrate from SSEServerTransport to StreamableHTTPServerTransport.",
                 )
             )
