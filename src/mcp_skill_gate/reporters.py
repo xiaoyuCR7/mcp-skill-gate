@@ -189,11 +189,12 @@ def format_pr_comment(report: Report) -> str:
         lines.extend(["", "### Findings", "", "| Severity | Rule | Location | Message |", "| --- | --- | --- | --- |"])
         ordered = sorted(
             report.findings,
-            key=lambda f: (-f.severity.rank, f.path, f.line or 0, f.rule_id),
+            key=lambda f: (-f.severity.rank, f.path, f.line or 0, f.rule_id, f.target or ""),
         )
         for f in ordered[:25]:
             loc = f"{f.path}:{f.line}" if f.line else f.path
-            lines.append(f"| `{f.severity.value.upper()}` | `{f.rule_id}` | `{loc}` | {f.message} |")
+            msg = f"{f.message}<br><sub>Fix: {f.suggestion}</sub>" if f.suggestion else f.message
+            lines.append(f"| `{f.severity.value.upper()}` | `{f.rule_id}` | `{loc}` | {msg} |")
         if len(ordered) > 25:
             lines.append(f"| ... | | | {len(ordered) - 25} more finding(s) omitted |")
     else:
@@ -219,11 +220,16 @@ def format_sarif(report: Report) -> str:
                 "defaultConfiguration": {"level": level_map[finding.severity]},
             }
         region = {"startLine": finding.line} if finding.line and finding.line >= 1 else {"startLine": 1}
+        msg_text = (
+            f"{finding.message} Fix: {finding.suggestion}"
+            if finding.suggestion
+            else finding.message
+        )
         results.append(
             {
                 "ruleId": finding.rule_id,
                 "level": level_map[finding.severity],
-                "message": {"text": finding.message},
+                "message": {"text": msg_text},
                 "locations": [
                     {
                         "physicalLocation": {
@@ -297,7 +303,10 @@ def format_html(report: Report) -> str:
     max_bar = max(1, report.error_count, report.warning_count, report.info_count, len(report.collisions))
 
     finding_rows = []
-    for finding in sorted(report.findings, key=lambda f: (-f.severity.rank, f.path, f.rule_id)):
+    for finding in sorted(
+        report.findings,
+        key=lambda f: (-f.severity.rank, f.path, f.line or 0, f.rule_id, f.target or ""),
+    ):
         loc = f"{finding.path}:{finding.line}" if finding.line else finding.path
         suggestion_html = (
             f'<div class="hint">{esc(finding.suggestion)}</div>' if finding.suggestion else ""
