@@ -60,6 +60,10 @@ def audit_token_budget(
     server_warn_threshold: int = DEFAULT_SERVER_TOKEN_WARN,
 ) -> tuple[dict[str, Any], list[Finding]]:
     """Compute context footprint breakdown and emit bloat findings."""
+    if max_catalog_tokens is not None and max_catalog_tokens < 1:
+        raise ValueError(
+            f"max_catalog_tokens must be a positive integer, got {max_catalog_tokens}."
+        )
     findings: list[Finding] = []
     scope_stats: dict[str, dict[str, int]] = {}
     ranked_items: list[dict[str, Any]] = []

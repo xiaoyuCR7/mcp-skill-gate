@@ -7,6 +7,7 @@ from pathlib import Path
 
 from mcp_skill_gate.config import (
     GateConfig,
+    _strip_leading_dot_slash,
     apply_config_and_baseline,
     discover_config_path,
     load_baseline,
@@ -60,7 +61,7 @@ def _label_path(target: Path, cwd: Path, home: Path) -> str:
 def _join_label(base_label: str, rel_path: str, is_dir: bool) -> str:
     if not is_dir:
         return base_label
-    cleaned = rel_path.lstrip("./")
+    cleaned = _strip_leading_dot_slash(rel_path)
     if not cleaned or cleaned == ".":
         return base_label
     return f"{base_label}/{cleaned}"

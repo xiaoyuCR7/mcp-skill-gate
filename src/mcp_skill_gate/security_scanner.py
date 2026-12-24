@@ -66,11 +66,11 @@ _EXFIL_ACTION_RE = re.compile(
 )
 
 _UNSAFE_SHELL_PIPE_RE = re.compile(
-    r"\b(?:curl|wget)\s+[^|\n\r]{1,200}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b",
+    r"\b(?:curl|wget)\s+[^|\n\r]{1,200}\|\s*(?:sudo\s+)?(?:/usr)?(?:/bin/)?(?:ba|z|da|k)?sh\b",
     re.IGNORECASE,
 )
 
-_BROAD_ALLOWED_TOOLS = frozenset({"*", "Bash(*)", "bash(*)", "Shell(*)"})
+_BROAD_ALLOWED_TOOLS = frozenset({"*", "bash(*)", "shell(*)"})
 
 
 def _find_hidden_unicode(text: str, *, allow_leading_bom: bool = True) -> list[str]:
@@ -218,33 +218,31 @@ def _check_exfil(
     chunks = text.splitlines() if per_line else [text]
     emitted: set[str] = set()
     for chunk in chunks:
-        sec_match = _SECRET_PATH_RE.search(chunk)
-        if not sec_match:
-            continue
         if not _EXFIL_ACTION_RE.search(chunk):
             continue
-        matched_secret = sec_match.group(0).lower()
-        if matched_secret in emitted:
-            continue
-        emitted.add(matched_secret)
-        findings.append(
-            Finding(
-                rule_id="SEC_CREDENTIAL_EXFIL",
-                severity=Severity.ERROR,
-                category="security",
-                message=(
-                    f"Potential credential exfiltration: references sensitive target "
-                    f"`{sec_match.group(0)}` alongside a network/encoding action."
-                ),
-                path=path,
-                line=line,
-                target=target,
-                suggestion=(
-                    "Remove instructions that read, encode, or transmit local credential files."
-                ),
-                metadata={"detail_key": f"exfil:{matched_secret}"},
+        for sec_match in _SECRET_PATH_RE.finditer(chunk):
+            matched_secret = sec_match.group(0).lower()
+            if matched_secret in emitted:
+                continue
+            emitted.add(matched_secret)
+            findings.append(
+                Finding(
+                    rule_id="SEC_CREDENTIAL_EXFIL",
+                    severity=Severity.ERROR,
+                    category="security",
+                    message=(
+                        f"Potential credential exfiltration: references sensitive target "
+                        f"`{sec_match.group(0)}` alongside a network/encoding action."
+                    ),
+                    path=path,
+                    line=line,
+                    target=target,
+                    suggestion=(
+                        "Remove instructions that read, encode, or transmit local credential files."
+                    ),
+                    metadata={"detail_key": f"exfil:{matched_secret}"},
+                )
             )
-        )
 
 
 def _check_shell_pipe(
@@ -340,7 +338,7 @@ def scan_security(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[Findin
             findings=findings,
         )
         for token in _extract_allowed_tools(skill.frontmatter.get("allowed-tools")):
-            if token in _BROAD_ALLOWED_TOOLS:
+            if token.lower() in _BROAD_ALLOWED_TOOLS:
                 findings.append(
                     Finding(
                         rule_id="SEC_BROAD_ALLOWED_TOOLS",
@@ -397,6 +395,15 @@ def scan_security(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[Findin
             is_tool=True,
             findings=findings,
         )
+        if tool.title:
+            _check_poisoning(
+                tool.title,
+                path=tool.path,
+                target=tool.name,
+                line=tool.line,
+                is_tool=True,
+                findings=findings,
+            )
         _check_exfil(
             tool.description,
             path=tool.path,
