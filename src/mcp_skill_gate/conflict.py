@@ -10,6 +10,28 @@ from mcp_skill_gate.models import Collision, Finding, Severity, SkillSpec, ToolS
 
 TOKEN_SPLIT_RE = re.compile(r"[^a-zA-Z0-9]+")
 CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+_CJK_STOPWORDS = frozenset(
+    {
+        "用于",
+        "不要",
+        "这个",
+        "可以",
+        "进行",
+        "使用",
+        "处理",
+        "以及",
+        "或者",
+        "如果",
+        "支持",
+        "帮助",
+        "用户",
+        "工具",
+        "技能",
+        "时候",
+        "需要",
+    }
+)
 
 STOPWORDS = {
     "a",
@@ -75,14 +97,21 @@ STOPWORDS = {
 
 
 def tokenize(text: str) -> list[str]:
-    """Normalize text into lowercase domain tokens suitable for overlap detection."""
+    """Normalize text into lowercase domain tokens (ASCII + CJK bigrams) for overlap detection."""
     spaced = CAMEL_SPLIT_RE.sub(r"\1 \2", text)
     raw_tokens = TOKEN_SPLIT_RE.split(spaced.lower())
-    return [
+    tokens = [
         tok
         for tok in raw_tokens
         if len(tok) >= 2 and not tok.isdigit() and tok not in STOPWORDS
     ]
+    for run in _CJK_RUN_RE.findall(text):
+        if len(run) >= 2:
+            for i in range(len(run) - 1):
+                bg = run[i : i + 2]
+                if bg not in _CJK_STOPWORDS:
+                    tokens.append(bg)
+    return tokens
 
 
 def jaccard_similarity(tokens_a: set[str], tokens_b: set[str]) -> float:
