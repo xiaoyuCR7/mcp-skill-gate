@@ -6,11 +6,14 @@ import html
 import json
 import xml.etree.ElementTree as ET
 from typing import Any
+from urllib.parse import quote
 
-from mcp_skill_gate import __version__
+from mcp_skill_gate._version import __version__
+from mcp_skill_gate.config import _strip_leading_dot_slash, finding_fingerprint
 from mcp_skill_gate.diff import DiffReport
 from mcp_skill_gate.evaluator import EvalReport
 from mcp_skill_gate.models import Report, Severity
+from mcp_skill_gate.rules import get_rule, rule_help_uri
 
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
@@ -75,8 +78,16 @@ def _sort_findings(findings: list[Any]) -> list[Any]:
     )
 
 
+def _md_cell(text: str) -> str:
+    return str(text).replace("|", r"\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
 def _escape_md_cell(text: str) -> str:
-    return text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("|", "\\|")
+    return _md_cell(text)
+
+
+def _sarif_uri(path_str: str) -> str:
+    return quote(_strip_leading_dot_slash(path_str), safe="/:@-._~")
 
 
 def _html_shell(title: str, body: str) -> str:
@@ -117,12 +128,12 @@ def _svg_bar_row(label: str, value_text: str, ratio: float, color_hex: str) -> s
 # ---------------------------------------------------------------------------
 
 
-def format_terminal(report: Report, *, color: bool = True) -> str:
+def format_terminal(report: Report, *, color: bool = True, fail_on: str = "error") -> str:
     """Render a clean ANSI terminal summary report for Layer 0 static lint."""
     lines: list[str] = []
     status_text = (
         _paint("FAIL", f"{_BOLD}{_RED}", color)
-        if report.error_count > 0
+        if report.should_fail(fail_on)
         else _paint("PASS", f"{_BOLD}{_GREEN}", color)
     )
     lines.append(f"{_paint('mcp-skill-gate', _BOLD, color)} Layer 0 Static Audit  [{status_text}]")
@@ -131,12 +142,22 @@ def format_terminal(report: Report, *, color: bool = True) -> str:
         f"Scanned: {len(report.skills)} skill(s), {len(report.tools)} tool(s) "
         f"in {report.duration_ms:.1f} ms"
     )
+    suppressed_suffix = f", {report.suppressed_count} suppressed" if report.suppressed_count > 0 else ""
     lines.append(
         f"Summary: {_paint(f'{report.error_count} error(s)', _RED, color)}, "
         f"{_paint(f'{report.warning_count} warning(s)', _YELLOW, color)}, "
         f"{_paint(f'{report.info_count} info', _BLUE, color)}, "
-        f"{len(report.collisions)} collision(s)"
+        f"{len(report.collisions)} collision(s){suppressed_suffix}"
     )
+    budget = report.token_budget or {}
+    total_tok = int(budget.get("total_catalog_tokens", 0))
+    if total_tok > 0:
+        tools_tok = int(budget.get("tools_tokens", 0))
+        skills_tok = int(budget.get("skills_catalog_tokens", 0))
+        lines.append(
+            f"Context Footprint: ~{total_tok:,} tokens "
+            f"(tools: {tools_tok:,}, skills catalog: {skills_tok:,})"
+        )
 
     if report.findings:
         lines.append("")
@@ -166,6 +187,15 @@ def format_terminal(report: Report, *, color: bool = True) -> str:
                 f"(jaccard={col.jaccard:.2f}, cosine={col.tfidf_cosine:.2f})"
             )
 
+    top_heaviest = budget.get("top_heaviest") or []
+    if total_tok > 0 and top_heaviest:
+        lines.append("")
+        lines.append(_paint("Heaviest Context Entries:", _BOLD, color))
+        for item in top_heaviest[:5]:
+            lines.append(
+                f"  ~{int(item['tokens']):>5,} tok  [{item['kind']}] {item['name']}  ({item['path']})"
+            )
+
     if not report.findings:
         lines.append("")
         lines.append(_paint("No static issues detected.", _GREEN, color))
@@ -178,9 +208,9 @@ def format_json(report: Report) -> str:
     return json.dumps(report.to_dict(), indent=2, sort_keys=False)
 
 
-def format_pr_comment(report: Report) -> str:
+def format_pr_comment(report: Report, *, fail_on: str = "error") -> str:
     """Render a GitHub PR Markdown comment for a Layer 0 static lint report."""
-    status = "FAIL" if report.error_count > 0 else "PASS"
+    status = "FAIL" if report.should_fail(fail_on) else "PASS"
     lines = [
         f"## mcp-skill-gate Layer 0 Audit: **{status}**",
         "",
@@ -192,8 +222,13 @@ def format_pr_comment(report: Report) -> str:
         f"| Warnings | {report.warning_count} |",
         f"| Info | {report.info_count} |",
         f"| Trigger Collisions | {len(report.collisions)} |",
-        f"| Duration | {report.duration_ms:.1f} ms |",
     ]
+    total_tok = int((report.token_budget or {}).get("total_catalog_tokens", 0))
+    if total_tok > 0:
+        lines.append(f"| Context Footprint | ~{total_tok:,} tokens |")
+    if report.suppressed_count > 0:
+        lines.append(f"| Suppressed (Baseline) | {report.suppressed_count} |")
+    lines.append(f"| Duration | {report.duration_ms:.1f} ms |")
     if report.findings:
         lines.extend(["", "### Findings", "", "| Severity | Rule | Location | Message |", "| --- | --- | --- | --- |"])
         ordered = _sort_findings(report.findings)
@@ -224,11 +259,18 @@ def format_sarif(report: Report) -> str:
 
     for finding in report.findings:
         if finding.rule_id not in rules_map:
-            rules_map[finding.rule_id] = {
+            rule_def = get_rule(finding.rule_id)
+            rule_entry: dict[str, Any] = {
                 "id": finding.rule_id,
-                "shortDescription": {"text": finding.rule_id.replace("_", " ").title()},
+                "shortDescription": {
+                    "text": rule_def.title if rule_def else finding.rule_id.replace("_", " ").title()
+                },
                 "defaultConfiguration": {"level": level_map[finding.severity]},
             }
+            if rule_def is not None:
+                rule_entry["fullDescription"] = {"text": rule_def.description}
+                rule_entry["helpUri"] = rule_help_uri(finding.rule_id)
+            rules_map[finding.rule_id] = rule_entry
         region = {"startLine": finding.line} if finding.line and finding.line >= 1 else {"startLine": 1}
         msg_text = (
             f"{finding.message} Fix: {finding.suggestion}"
@@ -240,10 +282,13 @@ def format_sarif(report: Report) -> str:
                 "ruleId": finding.rule_id,
                 "level": level_map[finding.severity],
                 "message": {"text": msg_text},
+                "partialFingerprints": {
+                    "primaryLocationLineHash": finding_fingerprint(finding),
+                },
                 "locations": [
                     {
                         "physicalLocation": {
-                            "artifactLocation": {"uri": finding.path},
+                            "artifactLocation": {"uri": _sarif_uri(finding.path)},
                             "region": region,
                         }
                     }
@@ -305,11 +350,12 @@ def format_junit(report: Report) -> str:
     return ET.tostring(suite, encoding="unicode", xml_declaration=True)
 
 
-def format_html(report: Report) -> str:
+def format_html(report: Report, *, fail_on: str = "error") -> str:
     """Render a zero-dependency single-file HTML report with inline SVG summary bars."""
     esc = html.escape
-    status_label = "FAIL" if report.error_count > 0 else "PASS"
-    status_cls = "fail" if report.error_count > 0 else "pass"
+    is_fail = report.should_fail(fail_on)
+    status_label = "FAIL" if is_fail else "PASS"
+    status_cls = "fail" if is_fail else "pass"
     max_bar = max(1, report.error_count, report.warning_count, report.info_count, len(report.collisions))
 
     finding_rows = []
@@ -357,6 +403,37 @@ def format_html(report: Report) -> str:
         else '<p class="clean">No static issues detected.</p>'
     )
 
+    budget = report.token_budget or {}
+    total_tok = int(budget.get("total_catalog_tokens", 0))
+    context_kpi = (
+        f'<div class="kpi"><div class="label">Context Tokens</div><div class="val">~{total_tok:,}</div></div>'
+        if total_tok > 0
+        else ""
+    )
+    top_heaviest = budget.get("top_heaviest") or []
+    context_card = ""
+    if total_tok > 0 and top_heaviest:
+        max_tok = max(1, max(int(item["tokens"]) for item in top_heaviest))
+        tok_bars = "".join(
+            _svg_bar_row(
+                f"{item['name']} ({item['kind']})",
+                f"~{int(item['tokens']):,} tok",
+                int(item["tokens"]) / max_tok,
+                "var(--accent)",
+            )
+            for item in top_heaviest[:5]
+        )
+        context_card = (
+            '<div class="card"><h2>Context Footprint (Top Heaviest)</h2>'
+            f"{tok_bars}</div>"
+        )
+
+    suppressed_kpi = (
+        f'<div class="kpi"><div class="label">Suppressed</div><div class="val">{report.suppressed_count}</div></div>'
+        if report.suppressed_count > 0
+        else ""
+    )
+
     body = f"""
   <div class="card">
     <header>
@@ -372,6 +449,8 @@ def format_html(report: Report) -> str:
       <div class="kpi"><div class="label">Errors</div><div class="val">{report.error_count}</div></div>
       <div class="kpi"><div class="label">Warnings</div><div class="val">{report.warning_count}</div></div>
       <div class="kpi"><div class="label">Collisions</div><div class="val">{len(report.collisions)}</div></div>
+      {context_kpi}
+      {suppressed_kpi}
     </div>
   </div>
   <div class="card">
@@ -381,6 +460,7 @@ def format_html(report: Report) -> str:
     {_svg_bar_row("Info", str(report.info_count), report.info_count / max_bar, "var(--info)")}
     {_svg_bar_row("Collisions", str(len(report.collisions)), len(report.collisions) / max_bar, "var(--accent)")}
   </div>
+  {context_card}
   {collisions_card}
   <div class="card">{findings_table}</div>
 """
@@ -399,6 +479,7 @@ def format_eval_terminal(report: EvalReport, *, color: bool = True) -> str:
         if report.failed_cases > 0
         else _paint("PASS", f"{_BOLD}{_GREEN}", color)
     )
+    case_col = max(24, min(36, max((len(r.case.id) for r in report.results), default=24) + 1))
     lines = [
         f"{_paint('mcp-skill-gate', _BOLD, color)} Eval Suite: {report.suite_name}  [{status_text}]",
         f"Backend: {report.backend}  |  Duration: {report.duration_ms:.1f} ms",
@@ -413,16 +494,17 @@ def format_eval_terminal(report: EvalReport, *, color: bool = True) -> str:
             f"Cost: ${report.total_cost_usd:.6f}"
         ),
         "",
-        f"{'CASE':<24} {'STATUS':<8} {'CLS':<4} {'SKILL':<20} {'TOOLS':<28} {'COST':>10}",
-        f"{'-' * 24} {'-' * 8} {'-' * 4} {'-' * 20} {'-' * 28} {'-' * 10}",
+        f"{'CASE':<{case_col}} {'STATUS':<8} {'CLS':<4} {'SKILL':<20} {'TOOLS':<28} {'COST':>10}",
+        f"{'-' * case_col} {'-' * 8} {'-' * 4} {'-' * 20} {'-' * 28} {'-' * 10}",
     ]
     for r in report.results:
         badge = _paint("PASS", _GREEN, color) if r.passed else _paint("FAIL", _RED, color)
-        pad_badge = f"{badge}{' ' * 4}" if not color else f"{badge}    "
+        pad_badge = f"{badge}    "
         skill = (r.trace.selected_skill or "—")[:19]
         tools = (", ".join(c.name for c in r.trace.called_tools) or "—")[:27]
+        case_label = r.case.id[: case_col - 1]
         lines.append(
-            f"{r.case.id[:23]:<24} {pad_badge} {r.trigger_classification.upper():<4} "
+            f"{case_label:<{case_col}} {pad_badge} {r.trigger_classification.upper():<4} "
             f"{skill:<20} {tools:<28} ${r.trace.cost_usd:>9.6f}"
         )
         for msg in r.failures:
@@ -493,6 +575,7 @@ def format_eval_junit(report: EvalReport) -> str:
 
 
 def format_eval_sarif(report: EvalReport) -> str:
+    artifact_uri = _sarif_uri(report.suite_path or report.suite_name)
     results = []
     for r in report.results:
         if r.passed:
@@ -505,7 +588,7 @@ def format_eval_sarif(report: EvalReport) -> str:
                 "locations": [
                     {
                         "physicalLocation": {
-                            "artifactLocation": {"uri": report.suite_name},
+                            "artifactLocation": {"uri": artifact_uri},
                             "region": {"startLine": 1},
                         }
                     }
@@ -730,7 +813,7 @@ def format_diff_sarif(report: DiffReport) -> str:
                 "locations": [
                     {
                         "physicalLocation": {
-                            "artifactLocation": {"uri": report.candidate_label},
+                            "artifactLocation": {"uri": _sarif_uri(report.candidate_label)},
                             "region": {"startLine": 1},
                         }
                     }
