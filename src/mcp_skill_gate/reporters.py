@@ -198,7 +198,16 @@ def format_terminal(report: Report, *, color: bool = True, fail_on: str = "error
 
     if not report.findings:
         lines.append("")
-        lines.append(_paint("No static issues detected.", _GREEN, color))
+        if not report.skills and not report.tools:
+            lines.append(
+                _paint(
+                    "No SKILL.md skills or MCP tools were found, so nothing was checked.",
+                    _YELLOW,
+                    color,
+                )
+            )
+        else:
+            lines.append(_paint("No static issues detected.", _GREEN, color))
 
     return "\n".join(lines)
 

@@ -67,6 +67,15 @@ def _join_label(base_label: str, rel_path: str, is_dir: bool) -> str:
     return f"{base_label}/{cleaned}"
 
 
+def installed_search_locations() -> list[str]:
+    """Return labels (./ = project root, ~/ = home) for every location `--installed` checks."""
+    labels = [f"./{rel}/" for rel in _PROJECT_SKILL_DIRS]
+    labels += [f"~/{rel}/" for rel in _HOME_SKILL_DIRS]
+    labels += [f"./{rel}" for rel in _PROJECT_MCP_CONFIGS]
+    labels += [f"~/{rel}" for rel in _HOME_MCP_CONFIGS]
+    return labels
+
+
 def discover_installed_targets(
     *,
     cwd: Path | None = None,

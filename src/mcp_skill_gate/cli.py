@@ -19,7 +19,7 @@ from mcp_skill_gate.evaluator import (
     RunnerBackend,
     evaluate_suite,
 )
-from mcp_skill_gate.installed import run_installed_audit
+from mcp_skill_gate.installed import installed_search_locations, run_installed_audit
 from mcp_skill_gate.live_backends import (
     DEFAULT_ANTHROPIC_BASE_URL,
     DEFAULT_ANTHROPIC_MODEL,
@@ -355,6 +355,28 @@ def _emit(rendered: str, output_path: str | None) -> None:
         print(rendered)
 
 
+def _print_empty_scan_hint(*, installed: bool, target: str) -> None:
+    """Explain on stderr why a lint run found nothing, instead of implying an all-clear."""
+    if installed:
+        print(
+            "Note: no installed Agent Skills or MCP client configs were found. Searched:",
+            file=sys.stderr,
+        )
+        for label in installed_search_locations():
+            print(f"  - {label}", file=sys.stderr)
+        print(
+            "Tip: run `mcp-skill-gate lint <path>` to scan a specific project directory.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"Note: no SKILL.md files or MCP tool definitions were found under `{target}`. "
+            "Point lint at the directory containing your skills or MCP server, "
+            "or try `mcp-skill-gate demo`.",
+            file=sys.stderr,
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -481,6 +503,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         except OSError as exc:
             print(f"Error: Failed to write report output: {exc}", file=sys.stderr)
             return 2
+        if not report.skills and not report.tools:
+            _print_empty_scan_hint(installed=bool(args.installed), target=args.path)
         if args.write_baseline and not args.baseline:
             return 0
         return 1 if report.should_fail(args.fail_on) else 0
