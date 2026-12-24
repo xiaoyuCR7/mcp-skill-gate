@@ -19,6 +19,7 @@ from mcp_skill_gate.evaluator import (
     RunnerBackend,
     evaluate_suite,
 )
+from mcp_skill_gate.installed import run_installed_audit
 from mcp_skill_gate.live_backends import (
     DEFAULT_ANTHROPIC_BASE_URL,
     DEFAULT_ANTHROPIC_MODEL,
@@ -48,10 +49,18 @@ from mcp_skill_gate.reporters import (
     format_sarif,
     format_terminal,
 )
+from mcp_skill_gate.rules import (
+    get_rule,
+    list_rules,
+    render_rules_markdown,
+    render_rules_terminal,
+    rule_help_uri,
+)
 from mcp_skill_gate.runner import run_layer0_audit
 from mcp_skill_gate.spec import SpecValidationError, load_eval_suite
 
 _FORMAT_CHOICES = ("terminal", "json", "sarif", "html", "junit", "pr-comment")
+_RULE_CATEGORIES = ("skill", "mcp", "conflict", "security", "budget")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -73,9 +82,30 @@ def build_parser() -> argparse.ArgumentParser:
     # lint
     lint_parser = subparsers.add_parser(
         "lint",
-        help="Run Layer 0 static checks on a directory or file.",
+        help="Run Layer 0 static, security, and token-budget checks on a path or installed agents.",
     )
-    lint_parser.add_argument("path", help="Path to SKILL.md, MCP tool file, or directory.")
+    lint_parser.add_argument(
+        "path",
+        nargs="?",
+        default=".",
+        help="Path to SKILL.md, MCP tool file, or directory (default: .).",
+    )
+    lint_parser.add_argument(
+        "--installed",
+        action="store_true",
+        help="Audit locally installed Claude/Codex/Cursor skills and MCP client configs.",
+    )
+    lint_parser.add_argument(
+        "--home",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    lint_parser.add_argument(
+        "--max-catalog-tokens",
+        type=int,
+        default=None,
+        help="Fail with ERROR when estimated total catalog tokens exceed this budget.",
+    )
     lint_parser.add_argument(
         "--config",
         help="Path to .mcp-skill-gate.yaml config file (auto-discovered at scan root if omitted).",
@@ -106,6 +136,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit non-zero when findings reach this severity (default: error).",
     )
     lint_parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output.")
+
+    # rules
+    rules_parser = subparsers.add_parser(
+        "rules",
+        help="List and inspect built-in lint, security, collision, and token-budget rules.",
+    )
+    rules_parser.add_argument(
+        "--category",
+        choices=_RULE_CATEGORIES,
+        default=None,
+        help="Filter rules by category.",
+    )
+    rules_parser.add_argument(
+        "--format",
+        choices=("terminal", "json", "markdown"),
+        default="terminal",
+        help="Output format (default: terminal).",
+    )
+    rules_parser.add_argument(
+        "--rule",
+        default=None,
+        help="Inspect a single rule by exact rule ID.",
+    )
+    rules_parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output.")
 
     # eval
     eval_parser = subparsers.add_parser(
@@ -143,6 +197,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=30.0,
         help="HTTP timeout in seconds for live providers (default: 30.0).",
+    )
+    eval_parser.add_argument(
+        "--input-cost-per-1m",
+        type=float,
+        default=None,
+        help="Override input token price (USD per 1M tokens) for live providers.",
+    )
+    eval_parser.add_argument(
+        "--output-cost-per-1m",
+        type=float,
+        default=None,
+        help="Override output token price (USD per 1M tokens) for live providers.",
     )
     eval_parser.add_argument("--format", choices=_FORMAT_CHOICES, default="terminal")
     eval_parser.add_argument("--json", action="store_true", help="Shortcut for --format json.")
@@ -219,6 +285,8 @@ def _build_eval_backend(args: argparse.Namespace) -> RunnerBackend:
             base_url=args.base_url or DEFAULT_OPENAI_BASE_URL,
             api_key_env=args.api_key_env or "OPENAI_API_KEY",
             timeout=args.timeout,
+            input_cost_per_1m=args.input_cost_per_1m,
+            output_cost_per_1m=args.output_cost_per_1m,
         )
     if args.provider == "anthropic":
         return AnthropicCompatibleBackend(
@@ -226,22 +294,24 @@ def _build_eval_backend(args: argparse.Namespace) -> RunnerBackend:
             base_url=args.base_url or DEFAULT_ANTHROPIC_BASE_URL,
             api_key_env=args.api_key_env or "ANTHROPIC_API_KEY",
             timeout=args.timeout,
+            input_cost_per_1m=args.input_cost_per_1m,
+            output_cost_per_1m=args.output_cost_per_1m,
         )
     return OfflineHeuristicBackend()
 
 
-def _render_lint(report, fmt: str, *, no_color: bool) -> str:
+def _render_lint(report, fmt: str, *, no_color: bool, fail_on: str = "error") -> str:
     if fmt == "json":
         return format_json(report)
     if fmt == "sarif":
         return format_sarif(report)
     if fmt == "html":
-        return format_html(report)
+        return format_html(report, fail_on=fail_on)
     if fmt == "junit":
         return format_junit(report)
     if fmt == "pr-comment":
-        return format_pr_comment(report)
-    return format_terminal(report, color=(not no_color) and sys.stdout.isatty())
+        return format_pr_comment(report, fail_on=fail_on)
+    return format_terminal(report, color=(not no_color) and sys.stdout.isatty(), fail_on=fail_on)
 
 
 def _render_eval(report, fmt: str, *, no_color: bool) -> str:
@@ -291,6 +361,38 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "version":
         print(f"mcp-skill-gate {__version__}")
+        return 0
+
+    if args.command == "rules":
+        if args.rule:
+            rule = get_rule(args.rule.strip().upper())
+            if rule is None:
+                print(f"Error: Unknown rule ID '{args.rule}'.", file=sys.stderr)
+                return 2
+            selected = [rule]
+        else:
+            selected = list_rules(category=args.category)
+
+        if args.format == "json":
+            payload = [
+                {
+                    "rule_id": r.rule_id,
+                    "default_severity": r.default_severity.value,
+                    "category": r.category,
+                    "title": r.title,
+                    "description": r.description,
+                    "fix": r.fix,
+                    "spec_ref": r.spec_ref,
+                    "help_uri": rule_help_uri(r.rule_id),
+                }
+                for r in selected
+            ]
+            print(json.dumps(payload, indent=2))
+        elif args.format == "markdown":
+            print(render_rules_markdown(selected))
+        else:
+            use_color = (not args.no_color) and sys.stdout.isatty()
+            print(render_rules_terminal(selected, color=use_color))
         return 0
 
     if args.command == "init":
@@ -345,23 +447,37 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "lint":
         try:
-            report = run_layer0_audit(
-                args.path,
-                config_path=args.config,
-                baseline_path=args.baseline,
-                cross_server_collisions=args.cross_server_collisions,
-            )
+            if args.installed:
+                home_path = Path(args.home) if args.home else None
+                report = run_installed_audit(
+                    home=home_path,
+                    config_path=args.config,
+                    baseline_path=args.baseline,
+                    cross_server_collisions=args.cross_server_collisions,
+                    max_catalog_tokens=args.max_catalog_tokens,
+                )
+            else:
+                report = run_layer0_audit(
+                    args.path,
+                    config_path=args.config,
+                    baseline_path=args.baseline,
+                    cross_server_collisions=args.cross_server_collisions,
+                    max_catalog_tokens=args.max_catalog_tokens,
+                )
             if args.write_baseline:
                 write_baseline(args.write_baseline, report)
-        except (FileNotFoundError, ConfigError, OSError) as exc:
+        except (FileNotFoundError, ConfigError, ValueError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
         fmt = "json" if args.json else ("sarif" if args.sarif else args.format)
         try:
-            _emit(_render_lint(report, fmt, no_color=args.no_color), args.output)
+            _emit(
+                _render_lint(report, fmt, no_color=args.no_color, fail_on=args.fail_on),
+                args.output,
+            )
             if args.html:
-                _write_output_file(args.html, format_html(report))
+                _write_output_file(args.html, format_html(report, fail_on=args.fail_on))
         except OSError as exc:
             print(f"Error: Failed to write report output: {exc}", file=sys.stderr)
             return 2
