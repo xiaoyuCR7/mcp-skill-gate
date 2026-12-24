@@ -1,5 +1,5 @@
 name: "mcp-skill-gate"
-description: "Static lint, trigger-conflict detector, deterministic eval replay, and regression diff gate for MCP Servers and SKILL.md Agent Skills."
+description: "Linter and CI gate for Agent Skills (SKILL.md) and MCP servers: spec checks, security scanning (tool poisoning, secrets), trigger-collision detection, token budgets, and offline eval regression gating."
 author: "Evan A. Xiong"
 
 branding:

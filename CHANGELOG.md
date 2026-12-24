@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Rule confidence tiers** (`high` / `medium` / `heuristic`) on every rule, shown in `mcp-skill-gate rules`, `docs/RULES.md`, rules JSON, and SARIF `precision`; new `mcp-skill-gate rules --confidence <tier>` filter.
+- **Empty-scan guidance**: `lint` and `lint --installed` no longer show a green "No static issues detected" when nothing was scanned; they say nothing was checked and (for `--installed`) list every searched location on stderr.
 - **Repository configuration** (`.mcp-skill-gate.yaml` / `--config`): supports `ignore_rules`, `ignore_paths` (glob including `**/...` and `.../**`), `severity_overrides`, `collision_threshold`, and `cross_server_collisions`, auto-discovered at the scan root.
 - **Baseline suppression** (`--write-baseline`, `--baseline`): writes and loads stable SHA-256 finding fingerprints independent of volatile line-number shifts so CI gates fail only on newly introduced issues.
 - **Zero-dependency TypeScript / JavaScript MCP scanner** (`src/mcp_skill_gate/ts_mcp_scanner.py`): extracts `server.registerTool(...)`, `server.tool(...)`, and `ListToolsRequestSchema` handler tools (including local `const` strings/objects/Zod schemas/tool arrays, `z.coerce.*`, `z.date()`, `outputSchema`, and annotations) with `package.json` server scoping while skipping generated and test directories.
@@ -25,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Official dogfood skill & README visual**: added [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skill-gate/SKILL.md) (scanned cleanly by repo self-lint) and [`docs/assets/terminal-demo.svg`](docs/assets/terminal-demo.svg).
 
 ### Changed
+- **README rewritten** around the problem, a 30-second example, and a no-API-key quickstart; live recording moved out of the quickstart; scanner internals moved to `docs/CHECKS.md`. Package, Action, and CLI descriptions now match.
 - **Server-scoped collision & duplicate detection**: scopes `MCP_DUPLICATE_TOOL_NAME` and pairwise trigger collisions by package/server root by default (with `--cross-server-collisions` opt-in), skips Jest `__tests__` directories, and includes `.json` manifests in multi-server container directory scoping.
 - **Actionable fix suggestions & reporter polish**: surfaced concrete `suggestion` hints across `terminal`, `json`, `pr-comment`, `sarif`, and `html` reports; honored `--fail-on` on lint status badges; displayed baseline `suppressed_count`; escaped Markdown table cells in PR comments; added SARIF `partialFingerprints` and normalized artifact URIs; widened eval terminal case column to avoid truncating IDs.
 - **Live model defaults**: updated default Anthropic model to `claude-sonnet-4-5` and omitted `temperature` for OpenAI reasoning models (`o1*`, `o3*`, `o4*`, `gpt-5*`).
@@ -34,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Documentation & hook polish**: reorganized `README.md` / `README.zh-CN.md` with synchronized roadmaps and removed `always_run: true` from `.pre-commit-hooks.yaml` so `types_or` filtering works.
 
 ### Fixed
+- **`demo` and `lint` crashed on every run** (`TypeError: scan_ts_js_mcp_files() got an unexpected keyword argument 'ignore_paths'`). Restored the TS/JS scanner features accidentally removed in an earlier cleanup: `ignore_paths`, object spreads, `const` tool arrays, `outputSchema`, regex-literal handling, and comment-masked SSE detection.
 - Fixed `.lstrip("./")` corrupting dot-prefixed paths such as `.claude/skills/...`, `.agents/skills/...`, and `.cursor/skills/...` in `config.py`.
 - Fixed `finding_fingerprint` and `diff_lint_reports` colliding when multiple findings share the same `rule_id`, `path`, and `target` (e.g. multiple untyped params on one tool or multiple broken links in one `SKILL.md`).
 - Fixed `MCP_RISKY_TOOL_NO_GUARDRAIL` substring false positives (e.g. `rag_retrieval` matching `eval`, `dropdown` matching `drop`, `swipe` matching `wipe`) by switching to identifier-token and phrase matching.

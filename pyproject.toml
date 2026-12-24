@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "mcp-skill-gate"
 version = "0.1.0"
-description = "Zero-config static lint, trigger-conflict detector, and cross-model regression gate for MCP Servers & SKILL.md Agent Skills."
+description = "Linter and CI gate for Agent Skills (SKILL.md) and MCP servers: spec checks, security scanning (tool poisoning, secrets), trigger-collision detection, token budgets, and offline eval regression gating."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
@@ -15,7 +15,7 @@ authors = [
 maintainers = [
     { name = "Evan A. Xiong" },
 ]
-keywords = ["mcp", "agent-skills", "skill-md", "evaluation", "lint", "ci", "llm"]
+keywords = ["mcp", "agent-skills", "skill-md", "lint", "security", "prompt-injection", "evaluation", "ci", "llm"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -26,6 +26,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Quality Assurance",
     "Topic :: Software Development :: Testing",
+    "Topic :: Security",
 ]
 dependencies = [
     "PyYAML>=6.0",

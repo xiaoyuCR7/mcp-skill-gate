@@ -68,8 +68,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mcp-skill-gate",
         description=(
-            "Zero-config static lint, trigger-conflict detector, deterministic eval replay, "
-            "and regression gate for MCP Servers and SKILL.md Agent Skills."
+            "Linter and CI gate for Agent Skills (SKILL.md) and MCP servers: spec checks, "
+            "security scanning, trigger-collision detection, token budgets, and offline "
+            "eval regression gating."
         ),
     )
     parser.add_argument(
