@@ -50,6 +50,7 @@ from mcp_skill_gate.reporters import (
     format_terminal,
 )
 from mcp_skill_gate.rules import (
+    CONFIDENCE_LEVELS,
     get_rule,
     list_rules,
     render_rules_markdown,
@@ -147,6 +148,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=_RULE_CATEGORIES,
         default=None,
         help="Filter rules by category.",
+    )
+    rules_parser.add_argument(
+        "--confidence",
+        choices=CONFIDENCE_LEVELS,
+        default=None,
+        help="Filter rules by confidence tier (high, medium, heuristic).",
     )
     rules_parser.add_argument(
         "--format",
@@ -393,13 +400,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
             selected = [rule]
         else:
-            selected = list_rules(category=args.category)
+            selected = list_rules(category=args.category, confidence=args.confidence)
 
         if args.format == "json":
             payload = [
                 {
                     "rule_id": r.rule_id,
                     "default_severity": r.default_severity.value,
+                    "confidence": r.confidence,
                     "category": r.category,
                     "title": r.title,
                     "description": r.description,

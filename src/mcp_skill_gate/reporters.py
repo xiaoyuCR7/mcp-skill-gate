@@ -13,7 +13,7 @@ from mcp_skill_gate.config import _strip_leading_dot_slash, finding_fingerprint
 from mcp_skill_gate.diff import DiffReport
 from mcp_skill_gate.evaluator import EvalReport
 from mcp_skill_gate.models import Report, Severity
-from mcp_skill_gate.rules import get_rule, rule_help_uri
+from mcp_skill_gate.rules import SARIF_PRECISION, get_rule, rule_help_uri
 
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
@@ -279,6 +279,11 @@ def format_sarif(report: Report) -> str:
             if rule_def is not None:
                 rule_entry["fullDescription"] = {"text": rule_def.description}
                 rule_entry["helpUri"] = rule_help_uri(finding.rule_id)
+                rule_entry["properties"] = {
+                    "precision": SARIF_PRECISION.get(rule_def.confidence, "medium"),
+                    "confidence": rule_def.confidence,
+                    "tags": [rule_def.category],
+                }
             rules_map[finding.rule_id] = rule_entry
         region = {"startLine": finding.line} if finding.line and finding.line >= 1 else {"startLine": 1}
         msg_text = (

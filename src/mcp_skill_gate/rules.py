@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from mcp_skill_gate.models import Severity
 
@@ -28,6 +28,55 @@ class RuleDef:
     description: str
     fix: str
     spec_ref: str
+    confidence: str = "high"
+
+
+# Confidence tiers tell users how much to trust a finding before acting on it:
+# - high:      deterministic spec/format checks; a hit is almost always a real problem.
+# - medium:    pattern- or extraction-based checks; usually right, but dynamic code
+#              (computed schemas, env-driven configs) can cause misses or false hits.
+# - heuristic: keyword, similarity, or intent heuristics; expect false positives and
+#              review each finding before treating it as a defect.
+CONFIDENCE_LEVELS: tuple[str, ...] = ("high", "medium", "heuristic")
+
+# SARIF `precision` values used by GitHub Code Scanning.
+SARIF_PRECISION: dict[str, str] = {"high": "high", "medium": "medium", "heuristic": "low"}
+
+_MEDIUM_CONFIDENCE_RULES = frozenset({
+    "SEC_UNSAFE_SHELL_PIPE",
+    "SEC_BROAD_ALLOWED_TOOLS",
+    "MCP_CONFIG_HARDCODED_SECRET",
+    "MCP_CONFIG_UNPINNED_NPX",
+    "MCP_MISSING_DESCRIPTION",
+    "MCP_MISSING_SCHEMA",
+    "MCP_LOOSE_OBJECT_SCHEMA",
+    "MCP_UNTYPED_SCHEMA",
+    "MCP_DEPRECATED_SSE_TRANSPORT",
+    "MCP_BLOATED_TOOL_SCHEMA",
+    "MCP_SERVER_TOKEN_BLOAT",
+    "SKILL_OVERSIZED",
+    "SKILL_BROKEN_LINK",
+})
+
+_HEURISTIC_RULES = frozenset({
+    "SEC_TOOL_POISONING",
+    "SEC_CREDENTIAL_EXFIL",
+    "MCP_RISKY_TOOL_NO_GUARDRAIL",
+    "MCP_SHORT_DESCRIPTION",
+    "MCP_PREFIX_CROWDING",
+    "SKILL_VAGUE_DESCRIPTION",
+    "SKILL_MISSING_BOUNDARIES",
+    "COLLISION_HIGH",
+    "COLLISION_MODERATE",
+})
+
+
+def _confidence_for(rule_id: str) -> str:
+    if rule_id in _HEURISTIC_RULES:
+        return "heuristic"
+    if rule_id in _MEDIUM_CONFIDENCE_RULES:
+        return "medium"
+    return "high"
 
 
 _RULE_LIST: tuple[RuleDef, ...] = (
@@ -546,7 +595,9 @@ _RULE_LIST: tuple[RuleDef, ...] = (
     ),
 )
 
-RULES: dict[str, RuleDef] = {rule.rule_id: rule for rule in _RULE_LIST}
+RULES: dict[str, RuleDef] = {
+    rule.rule_id: replace(rule, confidence=_confidence_for(rule.rule_id)) for rule in _RULE_LIST
+}
 
 
 def get_rule(rule_id: str) -> RuleDef | None:
@@ -559,13 +610,14 @@ def rule_help_uri(rule_id: str) -> str:
     return f"{_DOCS_BASE_URL}#{rule_id.lower()}"
 
 
-def list_rules(category: str | None = None) -> list[RuleDef]:
+def list_rules(category: str | None = None, confidence: str | None = None) -> list[RuleDef]:
     """Return registered rules deterministically sorted by category order then rule_id."""
     rank = {name: idx for idx, name in enumerate(_CATEGORY_ORDER)}
     filtered = [
         rule
         for rule in RULES.values()
-        if category is None or rule.category == category.lower()
+        if (category is None or rule.category == category.lower())
+        and (confidence is None or rule.confidence == confidence.lower())
     ]
     return sorted(filtered, key=lambda r: (rank.get(r.category, 99), r.rule_id))
 
@@ -578,14 +630,29 @@ def render_rules_markdown(rules: list[RuleDef] | None = None) -> str:
         "",
         f"Total registered rules: **{len(selected)}**.",
         "",
-        "| Rule ID | Severity | Category | Spec | Summary |",
-        "| --- | --- | --- | --- | --- |",
+        "## Confidence levels",
+        "",
+        "Every rule declares how much you should trust a finding before acting on it:",
+        "",
+        "- **`high`** — deterministic spec/format checks. A hit is almost always a real problem.",
+        "- **`medium`** — pattern- or extraction-based checks. Usually right, but dynamic code "
+        "(computed schemas, env-driven configs) can cause misses or false hits.",
+        "- **`heuristic`** — keyword, similarity, or intent heuristics. Expect false positives; "
+        "review each finding before treating it as a defect, and suppress noise with "
+        "`ignore_rules`, `severity_overrides`, or a baseline.",
+        "",
+        "List rules by tier with `mcp-skill-gate rules --confidence heuristic`. "
+        "SARIF output maps tiers to GitHub Code Scanning `precision` "
+        "(`high` / `medium` / `low`).",
+        "",
+        "| Rule ID | Severity | Confidence | Category | Spec | Summary |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
     for r in selected:
         anchor = r.rule_id.lower()
         lines.append(
             f"| [`{r.rule_id}`](#{anchor}) | `{r.default_severity.value.upper()}` | "
-            f"`{r.category}` | {r.spec_ref} | {r.title} |"
+            f"`{r.confidence}` | `{r.category}` | {r.spec_ref} | {r.title} |"
         )
 
     current_cat: str | None = None
@@ -599,6 +666,7 @@ def render_rules_markdown(rules: list[RuleDef] | None = None) -> str:
                 f"### {r.rule_id}",
                 "",
                 f"- **Default severity:** `{r.default_severity.value.upper()}`",
+                f"- **Confidence:** `{r.confidence}`",
                 f"- **Category:** `{r.category}`",
                 f"- **Spec / source:** {r.spec_ref}",
                 f"- **Description:** {r.description}",
@@ -629,7 +697,9 @@ def render_rules_terminal(rules: list[RuleDef], *, color: bool = True) -> str:
             badge = badge_raw
             rid = r.rule_id
             fix = f"          Fix: {r.fix}"
-        lines.append(f"  {badge} {rid}  [{r.category}]  {r.title}")
+        lines.append(
+            f"  {badge} {rid}  [{r.category}]  (confidence: {r.confidence})  {r.title}"
+        )
         lines.append(f"          {r.description}")
         lines.append(fix)
     return "\n".join(lines)

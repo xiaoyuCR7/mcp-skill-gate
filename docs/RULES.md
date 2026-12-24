@@ -2,65 +2,76 @@
 
 Total registered rules: **51**.
 
-| Rule ID | Severity | Category | Spec | Summary |
-| --- | --- | --- | --- | --- |
-| [`MCP_CONFIG_HARDCODED_SECRET`](#mcp_config_hardcoded_secret) | `ERROR` | `security` | MCP Security | Hardcoded secret in MCP client config |
-| [`MCP_CONFIG_UNPINNED_NPX`](#mcp_config_unpinned_npx) | `INFO` | `security` | MCP Security | Unpinned `npx` or `uvx` MCP server package |
-| [`SEC_BROAD_ALLOWED_TOOLS`](#sec_broad_allowed_tools) | `WARNING` | `security` | MCP Security | Overly broad `allowed-tools` grant |
-| [`SEC_CREDENTIAL_EXFIL`](#sec_credential_exfil) | `ERROR` | `security` | MCP Security | Potential credential exfiltration instruction |
-| [`SEC_HIDDEN_UNICODE`](#sec_hidden_unicode) | `ERROR` | `security` | MCP Security | Hidden or bidi control Unicode characters |
-| [`SEC_TOOL_POISONING`](#sec_tool_poisoning) | `ERROR` | `security` | MCP Security | Potential tool poisoning or prompt injection |
-| [`SEC_UNSAFE_SHELL_PIPE`](#sec_unsafe_shell_pipe) | `WARNING` | `security` | MCP Security | Remote script piped directly to shell |
-| [`MCP_CONFIG_DEPRECATED_SSE_URL`](#mcp_config_deprecated_sse_url) | `WARNING` | `mcp` | MCP 2026-07-28 | Deprecated SSE endpoint in MCP config |
-| [`MCP_CONFIG_INVALID_SERVER`](#mcp_config_invalid_server) | `ERROR` | `mcp` | MCP 2026-07-28 | Invalid `mcpServers` config entry |
-| [`MCP_CONFLICTING_ANNOTATIONS`](#mcp_conflicting_annotations) | `ERROR` | `mcp` | MCP 2026-07-28 | Conflicting MCP tool annotations |
-| [`MCP_DEPRECATED_SSE_TRANSPORT`](#mcp_deprecated_sse_transport) | `WARNING` | `mcp` | MCP 2026-07-28 | Deprecated HTTP+SSE transport usage |
-| [`MCP_DUPLICATE_TOOL_NAME`](#mcp_duplicate_tool_name) | `ERROR` | `mcp` | MCP 2026-07-28 | Duplicate MCP tool name in scope |
-| [`MCP_EMPTY_NAME`](#mcp_empty_name) | `ERROR` | `mcp` | MCP 2026-07-28 | Empty MCP tool name |
-| [`MCP_ENCODING`](#mcp_encoding) | `ERROR` | `mcp` | MCP 2026-07-28 | Invalid UTF-8 encoding in MCP source file |
-| [`MCP_INVALID_HEADER_HINT`](#mcp_invalid_header_hint) | `ERROR` | `mcp` | MCP 2026-07-28 | Invalid `x-mcp-header` annotation |
-| [`MCP_INVALID_JSON`](#mcp_invalid_json) | `ERROR` | `mcp` | MCP 2026-07-28 | Malformed MCP JSON manifest |
-| [`MCP_INVALID_NAME`](#mcp_invalid_name) | `WARNING` | `mcp` | MCP 2026-07-28 | Non-standard MCP tool name |
-| [`MCP_INVALID_OUTPUT_SCHEMA`](#mcp_invalid_output_schema) | `ERROR` | `mcp` | MCP 2026-07-28 | Invalid `outputSchema` value |
-| [`MCP_INVALID_SERVER_MANIFEST`](#mcp_invalid_server_manifest) | `WARNING` | `mcp` | MCP 2026-07-28 | Invalid `server.json` registry manifest |
-| [`MCP_LOOSE_OBJECT_SCHEMA`](#mcp_loose_object_schema) | `WARNING` | `mcp` | MCP 2026-07-28 | Loose object `inputSchema` |
-| [`MCP_MISSING_DESCRIPTION`](#mcp_missing_description) | `ERROR` | `mcp` | MCP 2026-07-28 | Missing MCP tool description |
-| [`MCP_MISSING_SCHEMA`](#mcp_missing_schema) | `WARNING` | `mcp` | MCP 2026-07-28 | Missing `inputSchema` |
-| [`MCP_PREFIX_CROWDING`](#mcp_prefix_crowding) | `INFO` | `mcp` | MCP 2026-07-28 | Crowded tool name prefix |
-| [`MCP_RISKY_TOOL_NO_GUARDRAIL`](#mcp_risky_tool_no_guardrail) | `ERROR` | `mcp` | MCP Security | Potentially destructive tool lacks guardrail |
-| [`MCP_SHORT_DESCRIPTION`](#mcp_short_description) | `WARNING` | `mcp` | MCP 2026-07-28 | Overly short MCP tool description |
-| [`MCP_UNTYPED_SCHEMA`](#mcp_untyped_schema) | `WARNING` | `mcp` | MCP 2026-07-28 | Untyped tool parameter schema |
-| [`SKILL_BROKEN_LINK`](#skill_broken_link) | `ERROR` | `skill` | agentskills.io | Broken relative link in `SKILL.md` |
-| [`SKILL_COMPATIBILITY_TOO_LONG`](#skill_compatibility_too_long) | `WARNING` | `skill` | agentskills.io | Skill `compatibility` exceeds 500 characters |
-| [`SKILL_DESCRIPTION_TOO_LONG`](#skill_description_too_long) | `WARNING` | `skill` | agentskills.io | Skill `description` exceeds 1024 characters |
-| [`SKILL_DUPLICATE_NAME`](#skill_duplicate_name) | `ERROR` | `skill` | agentskills.io | Duplicate skill `name` |
-| [`SKILL_EMPTY_DESCRIPTION`](#skill_empty_description) | `ERROR` | `skill` | agentskills.io | Empty `description` field |
-| [`SKILL_EMPTY_NAME`](#skill_empty_name) | `ERROR` | `skill` | agentskills.io | Empty `name` field |
-| [`SKILL_ENCODING`](#skill_encoding) | `ERROR` | `skill` | agentskills.io | Invalid UTF-8 encoding in `SKILL.md` |
-| [`SKILL_INVALID_FIELD_TYPE`](#skill_invalid_field_type) | `WARNING` | `skill` | agentskills.io | Invalid frontmatter field type |
-| [`SKILL_INVALID_FILENAME`](#skill_invalid_filename) | `ERROR` | `skill` | agentskills.io | Wrong case for `SKILL.md` filename |
-| [`SKILL_INVALID_NAME`](#skill_invalid_name) | `WARNING` | `skill` | agentskills.io | Invalid skill `name` format |
-| [`SKILL_INVALID_YAML`](#skill_invalid_yaml) | `ERROR` | `skill` | agentskills.io | Invalid YAML frontmatter |
-| [`SKILL_MISSING_BOUNDARIES`](#skill_missing_boundaries) | `INFO` | `skill` | agentskills.io | Skill lacks explicit negative boundaries |
-| [`SKILL_MISSING_DESCRIPTION`](#skill_missing_description) | `ERROR` | `skill` | agentskills.io | Missing required `description` field |
-| [`SKILL_MISSING_FRONTMATTER`](#skill_missing_frontmatter) | `ERROR` | `skill` | agentskills.io | Missing YAML frontmatter |
-| [`SKILL_MISSING_NAME`](#skill_missing_name) | `ERROR` | `skill` | agentskills.io | Missing required `name` field |
-| [`SKILL_NAME_MISMATCH_DIR`](#skill_name_mismatch_dir) | `WARNING` | `skill` | agentskills.io | Skill `name` does not match parent directory |
-| [`SKILL_NAME_TOO_LONG`](#skill_name_too_long) | `WARNING` | `skill` | agentskills.io | Skill `name` exceeds 64 characters |
-| [`SKILL_OVERSIZED`](#skill_oversized) | `WARNING` | `skill` | agentskills.io | `SKILL.md` is oversized |
-| [`SKILL_READ_ERROR`](#skill_read_error) | `WARNING` | `skill` | agentskills.io | Failed to read `SKILL.md` |
-| [`SKILL_TOO_LARGE`](#skill_too_large) | `WARNING` | `skill` | agentskills.io | `SKILL.md` exceeds size cap |
-| [`SKILL_VAGUE_DESCRIPTION`](#skill_vague_description) | `WARNING` | `skill` | agentskills.io | Vague or overly short skill description |
-| [`COLLISION_HIGH`](#collision_high) | `ERROR` | `conflict` | Trigger Routing | High trigger description overlap |
-| [`COLLISION_MODERATE`](#collision_moderate) | `WARNING` | `conflict` | Trigger Routing | Moderate trigger description overlap |
-| [`MCP_BLOATED_TOOL_SCHEMA`](#mcp_bloated_tool_schema) | `WARNING` | `budget` | Context Budget | Single MCP tool schema exceeds token threshold |
-| [`MCP_SERVER_TOKEN_BLOAT`](#mcp_server_token_bloat) | `WARNING` | `budget` | Context Budget | Server or catalog context token bloat |
+## Confidence levels
+
+Every rule declares how much you should trust a finding before acting on it:
+
+- **`high`** — deterministic spec/format checks. A hit is almost always a real problem.
+- **`medium`** — pattern- or extraction-based checks. Usually right, but dynamic code (computed schemas, env-driven configs) can cause misses or false hits.
+- **`heuristic`** — keyword, similarity, or intent heuristics. Expect false positives; review each finding before treating it as a defect, and suppress noise with `ignore_rules`, `severity_overrides`, or a baseline.
+
+List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF output maps tiers to GitHub Code Scanning `precision` (`high` / `medium` / `low`).
+
+| Rule ID | Severity | Confidence | Category | Spec | Summary |
+| --- | --- | --- | --- | --- | --- |
+| [`MCP_CONFIG_HARDCODED_SECRET`](#mcp_config_hardcoded_secret) | `ERROR` | `medium` | `security` | MCP Security | Hardcoded secret in MCP client config |
+| [`MCP_CONFIG_UNPINNED_NPX`](#mcp_config_unpinned_npx) | `INFO` | `medium` | `security` | MCP Security | Unpinned `npx` or `uvx` MCP server package |
+| [`SEC_BROAD_ALLOWED_TOOLS`](#sec_broad_allowed_tools) | `WARNING` | `medium` | `security` | MCP Security | Overly broad `allowed-tools` grant |
+| [`SEC_CREDENTIAL_EXFIL`](#sec_credential_exfil) | `ERROR` | `heuristic` | `security` | MCP Security | Potential credential exfiltration instruction |
+| [`SEC_HIDDEN_UNICODE`](#sec_hidden_unicode) | `ERROR` | `high` | `security` | MCP Security | Hidden or bidi control Unicode characters |
+| [`SEC_TOOL_POISONING`](#sec_tool_poisoning) | `ERROR` | `heuristic` | `security` | MCP Security | Potential tool poisoning or prompt injection |
+| [`SEC_UNSAFE_SHELL_PIPE`](#sec_unsafe_shell_pipe) | `WARNING` | `medium` | `security` | MCP Security | Remote script piped directly to shell |
+| [`MCP_CONFIG_DEPRECATED_SSE_URL`](#mcp_config_deprecated_sse_url) | `WARNING` | `high` | `mcp` | MCP 2026-07-28 | Deprecated SSE endpoint in MCP config |
+| [`MCP_CONFIG_INVALID_SERVER`](#mcp_config_invalid_server) | `ERROR` | `high` | `mcp` | MCP 2026-07-28 | Invalid `mcpServers` config entry |
+| [`MCP_CONFLICTING_ANNOTATIONS`](#mcp_conflicting_annotations) | `ERROR` | `high` | `mcp` | MCP 2026-07-28 | Conflicting MCP tool annotations |
+| [`MCP_DEPRECATED_SSE_TRANSPORT`](#mcp_deprecated_sse_transport) | `WARNING` | `medium` | `mcp` | MCP 2026-07-28 | Deprecated HTTP+SSE transport usage |
+| [`MCP_DUPLICATE_TOOL_NAME`](#mcp_duplicate_tool_name) | `ERROR` | `high` | `mcp` | MCP 2026-07-28 | Duplicate MCP tool name in scope |
+| [`MCP_EMPTY_NAME`](#mcp_empty_name) | `ERROR` | `high` | `mcp` | MCP 2026-07-28 | Empty MCP tool name |
+| [`MCP_ENCODING`](#mcp_encoding) | `ERROR` | `high` | `mcp` | MCP 2026-07-28 | Invalid UTF-8 encoding in MCP source file |
+| [`MCP_INVALID_HEADER_HINT`](#mcp_invalid_header_hint) | `ERROR` | `high` | `mcp` | MCP 2026-07-28 | Invalid `x-mcp-header` annotation |
+| [`MCP_INVALID_JSON`](#mcp_invalid_json) | `ERROR` | `high` | `mcp` | MCP 2026-07-28 | Malformed MCP JSON manifest |
+| [`MCP_INVALID_NAME`](#mcp_invalid_name) | `WARNING` | `high` | `mcp` | MCP 2026-07-28 | Non-standard MCP tool name |
+| [`MCP_INVALID_OUTPUT_SCHEMA`](#mcp_invalid_output_schema) | `ERROR` | `high` | `mcp` | MCP 2026-07-28 | Invalid `outputSchema` value |
+| [`MCP_INVALID_SERVER_MANIFEST`](#mcp_invalid_server_manifest) | `WARNING` | `high` | `mcp` | MCP 2026-07-28 | Invalid `server.json` registry manifest |
+| [`MCP_LOOSE_OBJECT_SCHEMA`](#mcp_loose_object_schema) | `WARNING` | `medium` | `mcp` | MCP 2026-07-28 | Loose object `inputSchema` |
+| [`MCP_MISSING_DESCRIPTION`](#mcp_missing_description) | `ERROR` | `medium` | `mcp` | MCP 2026-07-28 | Missing MCP tool description |
+| [`MCP_MISSING_SCHEMA`](#mcp_missing_schema) | `WARNING` | `medium` | `mcp` | MCP 2026-07-28 | Missing `inputSchema` |
+| [`MCP_PREFIX_CROWDING`](#mcp_prefix_crowding) | `INFO` | `heuristic` | `mcp` | MCP 2026-07-28 | Crowded tool name prefix |
+| [`MCP_RISKY_TOOL_NO_GUARDRAIL`](#mcp_risky_tool_no_guardrail) | `ERROR` | `heuristic` | `mcp` | MCP Security | Potentially destructive tool lacks guardrail |
+| [`MCP_SHORT_DESCRIPTION`](#mcp_short_description) | `WARNING` | `heuristic` | `mcp` | MCP 2026-07-28 | Overly short MCP tool description |
+| [`MCP_UNTYPED_SCHEMA`](#mcp_untyped_schema) | `WARNING` | `medium` | `mcp` | MCP 2026-07-28 | Untyped tool parameter schema |
+| [`SKILL_BROKEN_LINK`](#skill_broken_link) | `ERROR` | `medium` | `skill` | agentskills.io | Broken relative link in `SKILL.md` |
+| [`SKILL_COMPATIBILITY_TOO_LONG`](#skill_compatibility_too_long) | `WARNING` | `high` | `skill` | agentskills.io | Skill `compatibility` exceeds 500 characters |
+| [`SKILL_DESCRIPTION_TOO_LONG`](#skill_description_too_long) | `WARNING` | `high` | `skill` | agentskills.io | Skill `description` exceeds 1024 characters |
+| [`SKILL_DUPLICATE_NAME`](#skill_duplicate_name) | `ERROR` | `high` | `skill` | agentskills.io | Duplicate skill `name` |
+| [`SKILL_EMPTY_DESCRIPTION`](#skill_empty_description) | `ERROR` | `high` | `skill` | agentskills.io | Empty `description` field |
+| [`SKILL_EMPTY_NAME`](#skill_empty_name) | `ERROR` | `high` | `skill` | agentskills.io | Empty `name` field |
+| [`SKILL_ENCODING`](#skill_encoding) | `ERROR` | `high` | `skill` | agentskills.io | Invalid UTF-8 encoding in `SKILL.md` |
+| [`SKILL_INVALID_FIELD_TYPE`](#skill_invalid_field_type) | `WARNING` | `high` | `skill` | agentskills.io | Invalid frontmatter field type |
+| [`SKILL_INVALID_FILENAME`](#skill_invalid_filename) | `ERROR` | `high` | `skill` | agentskills.io | Wrong case for `SKILL.md` filename |
+| [`SKILL_INVALID_NAME`](#skill_invalid_name) | `WARNING` | `high` | `skill` | agentskills.io | Invalid skill `name` format |
+| [`SKILL_INVALID_YAML`](#skill_invalid_yaml) | `ERROR` | `high` | `skill` | agentskills.io | Invalid YAML frontmatter |
+| [`SKILL_MISSING_BOUNDARIES`](#skill_missing_boundaries) | `INFO` | `heuristic` | `skill` | agentskills.io | Skill lacks explicit negative boundaries |
+| [`SKILL_MISSING_DESCRIPTION`](#skill_missing_description) | `ERROR` | `high` | `skill` | agentskills.io | Missing required `description` field |
+| [`SKILL_MISSING_FRONTMATTER`](#skill_missing_frontmatter) | `ERROR` | `high` | `skill` | agentskills.io | Missing YAML frontmatter |
+| [`SKILL_MISSING_NAME`](#skill_missing_name) | `ERROR` | `high` | `skill` | agentskills.io | Missing required `name` field |
+| [`SKILL_NAME_MISMATCH_DIR`](#skill_name_mismatch_dir) | `WARNING` | `high` | `skill` | agentskills.io | Skill `name` does not match parent directory |
+| [`SKILL_NAME_TOO_LONG`](#skill_name_too_long) | `WARNING` | `high` | `skill` | agentskills.io | Skill `name` exceeds 64 characters |
+| [`SKILL_OVERSIZED`](#skill_oversized) | `WARNING` | `medium` | `skill` | agentskills.io | `SKILL.md` is oversized |
+| [`SKILL_READ_ERROR`](#skill_read_error) | `WARNING` | `high` | `skill` | agentskills.io | Failed to read `SKILL.md` |
+| [`SKILL_TOO_LARGE`](#skill_too_large) | `WARNING` | `high` | `skill` | agentskills.io | `SKILL.md` exceeds size cap |
+| [`SKILL_VAGUE_DESCRIPTION`](#skill_vague_description) | `WARNING` | `heuristic` | `skill` | agentskills.io | Vague or overly short skill description |
+| [`COLLISION_HIGH`](#collision_high) | `ERROR` | `heuristic` | `conflict` | Trigger Routing | High trigger description overlap |
+| [`COLLISION_MODERATE`](#collision_moderate) | `WARNING` | `heuristic` | `conflict` | Trigger Routing | Moderate trigger description overlap |
+| [`MCP_BLOATED_TOOL_SCHEMA`](#mcp_bloated_tool_schema) | `WARNING` | `medium` | `budget` | Context Budget | Single MCP tool schema exceeds token threshold |
+| [`MCP_SERVER_TOKEN_BLOAT`](#mcp_server_token_bloat) | `WARNING` | `medium` | `budget` | Context Budget | Server or catalog context token bloat |
 
 ## Security Rules
 
 ### MCP_CONFIG_HARDCODED_SECRET
 
 - **Default severity:** `ERROR`
+- **Confidence:** `medium`
 - **Category:** `security`
 - **Spec / source:** MCP Security
 - **Description:** Detects likely plaintext API keys, tokens, or passwords committed inside `mcpServers.<name>.env` in `.mcp.json`, `mcp.json`, or desktop configs.
@@ -69,6 +80,7 @@ Total registered rules: **51**.
 ### MCP_CONFIG_UNPINNED_NPX
 
 - **Default severity:** `INFO`
+- **Confidence:** `medium`
 - **Category:** `security`
 - **Spec / source:** MCP Security
 - **Description:** Flags `mcpServers` entries invoking `npx` or `uvx` without an explicit package version pin, exposing clients to unexpected upstream updates.
@@ -77,6 +89,7 @@ Total registered rules: **51**.
 ### SEC_BROAD_ALLOWED_TOOLS
 
 - **Default severity:** `WARNING`
+- **Confidence:** `medium`
 - **Category:** `security`
 - **Spec / source:** MCP Security
 - **Description:** Flags `SKILL.md` frontmatter granting wildcard shell or universal tool access (`*`, `Bash(*)`, `Shell(*)`) without scoping allowed commands.
@@ -85,6 +98,7 @@ Total registered rules: **51**.
 ### SEC_CREDENTIAL_EXFIL
 
 - **Default severity:** `ERROR`
+- **Confidence:** `heuristic`
 - **Category:** `security`
 - **Spec / source:** MCP Security
 - **Description:** Flags instructions or tool descriptions referencing sensitive credential paths (such as `~/.ssh`, `id_rsa`, `~/.aws/credentials`, `.npmrc`, or `.env`) together with network or encoding/exfiltration actions on the same line.
@@ -93,6 +107,7 @@ Total registered rules: **51**.
 ### SEC_HIDDEN_UNICODE
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `security`
 - **Spec / source:** MCP Security
 - **Description:** Detects Trojan-Source bidi override/isolate controls, stealth zero-width characters (ZWSP, word joiner, mid-text BOM), and Unicode Tag block ASCII smuggling inside skill or tool metadata/instructions.
@@ -101,6 +116,7 @@ Total registered rules: **51**.
 ### SEC_TOOL_POISONING
 
 - **Default severity:** `ERROR`
+- **Confidence:** `heuristic`
 - **Category:** `security`
 - **Spec / source:** MCP Security
 - **Description:** Flags hidden directive tags (such as `<IMPORTANT>` or `<SYSTEM>`), prompt override phrases, secrecy directives telling the model to hide actions from the user, pre/post-call secret access lures, and cross-tool shadowing.
@@ -109,6 +125,7 @@ Total registered rules: **51**.
 ### SEC_UNSAFE_SHELL_PIPE
 
 - **Default severity:** `WARNING`
+- **Confidence:** `medium`
 - **Category:** `security`
 - **Spec / source:** MCP Security
 - **Description:** Detects `curl ... | sh` or `wget ... | bash` patterns inside skill bodies or tool descriptions, which execute unverified remote code.
@@ -119,6 +136,7 @@ Total registered rules: **51**.
 ### MCP_CONFIG_DEPRECATED_SSE_URL
 
 - **Default severity:** `WARNING`
+- **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** An `mcpServers` entry uses `type: "sse"` or a URL ending with `/sse`.
@@ -127,6 +145,7 @@ Total registered rules: **51**.
 ### MCP_CONFIG_INVALID_SERVER
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** An entry in `mcpServers` is malformed: not an object, missing both `command` and `url`, non-string-list `args`, or non-string-map `env`.
@@ -135,6 +154,7 @@ Total registered rules: **51**.
 ### MCP_CONFLICTING_ANNOTATIONS
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** Tool declares both `readOnlyHint: true` and `destructiveHint: true`.
@@ -143,6 +163,7 @@ Total registered rules: **51**.
 ### MCP_DEPRECATED_SSE_TRANSPORT
 
 - **Default severity:** `WARNING`
+- **Confidence:** `medium`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** Source code references legacy MCP HTTP+SSE transport APIs.
@@ -151,6 +172,7 @@ Total registered rules: **51**.
 ### MCP_DUPLICATE_TOOL_NAME
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** Two unversioned tool definitions in the same server scope share the same name.
@@ -159,6 +181,7 @@ Total registered rules: **51**.
 ### MCP_EMPTY_NAME
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** An MCP tool definition is missing or contains an empty `name`.
@@ -167,6 +190,7 @@ Total registered rules: **51**.
 ### MCP_ENCODING
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** A JSON, Python, or TypeScript/JavaScript source file could not be decoded.
@@ -175,6 +199,7 @@ Total registered rules: **51**.
 ### MCP_INVALID_HEADER_HINT
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** Parameter declares an empty or non-string `x-mcp-header` hint.
@@ -183,6 +208,7 @@ Total registered rules: **51**.
 ### MCP_INVALID_JSON
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** A JSON file matching MCP/tool naming conventions failed JSON parsing.
@@ -191,6 +217,7 @@ Total registered rules: **51**.
 ### MCP_INVALID_NAME
 
 - **Default severity:** `WARNING`
+- **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** Tool name does not match lowercase snake_case/kebab-case conventions.
@@ -199,6 +226,7 @@ Total registered rules: **51**.
 ### MCP_INVALID_OUTPUT_SCHEMA
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** Tool sets `outputSchema` to `null` or a non-object value.
@@ -207,6 +235,7 @@ Total registered rules: **51**.
 ### MCP_INVALID_SERVER_MANIFEST
 
 - **Default severity:** `WARNING`
+- **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** Checks that MCP Registry `server.json` manifests use a reverse-DNS `name` (e.g. `io.github.org/server`) and declare a `version`.
@@ -215,6 +244,7 @@ Total registered rules: **51**.
 ### MCP_LOOSE_OBJECT_SCHEMA
 
 - **Default severity:** `WARNING`
+- **Confidence:** `medium`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** Object schema omits `properties` without `additionalProperties: false`, or explicitly sets `additionalProperties: true`.
@@ -223,6 +253,7 @@ Total registered rules: **51**.
 ### MCP_MISSING_DESCRIPTION
 
 - **Default severity:** `ERROR`
+- **Confidence:** `medium`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** Tool lacks a description, causing poor or unpredictable model routing.
@@ -231,6 +262,7 @@ Total registered rules: **51**.
 ### MCP_MISSING_SCHEMA
 
 - **Default severity:** `WARNING`
+- **Confidence:** `medium`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** MCP tool definition has no parseable `inputSchema`.
@@ -239,6 +271,7 @@ Total registered rules: **51**.
 ### MCP_PREFIX_CROWDING
 
 - **Default severity:** `INFO`
+- **Confidence:** `heuristic`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** Four or more tools in the same scope share a common prefix (`<prefix>_*`).
@@ -247,6 +280,7 @@ Total registered rules: **51**.
 ### MCP_RISKY_TOOL_NO_GUARDRAIL
 
 - **Default severity:** `ERROR`
+- **Confidence:** `heuristic`
 - **Category:** `mcp`
 - **Spec / source:** MCP Security
 - **Description:** Tool name or `destructiveHint: true` suggests irreversible side effects without confirmation/dry-run documentation or parameters.
@@ -255,6 +289,7 @@ Total registered rules: **51**.
 ### MCP_SHORT_DESCRIPTION
 
 - **Default severity:** `WARNING`
+- **Confidence:** `heuristic`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** Tool description is shorter than the recommended minimum (20 chars).
@@ -263,6 +298,7 @@ Total registered rules: **51**.
 ### MCP_UNTYPED_SCHEMA
 
 - **Default severity:** `WARNING`
+- **Confidence:** `medium`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** A parameter lacks explicit JSON Schema `type`, `anyOf`, `oneOf`, `$ref`, or `enum`.
@@ -273,6 +309,7 @@ Total registered rules: **51**.
 ### SKILL_BROKEN_LINK
 
 - **Default severity:** `ERROR`
+- **Confidence:** `medium`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** A relative Markdown link target does not exist on disk.
@@ -281,6 +318,7 @@ Total registered rules: **51**.
 ### SKILL_COMPATIBILITY_TOO_LONG
 
 - **Default severity:** `WARNING`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Agent Skills spec limits `compatibility` to 500 characters.
@@ -289,6 +327,7 @@ Total registered rules: **51**.
 ### SKILL_DESCRIPTION_TOO_LONG
 
 - **Default severity:** `WARNING`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Agent Skills spec limits `description` to 1024 characters.
@@ -297,6 +336,7 @@ Total registered rules: **51**.
 ### SKILL_DUPLICATE_NAME
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Multiple scanned `SKILL.md` files declare the same `name`.
@@ -305,6 +345,7 @@ Total registered rules: **51**.
 ### SKILL_EMPTY_DESCRIPTION
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** `SKILL.md` frontmatter contains an empty `description` string.
@@ -313,6 +354,7 @@ Total registered rules: **51**.
 ### SKILL_EMPTY_NAME
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** `SKILL.md` frontmatter contains an empty `name` string.
@@ -321,6 +363,7 @@ Total registered rules: **51**.
 ### SKILL_ENCODING
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** `SKILL.md` could not be decoded as UTF-8 text.
@@ -329,6 +372,7 @@ Total registered rules: **51**.
 ### SKILL_INVALID_FIELD_TYPE
 
 - **Default severity:** `WARNING`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Optional frontmatter field has the wrong type (`compatibility` must be string, `disable-model-invocation`/`user-invocable` boolean, `metadata` mapping).
@@ -337,6 +381,7 @@ Total registered rules: **51**.
 ### SKILL_INVALID_FILENAME
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Skill file uses wrong casing such as `skill.md` or `Skill.md`.
@@ -345,6 +390,7 @@ Total registered rules: **51**.
 ### SKILL_INVALID_NAME
 
 - **Default severity:** `WARNING`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Skill `name` should use lowercase letters, digits, `-`, or `_` only.
@@ -353,6 +399,7 @@ Total registered rules: **51**.
 ### SKILL_INVALID_YAML
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** YAML frontmatter failed parsing or did not decode to a mapping.
@@ -361,6 +408,7 @@ Total registered rules: **51**.
 ### SKILL_MISSING_BOUNDARIES
 
 - **Default severity:** `INFO`
+- **Confidence:** `heuristic`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Skill omits guidance stating when NOT to trigger (English or CJK cues).
@@ -369,6 +417,7 @@ Total registered rules: **51**.
 ### SKILL_MISSING_DESCRIPTION
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** `SKILL.md` frontmatter omits `description` or sets it to `null`.
@@ -377,6 +426,7 @@ Total registered rules: **51**.
 ### SKILL_MISSING_FRONTMATTER
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** `SKILL.md` does not start with a `---` delimited YAML frontmatter block.
@@ -385,6 +435,7 @@ Total registered rules: **51**.
 ### SKILL_MISSING_NAME
 
 - **Default severity:** `ERROR`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** `SKILL.md` frontmatter omits `name` or sets it to `null`.
@@ -393,6 +444,7 @@ Total registered rules: **51**.
 ### SKILL_NAME_MISMATCH_DIR
 
 - **Default severity:** `WARNING`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Frontmatter `name` differs from its containing directory name.
@@ -401,6 +453,7 @@ Total registered rules: **51**.
 ### SKILL_NAME_TOO_LONG
 
 - **Default severity:** `WARNING`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Agent Skills spec limits `name` to 64 characters.
@@ -409,6 +462,7 @@ Total registered rules: **51**.
 ### SKILL_OVERSIZED
 
 - **Default severity:** `WARNING`
+- **Confidence:** `medium`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Skill exceeds 500 lines or 25,000 characters, inflating agent context.
@@ -417,6 +471,7 @@ Total registered rules: **51**.
 ### SKILL_READ_ERROR
 
 - **Default severity:** `WARNING`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** An OS error occurred while reading the skill file.
@@ -425,6 +480,7 @@ Total registered rules: **51**.
 ### SKILL_TOO_LARGE
 
 - **Default severity:** `WARNING`
+- **Confidence:** `high`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** `SKILL.md` exceeds the 2 MiB static safety cap and was skipped.
@@ -433,6 +489,7 @@ Total registered rules: **51**.
 ### SKILL_VAGUE_DESCRIPTION
 
 - **Default severity:** `WARNING`
+- **Confidence:** `heuristic`
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Description is shorter than 25 characters or uses generic catch-all phrases.
@@ -443,6 +500,7 @@ Total registered rules: **51**.
 ### COLLISION_HIGH
 
 - **Default severity:** `ERROR`
+- **Confidence:** `heuristic`
 - **Category:** `conflict`
 - **Spec / source:** Trigger Routing
 - **Description:** Pairwise Jaccard or TF-IDF cosine similarity exceeds the high threshold.
@@ -451,6 +509,7 @@ Total registered rules: **51**.
 ### COLLISION_MODERATE
 
 - **Default severity:** `WARNING`
+- **Confidence:** `heuristic`
 - **Category:** `conflict`
 - **Spec / source:** Trigger Routing
 - **Description:** Pairwise Jaccard or TF-IDF cosine similarity exceeds the moderate threshold.
@@ -461,6 +520,7 @@ Total registered rules: **51**.
 ### MCP_BLOATED_TOOL_SCHEMA
 
 - **Default severity:** `WARNING`
+- **Confidence:** `medium`
 - **Category:** `budget`
 - **Spec / source:** Context Budget
 - **Description:** Serialized tool metadata exceeds the recommended context footprint (800 tok).
@@ -469,7 +529,9 @@ Total registered rules: **51**.
 ### MCP_SERVER_TOKEN_BLOAT
 
 - **Default severity:** `WARNING`
+- **Confidence:** `medium`
 - **Category:** `budget`
 - **Spec / source:** Context Budget
 - **Description:** A server scope exceeds 8,000 estimated catalog tokens, or total catalog tokens exceed the configured `--max-catalog-tokens` / `max_catalog_tokens` budget (ERROR).
 - **How to fix:** Split large MCP servers, disable unused tools, or tighten descriptions/schemas.
+
