@@ -10,28 +10,6 @@ from mcp_skill_gate.models import Collision, Finding, Severity, SkillSpec, ToolS
 
 TOKEN_SPLIT_RE = re.compile(r"[^a-zA-Z0-9]+")
 CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
-_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
-_CJK_STOPWORDS = frozenset(
-    {
-        "用于",
-        "不要",
-        "这个",
-        "可以",
-        "进行",
-        "使用",
-        "处理",
-        "以及",
-        "或者",
-        "如果",
-        "支持",
-        "帮助",
-        "用户",
-        "工具",
-        "技能",
-        "时候",
-        "需要",
-    }
-)
 
 STOPWORDS = {
     "a",
@@ -97,21 +75,14 @@ STOPWORDS = {
 
 
 def tokenize(text: str) -> list[str]:
-    """Normalize text into lowercase domain tokens (ASCII + CJK bigrams) for overlap detection."""
+    """Normalize text into lowercase domain tokens suitable for overlap detection."""
     spaced = CAMEL_SPLIT_RE.sub(r"\1 \2", text)
     raw_tokens = TOKEN_SPLIT_RE.split(spaced.lower())
-    tokens = [
+    return [
         tok
         for tok in raw_tokens
         if len(tok) >= 2 and not tok.isdigit() and tok not in STOPWORDS
     ]
-    for run in _CJK_RUN_RE.findall(text):
-        if len(run) >= 2:
-            for i in range(len(run) - 1):
-                bg = run[i : i + 2]
-                if bg not in _CJK_STOPWORDS:
-                    tokens.append(bg)
-    return tokens
 
 
 def jaccard_similarity(tokens_a: set[str], tokens_b: set[str]) -> float:
@@ -185,6 +156,10 @@ def detect_collisions(
 ) -> tuple[list[Collision], list[Finding]]:
     """Detect pairwise trigger description collisions scoped by server/package root.
 
+    Uses an inverted index over normalized tokens to score only candidate pairs
+    sharing at least two distinct tokens, keeping results mathematically identical
+    to an exhaustive pairwise scan while avoiding O(N^2) work on sparse catalogs.
+
     By default, tools belonging to different standalone servers (e.g. separate
     packages or example scripts) are not compared against each other. Pass
     `cross_server=True` to opt into monorepo-wide cross-server collision checks.
@@ -200,27 +175,59 @@ def detect_collisions(
     if len(entries) < 2:
         return [], []
 
+    token_sets = [set(entry[4]) for entry in entries]
     tfidf_vecs = _compute_tfidf_vectors([entry[4] for entry in entries])
+    norms = [math.sqrt(sum(v * v for v in vec.values())) for vec in tfidf_vecs]
+
+    # Inverted index: token -> sorted list of entry indices containing that token.
+    inverted: dict[str, list[int]] = {}
+    for idx, tok_set in enumerate(token_sets):
+        for tok in tok_set:
+            inverted.setdefault(tok, []).append(idx)
+
+    # Count shared distinct tokens per candidate pair (i < j).
+    shared_counts: dict[tuple[int, int], int] = {}
+    for postings in inverted.values():
+        if len(postings) < 2:
+            continue
+        for pos_a in range(len(postings)):
+            i = postings[pos_a]
+            kind_a, name_a, path_a, scope_a, _ = entries[i]
+            for pos_b in range(pos_a + 1, len(postings)):
+                j = postings[pos_b]
+                kind_b, name_b, path_b, scope_b, _ = entries[j]
+                if kind_a == kind_b and name_a == name_b and path_a == path_b:
+                    continue
+                if not _scopes_compatible(
+                    kind_a, scope_a, kind_b, scope_b, cross_server=cross_server
+                ):
+                    continue
+                pair = (i, j)
+                shared_counts[pair] = shared_counts.get(pair, 0) + 1
+
     collisions: list[Collision] = []
     findings: list[Finding] = []
 
-    for i in range(len(entries)):
-        kind_a, name_a, path_a, scope_a, tok_list_a = entries[i]
-        set_a = set(tok_list_a)
-        for j in range(i + 1, len(entries)):
-            kind_b, name_b, path_b, scope_b, tok_list_b = entries[j]
-            # Skip exact same name & path duplicates (handled by duplicate rules).
-            if kind_a == kind_b and name_a == name_b and path_a == path_b:
-                continue
-            if not _scopes_compatible(kind_a, scope_a, kind_b, scope_b, cross_server=cross_server):
-                continue
-            set_b = set(tok_list_b)
-            shared = sorted(set_a & set_b)
-            if len(shared) < 2:
-                continue
-
-            jacc = jaccard_similarity(set_a, set_b)
-            cosine = _cosine_similarity(tfidf_vecs[i], tfidf_vecs[j])
+    for i, j in sorted(shared_counts):
+        if shared_counts[(i, j)] < 2:
+            continue
+        kind_a, name_a, path_a, _, _ = entries[i]
+        kind_b, name_b, path_b, _, _ = entries[j]
+        set_a = token_sets[i]
+        set_b = token_sets[j]
+        shared = sorted(set_a & set_b)
+        jacc = jaccard_similarity(set_a, set_b)
+        norm_a = norms[i]
+        norm_b = norms[j]
+        if norm_a == 0.0 or norm_b == 0.0:
+            cosine = 0.0
+        else:
+            vec_a = tfidf_vecs[i]
+            vec_b = tfidf_vecs[j]
+            if len(vec_a) > len(vec_b):
+                vec_a, vec_b = vec_b, vec_a
+            dot = sum(val * vec_b.get(tok, 0.0) for tok, val in vec_a.items())
+            cosine = dot / (norm_a * norm_b)
 
             if jacc >= high_jaccard or cosine >= high_cosine:
                 severity = Severity.ERROR

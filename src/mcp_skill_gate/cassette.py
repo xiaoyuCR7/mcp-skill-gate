@@ -85,12 +85,19 @@ class CassetteEntry:
         for required in ("case_id", "fingerprint", "request", "response"):
             if required not in raw:
                 raise CassetteError(f"Cassette entry missing required key '{required}'.")
+        if not isinstance(raw["request"], dict):
+            raise CassetteError("Cassette entry field 'request' must be a JSON object.")
+        if not isinstance(raw["response"], dict):
+            raise CassetteError("Cassette entry field 'response' must be a JSON object.")
+        meta_raw = raw.get("meta")
+        if meta_raw is not None and not isinstance(meta_raw, dict):
+            raise CassetteError("Cassette entry field 'meta' must be a JSON object.")
         return cls(
             case_id=str(raw["case_id"]),
             fingerprint=str(raw["fingerprint"]),
             request=dict(raw["request"]),
             response=dict(raw["response"]),
-            meta=dict(raw.get("meta") or {}),
+            meta=dict(meta_raw or {}),
         )
 
 

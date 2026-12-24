@@ -1,6 +1,7 @@
 """mcp-skill-gate: static lint, eval replay, and regression gate for MCP & SKILL.md."""
 
-from mcp_skill_gate._version import __version__
+__version__ = "0.1.0"
+
 from mcp_skill_gate.cassette import Cassette, CassetteEntry, CassetteError, CassetteMismatchError
 from mcp_skill_gate.diff import DiffReport, diff_report_files, diff_reports
 from mcp_skill_gate.evaluator import (
@@ -16,6 +17,7 @@ from mcp_skill_gate.models import Collision, Finding, Report, Severity, SkillSpe
 from mcp_skill_gate.spec import EvalCase, EvalSuite, SpecValidationError, load_eval_suite
 
 __all__ = [
+    "__version__",
     "CaseResult",
     "CaseTrace",
     "Cassette",
@@ -36,7 +38,6 @@ __all__ = [
     "SpecValidationError",
     "ToolCall",
     "ToolSpec",
-    "__version__",
     "diff_report_files",
     "diff_reports",
     "evaluate_suite",

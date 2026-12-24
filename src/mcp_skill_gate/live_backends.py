@@ -16,28 +16,8 @@ from mcp_skill_gate.spec import EvalCase
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
-DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-5"
+DEFAULT_ANTHROPIC_MODEL = "claude-3-5-sonnet-latest"
 
-# Approximate list pricing in USD per 1M tokens: (input_usd, output_usd).
-# Override per run with --input-cost-per-1m / --output-cost-per-1m.
-MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    "gpt-4o-mini": (0.15, 0.60),
-    "gpt-4o": (2.50, 10.00),
-    "gpt-4.1": (2.00, 8.00),
-    "gpt-4.1-mini": (0.40, 1.60),
-    "gpt-4.1-nano": (0.10, 0.40),
-    "o3-mini": (1.10, 4.40),
-    "o4-mini": (1.10, 4.40),
-    "gpt-5": (1.25, 10.00),
-    "gpt-5-mini": (0.25, 2.00),
-    "claude-sonnet-4-5": (3.00, 15.00),
-    "claude-sonnet-4": (3.00, 15.00),
-    "claude-opus-4": (15.00, 75.00),
-    "claude-haiku-4-5": (1.00, 5.00),
-    "claude-3-5-haiku": (0.80, 4.00),
-}
-
-_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5")
 _SKILL_ROUTER_TOOL = "select_skill"
 
 
@@ -45,59 +25,34 @@ class LiveBackendError(RuntimeError):
     """Raised when a live HTTP recording backend fails configuration or request execution."""
 
 
-def estimate_cost_usd(
-    model: str,
-    input_tokens: int,
-    output_tokens: int,
-    *,
-    input_cost_per_1m: float | None = None,
-    output_cost_per_1m: float | None = None,
-) -> float:
-    """Estimate request cost in USD using explicit overrides or longest-prefix list pricing."""
-    in_rate = input_cost_per_1m
-    out_rate = output_cost_per_1m
-    if in_rate is None or out_rate is None:
-        lower = model.lower()
-        matched_rates: tuple[float, float] | None = None
-        best_len = -1
-        for prefix, rates in MODEL_PRICING_PER_1M.items():
-            if lower.startswith(prefix) and len(prefix) > best_len:
-                matched_rates = rates
-                best_len = len(prefix)
-        if matched_rates is not None:
-            if in_rate is None:
-                in_rate = matched_rates[0]
-            if out_rate is None:
-                out_rate = matched_rates[1]
-    in_val = (input_tokens * (in_rate or 0.0)) / 1_000_000.0
-    out_val = (output_tokens * (out_rate or 0.0)) / 1_000_000.0
-    return round(in_val + out_val, 6)
+def _skill_router_entry(skills: list[SkillSpec]) -> tuple[str, str, dict[str, Any]]:
+    return (
+        _SKILL_ROUTER_TOOL,
+        (
+            "Select the single best matching Agent Skill for the user request, "
+            "or omit if no skill applies."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "skill_name": {
+                    "type": "string",
+                    "enum": [s.name for s in skills],
+                }
+            },
+            "required": ["skill_name"],
+        },
+    )
 
 
 def _build_openai_tools(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
     if skills:
-        skill_names = [s.name for s in skills]
+        name, desc, schema = _skill_router_entry(skills)
         payload.append(
             {
                 "type": "function",
-                "function": {
-                    "name": _SKILL_ROUTER_TOOL,
-                    "description": (
-                        "Select the single best matching Agent Skill for the user request, "
-                        "or omit if no skill applies."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "skill_name": {
-                                "type": "string",
-                                "enum": skill_names,
-                            }
-                        },
-                        "required": ["skill_name"],
-                    },
-                },
+                "function": {"name": name, "description": desc, "parameters": schema},
             }
         )
     for tool in tools:
@@ -118,25 +73,8 @@ def _build_openai_tools(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[
 def _build_anthropic_tools(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
     if skills:
-        payload.append(
-            {
-                "name": _SKILL_ROUTER_TOOL,
-                "description": (
-                    "Select the single best matching Agent Skill for the user request, "
-                    "or omit if no skill applies."
-                ),
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "skill_name": {
-                            "type": "string",
-                            "enum": [s.name for s in skills],
-                        }
-                    },
-                    "required": ["skill_name"],
-                },
-            }
-        )
+        name, desc, schema = _skill_router_entry(skills)
+        payload.append({"name": name, "description": desc, "input_schema": schema})
     for tool in tools:
         schema = tool.input_schema or {"type": "object", "properties": {}}
         payload.append(
@@ -186,6 +124,10 @@ def _post_json(
         raise LiveBackendError(f"HTTP {exc.code} from {url}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise LiveBackendError(f"Network error calling {url}: {exc.reason}") from exc
+    except (TimeoutError, OSError) as exc:
+        raise LiveBackendError(f"Request error calling {url}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise LiveBackendError(f"Non-UTF-8 response from {url}: {exc}") from exc
 
     try:
         decoded = json.loads(raw)
@@ -216,15 +158,13 @@ class OpenAICompatibleBackend:
         base_url: str = DEFAULT_OPENAI_BASE_URL,
         api_key_env: str = "OPENAI_API_KEY",
         timeout: float = 30.0,
-        input_cost_per_1m: float | None = None,
-        output_cost_per_1m: float | None = None,
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.api_key_env = api_key_env
+        if timeout <= 0:
+            raise LiveBackendError(f"timeout must be positive, got {timeout}.")
         self.timeout = timeout
-        self.input_cost_per_1m = input_cost_per_1m
-        self.output_cost_per_1m = output_cost_per_1m
         self.name = f"openai:{model}"
 
     def run_case(
@@ -237,13 +177,12 @@ class OpenAICompatibleBackend:
         url = f"{self.base_url}/chat/completions"
         req_body: dict[str, Any] = {
             "model": self.model,
+            "temperature": 0,
             "messages": [
                 {"role": "system", "content": _system_prompt(skills)},
                 {"role": "user", "content": case.prompt},
             ],
         }
-        if not self.model.lower().startswith(_REASONING_MODEL_PREFIXES):
-            req_body["temperature"] = 0
         api_tools = _build_openai_tools(skills, tools)
         if api_tools:
             req_body["tools"] = api_tools
@@ -284,13 +223,6 @@ class OpenAICompatibleBackend:
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         in_tok = int(usage.get("prompt_tokens", 0) or 0)
         out_tok = int(usage.get("completion_tokens", 0) or 0)
-        cost_usd = estimate_cost_usd(
-            self.model,
-            in_tok,
-            out_tok,
-            input_cost_per_1m=self.input_cost_per_1m,
-            output_cost_per_1m=self.output_cost_per_1m,
-        )
         raw_content = message.get("content")
         steps = (1 if selected_skill else 0) + len(called_tools)
 
@@ -301,7 +233,7 @@ class OpenAICompatibleBackend:
             steps=steps,
             input_tokens=in_tok,
             output_tokens=out_tok,
-            cost_usd=cost_usd,
+            cost_usd=0.0,
             latency_ms=elapsed_ms,
             backend=self.name,
             raw_output=raw_content if isinstance(raw_content, str) else "",
@@ -319,16 +251,14 @@ class AnthropicCompatibleBackend:
         api_key_env: str = "ANTHROPIC_API_KEY",
         timeout: float = 30.0,
         max_tokens: int = 1024,
-        input_cost_per_1m: float | None = None,
-        output_cost_per_1m: float | None = None,
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.api_key_env = api_key_env
+        if timeout <= 0:
+            raise LiveBackendError(f"timeout must be positive, got {timeout}.")
         self.timeout = timeout
         self.max_tokens = max_tokens
-        self.input_cost_per_1m = input_cost_per_1m
-        self.output_cost_per_1m = output_cost_per_1m
         self.name = f"anthropic:{model}"
 
     def run_case(
@@ -387,13 +317,6 @@ class AnthropicCompatibleBackend:
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         in_tok = int(usage.get("input_tokens", 0) or 0)
         out_tok = int(usage.get("output_tokens", 0) or 0)
-        cost_usd = estimate_cost_usd(
-            self.model,
-            in_tok,
-            out_tok,
-            input_cost_per_1m=self.input_cost_per_1m,
-            output_cost_per_1m=self.output_cost_per_1m,
-        )
         steps = (1 if selected_skill else 0) + len(called_tools)
 
         return CaseTrace(
@@ -403,7 +326,7 @@ class AnthropicCompatibleBackend:
             steps=steps,
             input_tokens=in_tok,
             output_tokens=out_tok,
-            cost_usd=cost_usd,
+            cost_usd=0.0,
             latency_ms=elapsed_ms,
             backend=self.name,
             raw_output="\n".join(text_parts),

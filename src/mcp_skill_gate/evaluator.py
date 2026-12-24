@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from mcp_skill_gate._version import __version__
-from mcp_skill_gate.cassette import Cassette, CassetteError, canonical_json
-from mcp_skill_gate.conflict import _CJK_RUN_RE, _CJK_STOPWORDS
+from mcp_skill_gate import __version__
+from mcp_skill_gate.cassette import Cassette, CassetteError
 from mcp_skill_gate.mcp_scanner import scan_mcp_tools
 from mcp_skill_gate.models import SkillSpec, ToolSpec
 from mcp_skill_gate.skill_scanner import scan_skills
@@ -56,18 +54,11 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 def _tokenize(text: str) -> set[str]:
-    tokens = {
+    return {
         tok
         for tok in _TOKEN_RE.findall(text.lower())
         if len(tok) > 1 and tok not in _STOPWORDS
     }
-    for run in _CJK_RUN_RE.findall(text):
-        if len(run) >= 2:
-            for i in range(len(run) - 1):
-                bg = run[i : i + 2]
-                if bg not in _CJK_STOPWORDS:
-                    tokens.add(bg)
-    return tokens
 
 
 @dataclass(slots=True)
@@ -202,7 +193,12 @@ class OfflineHeuristicBackend:
         for skill in skills:
             candidate_text = f"{skill.name.replace('-', ' ').replace('_', ' ')} {skill.description}"
             score = self._score(prompt_tokens, candidate_text)
-            if score > best_skill_score:
+            if score > best_skill_score or (
+                score > 0.0
+                and score == best_skill_score
+                and best_skill is not None
+                and skill.name < best_skill
+            ):
                 best_skill_score = score
                 best_skill = skill.name
         if best_skill_score < self.skill_threshold:
@@ -238,40 +234,13 @@ class OfflineHeuristicBackend:
         )
 
 
-def _catalog_fingerprint(skills: list[SkillSpec], tools: list[ToolSpec]) -> str:
-    """Compute a deterministic hash of skill/tool definitions so catalog drift breaks replay."""
-    catalog = {
-        "skills": sorted(
-            ((s.name, s.description) for s in skills),
-            key=lambda item: (item[0], item[1]),
-        ),
-        "tools": sorted(
-            (
-                (t.name, t.description, t.input_schema)
-                for t in tools
-            ),
-            key=lambda item: (item[0], item[1]),
-        ),
-    }
-    return hashlib.sha256(canonical_json(catalog).encode("utf-8")).hexdigest()[:16]
-
-
-def build_cassette_request(
-    case: EvalCase,
-    backend_name: str,
-    *,
-    skills: list[SkillSpec] | None = None,
-    tools: list[ToolSpec] | None = None,
-) -> dict[str, Any]:
+def build_cassette_request(case: EvalCase, backend_name: str) -> dict[str, Any]:
     """Build the canonical request dictionary used for cassette fingerprinting."""
-    request: dict[str, Any] = {
+    return {
         "backend": backend_name,
         "case_id": case.id,
         "prompt": case.prompt,
     }
-    if skills or tools:
-        request["catalog_sha"] = _catalog_fingerprint(skills or [], tools or [])
-    return request
 
 
 class CassetteBackend:
@@ -292,7 +261,7 @@ class CassetteBackend:
         skills: list[SkillSpec],
         tools: list[ToolSpec],
     ) -> CaseTrace:
-        request = build_cassette_request(case, self.fallback.name, skills=skills, tools=tools)
+        request = build_cassette_request(case, self.fallback.name)
         if self.cassette.mode == "record":
             trace = self.fallback.run_case(case, skills, tools)
             self.cassette.record(case.id, request, trace.to_dict())
@@ -354,7 +323,6 @@ class EvalReport:
     backend: str
     results: list[CaseResult] = field(default_factory=list)
     duration_ms: float = 0.0
-    suite_path: str | None = None
 
     @property
     def total_cases(self) -> int:
@@ -449,10 +417,6 @@ def _evaluate_case(case: EvalCase, trace: CaseTrace) -> CaseResult:
     for call in trace.called_tools:
         called_map.setdefault(call.name, []).append(call.args)
 
-    # Expected tools check
-    missing_tools = [t for t in case.expected_tools if t not in called_names]
-    tool_match = not missing_tools
-
     # Trigger classification
     if case.negative:
         triggered = trace.selected_skill is not None or bool(called_names)
@@ -471,11 +435,12 @@ def _evaluate_case(case: EvalCase, trace: CaseTrace) -> CaseResult:
             failures.append(
                 f"Expected skill '{case.expected_skill}', got '{trace.selected_skill}'."
             )
-    elif case.expected_tools:
-        cls = "tp" if not missing_tools else "fn"
     else:
         cls = "tp" if (trace.selected_skill or called_names) else "tn"
 
+    # Expected tools check
+    missing_tools = [t for t in case.expected_tools if t not in called_names]
+    tool_match = not missing_tools
     if missing_tools:
         failures.append(f"Missing expected tool(s): {', '.join(missing_tools)}.")
 
@@ -576,5 +541,4 @@ def evaluate_suite(
         backend=active_backend.name,
         results=results,
         duration_ms=elapsed_ms,
-        suite_path=suite.source_path,
     )
