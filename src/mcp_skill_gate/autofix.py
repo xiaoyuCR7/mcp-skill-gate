@@ -12,7 +12,7 @@ from mcp_skill_gate.models import Finding
 from mcp_skill_gate.skill_scanner import MAX_SKILL_NAME_CHARS, VALID_NAME_RE
 
 _FRONTMATTER_BLOCK_RE = re.compile(
-    r"\A(---[ \t]*\r?\n)(.*?)(\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z))",
+    r"\A(\ufeff?---[ \t]*\r?\n)(.*?)(\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z))",
     re.DOTALL,
 )
 _NAME_LINE_RE = re.compile(r"^(name[ \t]*:[ \t]*)(.+?)([ \t]*)$")
@@ -189,8 +189,12 @@ def _fix_json_manifest(
     if not actions:
         return raw, []
     indent = _detect_json_indent(raw)
-    trailing_nl = "\n" if raw.endswith("\n") else ""
-    new_raw = json.dumps(data, indent=indent, ensure_ascii=False) + trailing_nl
+    eol = "\r\n" if "\r\n" in raw else "\n"
+    trailing_nl = eol if raw.endswith(("\r\n", "\n")) else ""
+    dumped = json.dumps(data, indent=indent, ensure_ascii=False)
+    if eol == "\r\n":
+        dumped = dumped.replace("\n", "\r\n")
+    new_raw = dumped + trailing_nl
     return new_raw, actions
 
 
@@ -220,7 +224,7 @@ def apply_safe_fixes(
         if file_path is None:
             continue
         try:
-            raw = file_path.read_text(encoding="utf-8")
+            raw = file_path.read_bytes().decode("utf-8")
         except (UnicodeDecodeError, OSError):
             continue
 
@@ -250,6 +254,6 @@ def apply_safe_fixes(
             result.applied.extend(file_actions)
             result.files_modified.append(rel_path)
             if not dry_run:
-                file_path.write_text(updated, encoding="utf-8")
+                file_path.write_bytes(updated.encode("utf-8"))
 
     return result

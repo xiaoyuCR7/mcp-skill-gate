@@ -116,19 +116,53 @@ class CaseTrace:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> CaseTrace:
-        calls = [
-            ToolCall(name=str(item["name"]), args=dict(item.get("args") or {}))
-            for item in raw.get("called_tools", [])
-        ]
+        if not isinstance(raw, dict):
+            raise ValueError("Malformed cassette response: expected a JSON object.")
+        case_id = raw.get("case_id")
+        if not isinstance(case_id, str) or not case_id.strip():
+            raise ValueError("Malformed cassette response: missing non-empty string 'case_id'.")
+        selected_skill = raw.get("selected_skill")
+        if selected_skill is not None and not isinstance(selected_skill, str):
+            raise ValueError(
+                "Malformed cassette response: 'selected_skill' must be a string or null."
+            )
+        raw_calls = raw.get("called_tools", [])
+        if not isinstance(raw_calls, list):
+            raise ValueError("Malformed cassette response: 'called_tools' must be a list.")
+        calls: list[ToolCall] = []
+        for idx, item in enumerate(raw_calls):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"Malformed cassette response: called_tools[{idx}] must be a JSON object."
+                )
+            tool_name = item.get("name")
+            if not isinstance(tool_name, str) or not tool_name:
+                raise ValueError(
+                    f"Malformed cassette response: called_tools[{idx}] missing string 'name'."
+                )
+            tool_args = item.get("args")
+            if tool_args is not None and not isinstance(tool_args, dict):
+                raise ValueError(
+                    f"Malformed cassette response: called_tools[{idx}].args must be a JSON object."
+                )
+            calls.append(ToolCall(name=tool_name, args=dict(tool_args or {})))
+        try:
+            steps = int(raw.get("steps", 0))
+            input_tokens = int(raw.get("input_tokens", 0))
+            output_tokens = int(raw.get("output_tokens", 0))
+            cost_usd = float(raw.get("cost_usd", 0.0))
+            latency_ms = float(raw.get("latency_ms", 0.0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Malformed cassette response numeric field: {exc}") from exc
         return cls(
-            case_id=str(raw["case_id"]),
-            selected_skill=raw.get("selected_skill"),
+            case_id=case_id,
+            selected_skill=selected_skill,
             called_tools=calls,
-            steps=int(raw.get("steps", 0)),
-            input_tokens=int(raw.get("input_tokens", 0)),
-            output_tokens=int(raw.get("output_tokens", 0)),
-            cost_usd=float(raw.get("cost_usd", 0.0)),
-            latency_ms=float(raw.get("latency_ms", 0.0)),
+            steps=steps,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=cost_usd,
+            latency_ms=latency_ms,
             backend=str(raw.get("backend", "cassette")),
             raw_output=str(raw.get("raw_output", "")),
         )

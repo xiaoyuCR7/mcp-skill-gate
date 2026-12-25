@@ -57,7 +57,9 @@ def get_demo_eval_suite_dir() -> Path:
 
 def run_demo() -> Report:
     """Execute the built-in Layer 0 static audit demo."""
-    return run_layer0_audit(get_demo_fixtures_dir(), config=GateConfig())
+    report = run_layer0_audit(get_demo_fixtures_dir(), config=GateConfig())
+    report.target = "demo (bundled fixtures)"
+    return report
 
 
 def run_full_demo() -> DemoBundle:
@@ -66,6 +68,7 @@ def run_full_demo() -> DemoBundle:
     eval_dir = get_demo_eval_suite_dir()
     suite = load_eval_suite(eval_dir / "skill-eval.yaml")
     eval_report = evaluate_suite(suite)
+    eval_report.suite_path = "demo/skill-eval.yaml"
     diff_report = diff_report_files(
         eval_dir / "baseline.json",
         eval_dir / "candidate.json",

@@ -66,9 +66,14 @@ class EvalSuite:
         if not raw:
             return None
         candidate = Path(raw)
-        if candidate.is_absolute() or not self.source_path:
-            return candidate
-        return (Path(self.source_path).resolve().parent / candidate).resolve()
+        try:
+            if candidate.is_absolute() or not self.source_path:
+                return candidate.resolve()
+            return (Path(self.source_path).resolve().parent / candidate).resolve()
+        except (OSError, RuntimeError) as exc:
+            raise SpecValidationError(
+                f"Cannot resolve eval suite path '{raw}' (possible circular symlink): {exc}"
+            ) from exc
 
     def to_dict(self) -> dict[str, Any]:
         return {

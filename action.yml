@@ -40,7 +40,7 @@ inputs:
     required: false
     default: ""
   fail-on:
-    description: "Severity threshold for lint: error, warning, or none."
+    description: "Severity threshold for lint (error, warning, or none) or lint diff (error, warning)."
     required: false
     default: "error"
   category:
@@ -166,10 +166,17 @@ runs:
         INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
       run: |
         set -euo pipefail
+        if [[ "$INPUT_OUTPUT" == *$'\n'* || "$INPUT_OUTPUT" == *$'\r'* ]]; then
+          echo "Error: Input 'output' must not contain newline characters." >&2
+          exit 2
+        fi
         ARGS=()
+        POS_ARGS=()
+        EFFECTIVE_OUTPUT="$INPUT_OUTPUT"
         case "$INPUT_COMMAND" in
           lint)
-            ARGS=("lint" "$INPUT_TARGET" "--format" "$INPUT_FORMAT" "--fail-on" "$INPUT_FAIL_ON" "--no-color")
+            ARGS=("lint" "--format" "$INPUT_FORMAT" "--fail-on" "$INPUT_FAIL_ON" "--no-color")
+            POS_ARGS=("$INPUT_TARGET")
             if [ -n "$INPUT_CONFIG" ]; then
               ARGS+=("--config" "$INPUT_CONFIG")
             fi
@@ -200,12 +207,13 @@ runs:
             if [ -n "$INPUT_HTML" ]; then
               ARGS+=("--html" "$INPUT_HTML")
             fi
-            if [ -n "$INPUT_OUTPUT" ]; then
-              ARGS+=("--output" "$INPUT_OUTPUT")
+            if [ -n "$EFFECTIVE_OUTPUT" ]; then
+              ARGS+=("--output" "$EFFECTIVE_OUTPUT")
             fi
             ;;
           eval)
-            ARGS=("eval" "$INPUT_TARGET" "--format" "$INPUT_FORMAT" "--mode" "$INPUT_MODE" "--provider" "$INPUT_PROVIDER" "--fail-on-failure" "--no-color")
+            ARGS=("eval" "--format" "$INPUT_FORMAT" "--mode" "$INPUT_MODE" "--provider" "$INPUT_PROVIDER" "--fail-on-failure" "--no-color")
+            POS_ARGS=("$INPUT_TARGET")
             if [ -n "$INPUT_MODEL" ]; then
               ARGS+=("--model" "$INPUT_MODEL")
             fi
@@ -224,24 +232,33 @@ runs:
             if [ -n "$INPUT_HTML" ]; then
               ARGS+=("--html" "$INPUT_HTML")
             fi
-            if [ -n "$INPUT_OUTPUT" ]; then
-              ARGS+=("--output" "$INPUT_OUTPUT")
+            if [ -n "$EFFECTIVE_OUTPUT" ]; then
+              ARGS+=("--output" "$EFFECTIVE_OUTPUT")
             fi
             ;;
           diff)
-            ARGS=("diff" "$INPUT_BASELINE" "$INPUT_CANDIDATE" "--format" "$INPUT_FORMAT" "--fail-on-regression" "--no-color")
+            if [ -z "$INPUT_BASELINE" ] || [ -z "$INPUT_CANDIDATE" ]; then
+              echo "Error: Both 'baseline' and 'candidate' inputs are required when command is 'diff'." >&2
+              exit 2
+            fi
+            ARGS=("diff" "--format" "$INPUT_FORMAT" "--fail-on-regression" "--no-color")
+            if [ "$INPUT_FAIL_ON" = "error" ] || [ "$INPUT_FAIL_ON" = "warning" ]; then
+              ARGS+=("--fail-on" "$INPUT_FAIL_ON")
+            fi
             if [ -n "$INPUT_MAX_COST_DELTA_PCT" ]; then
               ARGS+=("--max-cost-delta-pct" "$INPUT_MAX_COST_DELTA_PCT")
             fi
             if [ -n "$INPUT_HTML" ]; then
               ARGS+=("--html" "$INPUT_HTML")
             fi
-            if [ -n "$INPUT_OUTPUT" ]; then
-              ARGS+=("--output" "$INPUT_OUTPUT")
+            if [ -n "$EFFECTIVE_OUTPUT" ]; then
+              ARGS+=("--output" "$EFFECTIVE_OUTPUT")
             fi
+            POS_ARGS=("$INPUT_BASELINE" "$INPUT_CANDIDATE")
             ;;
           demo)
             ARGS=("demo" "--no-color")
+            EFFECTIVE_OUTPUT=""
             ;;
           *)
             echo "Unsupported command: $INPUT_COMMAND" >&2
@@ -254,13 +271,17 @@ runs:
         trap 'rm -f "$CAPTURED_OUT" "$CAPTURED_MD"' EXIT
 
         USE_SIDE_MD=0
-        if [ -n "$INPUT_OUTPUT" ] && [ "$INPUT_FORMAT" != "pr-comment" ] && [ "$INPUT_COMMAND" != "demo" ]; then
+        if [ -n "$EFFECTIVE_OUTPUT" ] && [ "$INPUT_FORMAT" != "pr-comment" ] && [ "$INPUT_COMMAND" != "demo" ]; then
           ARGS+=("--markdown" "$CAPTURED_MD")
           USE_SIDE_MD=1
         fi
 
+        if [ "${#POS_ARGS[@]}" -gt 0 ]; then
+          ARGS+=("--" "${POS_ARGS[@]}")
+        fi
+
         set +e
-        if [ -n "$INPUT_OUTPUT" ]; then
+        if [ -n "$EFFECTIVE_OUTPUT" ]; then
           mcp-skill-gate "${ARGS[@]}"
           EXIT_CODE=$?
         else
@@ -269,44 +290,47 @@ runs:
         fi
         set -e
 
-        if [ -n "$INPUT_OUTPUT" ]; then
-          if [ "$INPUT_FORMAT" = "pr-comment" ] && [ -s "$INPUT_OUTPUT" ]; then
-            cat "$INPUT_OUTPUT"
+        if [ -n "$EFFECTIVE_OUTPUT" ]; then
+          if [ "$INPUT_FORMAT" = "pr-comment" ] && [ -s "$EFFECTIVE_OUTPUT" ]; then
+            cat "$EFFECTIVE_OUTPUT"
           elif [ "$USE_SIDE_MD" = "1" ] && [ -s "$CAPTURED_MD" ]; then
             cat "$CAPTURED_MD"
           fi
         fi
 
         if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          EOF_DELIM="MCP_SKILL_GATE_EOF_$$_${RANDOM}"
           {
             echo "exit-code=${EXIT_CODE}"
-            echo "report-path=${INPUT_OUTPUT}"
+            echo "report-path<<${EOF_DELIM}"
+            printf '%s\n' "$EFFECTIVE_OUTPUT"
+            echo "${EOF_DELIM}"
           } >> "$GITHUB_OUTPUT"
         fi
 
         if [ "$INPUT_STEP_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          if [ -n "$INPUT_OUTPUT" ] && [ -f "$INPUT_OUTPUT" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
+          if [ -n "$EFFECTIVE_OUTPUT" ] && [ -f "$EFFECTIVE_OUTPUT" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
             {
-              cat "$INPUT_OUTPUT"
+              cat "$EFFECTIVE_OUTPUT"
               echo ""
-              echo "- Report path: \`${INPUT_OUTPUT}\`"
+              echo "- Report path: \`${EFFECTIVE_OUTPUT}\`"
             } >> "$GITHUB_STEP_SUMMARY"
-          elif [ -z "$INPUT_OUTPUT" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
+          elif [ -z "$EFFECTIVE_OUTPUT" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
             cat "$CAPTURED_OUT" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
           elif [ "$USE_SIDE_MD" = "1" ] && [ -s "$CAPTURED_MD" ]; then
             {
               cat "$CAPTURED_MD"
               echo ""
-              echo "- Report path: \`${INPUT_OUTPUT}\`"
+              echo "- Report path: \`${EFFECTIVE_OUTPUT}\`"
             } >> "$GITHUB_STEP_SUMMARY"
           else
             {
               echo "### mcp-skill-gate (\`${INPUT_COMMAND}\`)"
               echo ""
               echo "- Exit code: \`${EXIT_CODE}\`"
-              if [ -n "$INPUT_OUTPUT" ]; then
-                echo "- Report path: \`${INPUT_OUTPUT}\`"
+              if [ -n "$EFFECTIVE_OUTPUT" ]; then
+                echo "- Report path: \`${EFFECTIVE_OUTPUT}\`"
               elif [ -s "$CAPTURED_OUT" ]; then
                 echo ""
                 echo '```text'

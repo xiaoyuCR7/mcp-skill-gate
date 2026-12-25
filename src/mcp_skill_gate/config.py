@@ -183,7 +183,7 @@ def load_config(path: str | Path) -> GateConfig:
         rules = data["ignore_rules"]
         if not isinstance(rules, list) or not all(isinstance(r, str) for r in rules):
             raise ConfigError("Config 'ignore_rules' must be a list of rule ID strings.")
-        cfg.ignore_rules = {r.strip() for r in rules if r.strip()}
+        cfg.ignore_rules = {r.strip().upper() for r in rules if r.strip()}
 
     if "ignore_paths" in data:
         patterns = data["ignore_paths"]
@@ -221,7 +221,7 @@ def load_config(path: str | Path) -> GateConfig:
                     f"Invalid severity '{sev_raw}' for rule '{rule_id}'. "
                     "Use error, warning, or info."
                 )
-            cfg.severity_overrides[rule_id.strip()] = sev
+            cfg.severity_overrides[rule_id.strip().upper()] = sev
 
     if "collision_threshold" in data:
         thresh = data["collision_threshold"]
@@ -539,7 +539,8 @@ def apply_config_and_baseline(
     for finding in findings:
         if path_is_ignored(finding.path, eff_ignore_paths):
             continue
-        if finding.rule_id in config.ignore_rules:
+        rid = finding.rule_id.upper()
+        if rid in config.ignore_rules:
             continue
         if _rule_ignored_per_file(finding.path, finding.rule_id, config, target):
             continue
@@ -550,8 +551,8 @@ def apply_config_and_baseline(
             continue
         if CONFIDENCE_RANK.get(_effective_confidence(finding), 2) < min_rank:
             continue
-        if finding.rule_id in config.severity_overrides:
-            finding.severity = config.severity_overrides[finding.rule_id]
+        if rid in config.severity_overrides:
+            finding.severity = config.severity_overrides[rid]
         if sev_min_rank > 0 and finding.severity.rank < sev_min_rank:
             continue
         if baseline_fps is not None and finding_fingerprint(finding) in baseline_fps:

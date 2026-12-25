@@ -315,7 +315,7 @@ def scan_skills(
                 )
                 continue
             raw_bytes = skill_path.read_bytes()
-            text = raw_bytes.decode("utf-8").replace("\r\n", "\n")
+            text = raw_bytes.decode("utf-8-sig").replace("\r\n", "\n")
             if "\x00" in text[:4096]:
                 continue
         except UnicodeDecodeError as exc:

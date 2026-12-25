@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -401,6 +402,16 @@ def _build_eval_backend(args: argparse.Namespace) -> RunnerBackend:
     return OfflineHeuristicBackend()
 
 
+def _should_use_color(no_color: bool) -> bool:
+    if no_color:
+        return False
+    if os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("TERM", "").strip().lower() == "dumb":
+        return False
+    return sys.stdout.isatty()
+
+
 def _render_lint(
     report,
     fmt: str,
@@ -421,7 +432,7 @@ def _render_lint(
         return format_pr_comment(report, fail_on=fail_on, fail_on_confidence=fail_on_confidence)
     return format_terminal(
         report,
-        color=(not no_color) and sys.stdout.isatty(),
+        color=_should_use_color(no_color),
         fail_on=fail_on,
         fail_on_confidence=fail_on_confidence,
     )
@@ -438,7 +449,7 @@ def _render_eval(report, fmt: str, *, no_color: bool) -> str:
         return format_eval_junit(report)
     if fmt == "pr-comment":
         return format_eval_pr_comment(report)
-    return format_eval_terminal(report, color=(not no_color) and sys.stdout.isatty())
+    return format_eval_terminal(report, color=_should_use_color(no_color))
 
 
 def _render_diff(report, fmt: str, *, no_color: bool) -> str:
@@ -452,7 +463,7 @@ def _render_diff(report, fmt: str, *, no_color: bool) -> str:
         return format_diff_junit(report)
     if fmt == "pr-comment":
         return format_diff_pr_comment(report)
-    return format_diff_terminal(report, color=(not no_color) and sys.stdout.isatty())
+    return format_diff_terminal(report, color=_should_use_color(no_color))
 
 
 def _write_output_file(path_str: str, content: str) -> None:
@@ -527,7 +538,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.format == "markdown":
             print(render_rules_markdown(selected))
         else:
-            use_color = (not args.no_color) and sys.stdout.isatty()
+            use_color = _should_use_color(args.no_color)
             print(render_rules_terminal(selected, color=use_color))
         return 0
 
@@ -576,7 +587,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
             print(json.dumps(payload, indent=2))
         else:
-            use_color = (not args.no_color) and sys.stdout.isatty()
+            use_color = _should_use_color(args.no_color)
             print(format_terminal(bundle.lint_report, color=use_color))
             print()
             print(format_eval_terminal(bundle.eval_report, color=use_color))

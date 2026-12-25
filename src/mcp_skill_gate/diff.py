@@ -113,8 +113,11 @@ def _detect_report_kind(payload: dict[str, Any]) -> str:
 
 
 def _tool_names(case_dict: dict[str, Any]) -> list[str]:
+    raw_tools = case_dict.get("actual_tools", [])
+    if not isinstance(raw_tools, list):
+        raise ValueError("Malformed eval report: 'actual_tools' must be a list.")
     names: list[str] = []
-    for item in case_dict.get("actual_tools", []):
+    for item in raw_tools:
         if isinstance(item, dict) and "name" in item:
             names.append(str(item["name"]))
         elif isinstance(item, str):
@@ -123,10 +126,16 @@ def _tool_names(case_dict: dict[str, Any]) -> list[str]:
 
 
 def _tool_args_map(case_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    raw_tools = case_dict.get("actual_tools", [])
+    if not isinstance(raw_tools, list):
+        raise ValueError("Malformed eval report: 'actual_tools' must be a list.")
     result: dict[str, dict[str, Any]] = {}
-    for item in case_dict.get("actual_tools", []):
+    for item in raw_tools:
         if isinstance(item, dict) and "name" in item:
-            result[str(item["name"])] = dict(item.get("args") or {})
+            raw_args = item.get("args")
+            if raw_args is not None and not isinstance(raw_args, dict):
+                raise ValueError("Malformed eval report: tool 'args' must be a JSON object.")
+            result[str(item["name"])] = dict(raw_args or {})
     return result
 
 
@@ -139,12 +148,16 @@ def diff_eval_reports(
     max_cost_delta_pct: float | None = None,
 ) -> DiffReport:
     """Compare two eval report dicts and detect regressions, routing drift, and cost deltas."""
+    b_cases_raw = baseline.get("cases", [])
+    c_cases_raw = candidate.get("cases", [])
+    if not isinstance(b_cases_raw, list) or not isinstance(c_cases_raw, list):
+        raise ValueError("Malformed eval report: 'cases' must be a list.")
     base_cases = {
-        str(c["id"]): c for c in baseline.get("cases", [])
+        str(c["id"]): c for c in b_cases_raw
         if isinstance(c, dict) and "id" in c
     }
     cand_cases = {
-        str(c["id"]): c for c in candidate.get("cases", [])
+        str(c["id"]): c for c in c_cases_raw
         if isinstance(c, dict) and "id" in c
     }
 
@@ -208,16 +221,25 @@ def diff_eval_reports(
 
     b_sum = baseline.get("summary", {})
     c_sum = candidate.get("summary", {})
-    b_steps = int(b_sum.get("total_steps", sum(c.get("steps", 0) for c in base_cases.values())))
-    c_steps = int(c_sum.get("total_steps", sum(c.get("steps", 0) for c in cand_cases.values())))
-    b_tokens = int(b_sum.get("total_tokens", sum(c.get("tokens", 0) for c in base_cases.values())))
-    c_tokens = int(c_sum.get("total_tokens", sum(c.get("tokens", 0) for c in cand_cases.values())))
-    b_cost = float(
-        b_sum.get("total_cost_usd", sum(c.get("cost_usd", 0.0) for c in base_cases.values()))
-    )
-    c_cost = float(
-        c_sum.get("total_cost_usd", sum(c.get("cost_usd", 0.0) for c in cand_cases.values()))
-    )
+    if not isinstance(b_sum, dict) or not isinstance(c_sum, dict):
+        raise ValueError("Malformed eval report: 'summary' must be a JSON object.")
+    try:
+        b_steps = int(b_sum.get("total_steps", sum(c.get("steps", 0) for c in base_cases.values())))
+        c_steps = int(c_sum.get("total_steps", sum(c.get("steps", 0) for c in cand_cases.values())))
+        b_tokens = int(
+            b_sum.get("total_tokens", sum(c.get("tokens", 0) for c in base_cases.values()))
+        )
+        c_tokens = int(
+            c_sum.get("total_tokens", sum(c.get("tokens", 0) for c in cand_cases.values()))
+        )
+        b_cost = float(
+            b_sum.get("total_cost_usd", sum(c.get("cost_usd", 0.0) for c in base_cases.values()))
+        )
+        c_cost = float(
+            c_sum.get("total_cost_usd", sum(c.get("cost_usd", 0.0) for c in cand_cases.values()))
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Malformed eval report numeric field: {exc}") from exc
 
     cost_pct = _pct_delta(b_cost, c_cost)
     deltas: dict[str, Any] = {
@@ -320,7 +342,10 @@ def _index_tools(
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     by_path_name: dict[tuple[str, str], dict[str, Any]] = {}
     by_name: dict[str, list[dict[str, Any]]] = {}
-    for item in report.get("tools") or []:
+    raw_tools = report.get("tools")
+    if not isinstance(raw_tools, list):
+        return by_path_name, by_name
+    for item in raw_tools:
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or "")
@@ -341,24 +366,29 @@ def _diff_catalog_changes(
     if "tools" not in candidate and "skills" not in candidate:
         return None
 
+    b_tools_raw = baseline.get("tools") if isinstance(baseline.get("tools"), list) else []
+    c_tools_raw = candidate.get("tools") if isinstance(candidate.get("tools"), list) else []
+    b_skills_raw = baseline.get("skills") if isinstance(baseline.get("skills"), list) else []
+    c_skills_raw = candidate.get("skills") if isinstance(candidate.get("skills"), list) else []
+
     b_tool_names = {
         str(t.get("name") or "")
-        for t in (baseline.get("tools") or [])
+        for t in b_tools_raw
         if isinstance(t, dict) and t.get("name")
     }
     c_tool_names = {
         str(t.get("name") or "")
-        for t in (candidate.get("tools") or [])
+        for t in c_tools_raw
         if isinstance(t, dict) and t.get("name")
     }
     b_skill_names = {
         str(s.get("name") or "")
-        for s in (baseline.get("skills") or [])
+        for s in b_skills_raw
         if isinstance(s, dict) and s.get("name")
     }
     c_skill_names = {
         str(s.get("name") or "")
-        for s in (candidate.get("skills") or [])
+        for s in c_skills_raw
         if isinstance(s, dict) and s.get("name")
     }
 
@@ -403,8 +433,10 @@ def _diff_catalog_changes(
             continue
         b_props = b_schema.get("properties") if isinstance(b_schema.get("properties"), dict) else {}
         c_props = c_schema.get("properties") if isinstance(c_schema.get("properties"), dict) else {}
-        b_req = set(b_schema.get("required") or [])
-        c_req = set(c_schema.get("required") or [])
+        b_req_raw = b_schema.get("required")
+        c_req_raw = c_schema.get("required")
+        b_req = set(b_req_raw) if isinstance(b_req_raw, list) else set()
+        c_req = set(c_req_raw) if isinstance(c_req_raw, list) else set()
 
         for pname in sorted(b_props):
             if pname not in c_props:
@@ -510,11 +542,15 @@ def diff_lint_reports(
     fail_on: str = "error",
 ) -> DiffReport:
     """Compare two Layer 0 lint report dicts and detect new errors/warnings/collisions."""
+    b_findings_raw = baseline.get("findings", [])
+    c_findings_raw = candidate.get("findings", [])
+    if not isinstance(b_findings_raw, list) or not isinstance(c_findings_raw, list):
+        raise ValueError("Malformed lint report: 'findings' must be a list.")
     base_findings = {
-        _finding_key(f): f for f in baseline.get("findings", []) if isinstance(f, dict)
+        _finding_key(f): f for f in b_findings_raw if isinstance(f, dict)
     }
     cand_findings = {
-        _finding_key(f): f for f in candidate.get("findings", []) if isinstance(f, dict)
+        _finding_key(f): f for f in c_findings_raw if isinstance(f, dict)
     }
 
     new_keys = sorted(set(cand_findings) - set(base_findings))
@@ -527,28 +563,33 @@ def diff_lint_reports(
 
     b_sum = baseline.get("summary", {})
     c_sum = candidate.get("summary", {})
-    deltas: dict[str, Any] = {
-        "errors": {
-            "baseline": int(b_sum.get("errors", 0)),
-            "candidate": int(c_sum.get("errors", 0)),
-            "delta": int(c_sum.get("errors", 0)) - int(b_sum.get("errors", 0)),
-        },
-        "warnings": {
-            "baseline": int(b_sum.get("warnings", 0)),
-            "candidate": int(c_sum.get("warnings", 0)),
-            "delta": int(c_sum.get("warnings", 0)) - int(b_sum.get("warnings", 0)),
-        },
-        "collisions": {
-            "baseline": int(b_sum.get("collisions", 0)),
-            "candidate": int(c_sum.get("collisions", 0)),
-            "delta": int(c_sum.get("collisions", 0)) - int(b_sum.get("collisions", 0)),
-        },
-        "new_findings": [_compact_finding_detail(cand_findings[k]) for k in new_keys],
-        "fixed_findings": [_compact_finding_detail(base_findings[k]) for k in fixed_keys],
-    }
+    if not isinstance(b_sum, dict) or not isinstance(c_sum, dict):
+        raise ValueError("Malformed lint report: 'summary' must be a JSON object.")
+    try:
+        deltas: dict[str, Any] = {
+            "errors": {
+                "baseline": int(b_sum.get("errors", 0)),
+                "candidate": int(c_sum.get("errors", 0)),
+                "delta": int(c_sum.get("errors", 0)) - int(b_sum.get("errors", 0)),
+            },
+            "warnings": {
+                "baseline": int(b_sum.get("warnings", 0)),
+                "candidate": int(c_sum.get("warnings", 0)),
+                "delta": int(c_sum.get("warnings", 0)) - int(b_sum.get("warnings", 0)),
+            },
+            "collisions": {
+                "baseline": int(b_sum.get("collisions", 0)),
+                "candidate": int(c_sum.get("collisions", 0)),
+                "delta": int(c_sum.get("collisions", 0)) - int(b_sum.get("collisions", 0)),
+            },
+            "new_findings": [_compact_finding_detail(cand_findings[k]) for k in new_keys],
+            "fixed_findings": [_compact_finding_detail(base_findings[k]) for k in fixed_keys],
+        }
 
-    b_tok = _summary_catalog_tokens(b_sum, baseline)
-    c_tok = _summary_catalog_tokens(c_sum, candidate)
+        b_tok = _summary_catalog_tokens(b_sum, baseline)
+        c_tok = _summary_catalog_tokens(c_sum, candidate)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Malformed lint report numeric field: {exc}") from exc
     if b_tok is not None or c_tok is not None:
         b_val = b_tok or 0
         c_val = c_tok or 0
