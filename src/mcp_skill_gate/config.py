@@ -103,9 +103,16 @@ def _strip_leading_dot_slash(path_str: str) -> str:
     return s.lstrip("/")
 
 
+def _safe_resolve(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
+
+
 def discover_config_path(target: Path) -> Path | None:
     """Auto-discover .mcp-skill-gate.yaml at the scan root or ancestor dirs up to .git."""
-    resolved = target.resolve()
+    resolved = _safe_resolve(target)
     search_dir = resolved if resolved.is_dir() else resolved.parent
     while True:
         for name in CONFIG_FILENAMES:
@@ -156,7 +163,7 @@ def load_config(path: str | Path) -> GateConfig:
     except yaml.YAMLError as exc:
         raise ConfigError(f"Invalid YAML in config {cfg_path}: {exc}") from exc
 
-    resolved_dir = cfg_path.resolve().parent
+    resolved_dir = _safe_resolve(cfg_path).parent
     if data is None:
         return GateConfig(source_path=cfg_path.as_posix(), config_dir=resolved_dir)
     if not isinstance(data, dict):
@@ -327,8 +334,8 @@ def resolve_server_scope(rel_path: str, root: Path, *, kind: str = "tool") -> st
         return "."
 
     parts = normalized.split("/")
-    abs_file = (root / normalized).resolve() if root.is_dir() else root.resolve()
-    root_resolved = root.resolve() if root.is_dir() else root.resolve().parent
+    abs_file = _safe_resolve(root / normalized) if root.is_dir() else _safe_resolve(root)
+    root_resolved = _safe_resolve(root) if root.is_dir() else _safe_resolve(root).parent
 
     # Walk upward from the file's parent directory looking for a package/server marker
     # strictly inside the scan root.
@@ -439,9 +446,9 @@ def load_baseline(path: str | Path) -> set[str]:
 def _target_prefix_from_config(target: Path | None, config: GateConfig) -> str | None:
     if target is None or config.config_dir is None:
         return None
-    resolved_target = target.resolve()
+    resolved_target = _safe_resolve(target)
     target_dir = resolved_target if resolved_target.is_dir() else resolved_target.parent
-    cfg_dir = config.config_dir.resolve()
+    cfg_dir = _safe_resolve(config.config_dir)
     if target_dir == cfg_dir or cfg_dir not in target_dir.parents:
         return None
     return target_dir.relative_to(cfg_dir).as_posix()
@@ -477,7 +484,7 @@ def _config_path_variants(rel_path: str, target: Path | None, config: GateConfig
     variants = [normalized]
     prefix = _target_prefix_from_config(target, config)
     if prefix:
-        if target is not None and not target.resolve().is_dir() and "/" not in normalized:
+        if target is not None and not _safe_resolve(target).is_dir() and "/" not in normalized:
             variants.append(f"{prefix}/{normalized}")
         elif normalized and normalized != ".":
             variants.append(f"{prefix}/{normalized}")

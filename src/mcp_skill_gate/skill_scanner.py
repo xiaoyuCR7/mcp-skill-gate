@@ -86,6 +86,14 @@ BOUNDARY_CUES = (
 )
 
 
+def _safe_resolve(path: Path) -> Path | None:
+    """Resolve path without raising on OS errors or symlink loops."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
 def _iter_skill_files(root: Path, *, follow_skill_symlinks: bool = False) -> list[Path]:
     if root.is_file():
         return [root] if root.name.lower() == "skill.md" else []
@@ -96,9 +104,9 @@ def _iter_skill_files(root: Path, *, follow_skill_symlinks: bool = False) -> lis
     def _walk_dir(start_dir: Path) -> None:
         for dirpath, dirnames, filenames in os.walk(start_dir, followlinks=False):
             dp = Path(dirpath)
-            try:
-                dp_real = dp.resolve()
-            except OSError:
+            dp_real = _safe_resolve(dp)
+            if dp_real is None:
+                dirnames[:] = []
                 continue
             if dp_real in visited_dirs:
                 dirnames[:] = []
@@ -110,10 +118,7 @@ def _iter_skill_files(root: Path, *, follow_skill_symlinks: bool = False) -> lis
             for fname in sorted(filenames):
                 if fname.lower() == "skill.md":
                     candidate = dp / fname
-                    try:
-                        real_file = candidate.resolve()
-                    except OSError:
-                        real_file = candidate
+                    real_file = _safe_resolve(candidate) or candidate
                     if real_file not in seen_real_files:
                         seen_real_files.add(real_file)
                         files.append(candidate)
@@ -125,32 +130,25 @@ def _iter_skill_files(root: Path, *, follow_skill_symlinks: bool = False) -> lis
             entries = sorted(root.iterdir(), key=lambda p: p.name)
         except OSError:
             entries = []
+        root_real = _safe_resolve(root) or root
         for entry in entries:
             if not entry.is_symlink() or not entry.is_dir():
                 continue
             if entry.name in IGNORED_DIRS or entry.name in TEST_FIXTURE_DIRS:
                 continue
-            try:
-                target_real = entry.resolve()
-            except OSError:
+            target_real = _safe_resolve(entry)
+            if target_real is None:
                 continue
             if target_real in visited_dirs:
                 continue
             # Also skip symlink pointing back to root or an ancestor of root
-            try:
-                root_real = root.resolve()
-            except OSError:
-                root_real = root
             if target_real == root_real or target_real in root_real.parents:
                 continue
             # Preserve entry path prefix for readable relative paths while scanning real dir
             for fname in ("SKILL.md", "skill.md"):
                 cand = entry / fname
                 if cand.is_file():
-                    try:
-                        real_file = cand.resolve()
-                    except OSError:
-                        real_file = cand
+                    real_file = _safe_resolve(cand) or cand
                     if real_file not in seen_real_files:
                         seen_real_files.add(real_file)
                         files.append(cand)
@@ -162,10 +160,7 @@ def _iter_skill_files(root: Path, *, follow_skill_symlinks: bool = False) -> lis
                     sub_entries = []
                 for sub in sub_entries:
                     if sub.is_file() and sub.name.lower() == "skill.md":
-                        try:
-                            real_file = sub.resolve()
-                        except OSError:
-                            real_file = sub
+                        real_file = _safe_resolve(sub) or sub
                         if real_file not in seen_real_files:
                             seen_real_files.add(real_file)
                             files.append(sub)
@@ -441,7 +436,7 @@ def scan_skills(
                         target=name,
                     )
                 )
-            parent_dir = skill_path.resolve().parent.name
+            parent_dir = (_safe_resolve(skill_path) or skill_path).parent.name
             if (
                 skill_path.name.lower() == "skill.md"
                 and parent_dir
@@ -644,8 +639,8 @@ def scan_skills(
         links_with_lines = _extract_relative_links_with_lines(body)
         links = [link for link, _ in links_with_lines]
         for link, rel_line in links_with_lines:
-            resolved = (skill_path.parent / unquote(link)).resolve()
-            if not resolved.exists():
+            resolved = _safe_resolve(skill_path.parent / unquote(link))
+            if resolved is None or not resolved.exists():
                 findings.append(
                     Finding(
                         rule_id="SKILL_BROKEN_LINK",

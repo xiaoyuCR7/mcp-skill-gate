@@ -69,14 +69,23 @@ def _client_scope_for_label(base_label: str) -> str:
     return _CLIENT_SCOPE_BY_DIR.get(cleaned, ".")
 
 
-def _label_path(target: Path, cwd: Path, home: Path) -> str:
-    resolved = target.resolve()
+def _safe_resolve(path: Path) -> Path | None:
     try:
-        return resolved.relative_to(cwd.resolve()).as_posix()
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _label_path(target: Path, cwd: Path, home: Path) -> str:
+    resolved = _safe_resolve(target) or target
+    cwd_res = _safe_resolve(cwd) or cwd
+    home_res = _safe_resolve(home) or home
+    try:
+        return resolved.relative_to(cwd_res).as_posix()
     except ValueError:
         pass
     try:
-        return "~/" + resolved.relative_to(home.resolve()).as_posix()
+        return "~/" + resolved.relative_to(home_res).as_posix()
     except ValueError:
         return target.as_posix()
 
@@ -105,8 +114,8 @@ def discover_installed_targets(
     home: Path | None = None,
 ) -> list[Path]:
     """Discover existing project-local and user-home skill dirs and MCP client config files."""
-    active_cwd = (cwd or Path.cwd()).resolve()
-    active_home = (home or Path.home()).resolve()
+    active_cwd = _safe_resolve(cwd or Path.cwd()) or (cwd or Path.cwd())
+    active_home = _safe_resolve(home or Path.home()) or (home or Path.home())
 
     candidates: list[Path] = []
     for rel in _PROJECT_SKILL_DIRS:
@@ -129,7 +138,9 @@ def discover_installed_targets(
     deduped: list[Path] = []
     seen: set[Path] = set()
     for path in candidates:
-        resolved = path.resolve()
+        resolved = _safe_resolve(path)
+        if resolved is None:
+            continue
         if resolved not in seen:
             seen.add(resolved)
             deduped.append(path)
@@ -151,8 +162,8 @@ def run_installed_audit(
 ) -> Report:
     """Audit all discovered local Agent Skills directories and MCP client config files."""
     start = time.perf_counter()
-    active_cwd = (cwd or Path.cwd()).resolve()
-    active_home = (home or Path.home()).resolve()
+    active_cwd = _safe_resolve(cwd or Path.cwd()) or (cwd or Path.cwd())
+    active_home = _safe_resolve(home or Path.home()) or (home or Path.home())
 
     active_config = config
     if active_config is None:
@@ -184,7 +195,7 @@ def run_installed_audit(
             sub_skills, sub_findings = scan_skills(target, follow_skill_symlinks=True)
             skipped_rel_paths: set[str] = set()
             for s in sub_skills:
-                real_skill = (target / s.path).resolve()
+                real_skill = _safe_resolve(target / s.path) or (target / s.path)
                 full_label = _join_label(base_label, s.path, True)
                 if real_skill in seen_real_skill_paths:
                     skipped_rel_paths.add(s.path)

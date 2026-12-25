@@ -456,6 +456,67 @@ def _extract_zod_describe(expr: str) -> str | None:
     return None
 
 
+def _extract_zod_default(expr: str) -> tuple[bool, Any]:
+    """Extract a static literal passed to `.default(...)` in a Zod chain."""
+    idx = expr.find(".default(")
+    if idx == -1:
+        return False, None
+    open_idx = expr.find("(", idx)
+    close_idx = _find_matching(expr, open_idx, "(", ")")
+    if close_idx == -1:
+        return False, None
+    inner = expr[open_idx + 1 : close_idx].strip()
+    sval = _eval_string_expr(inner)
+    if sval is not None:
+        return True, sval
+    bval = _parse_bool(inner)
+    if bval is not None:
+        return True, bval
+    if inner == "null":
+        return True, None
+    if inner == "[]":
+        return True, []
+    if inner == "{}":
+        return True, {}
+    if re.fullmatch(r"-?\d+", inner):
+        return True, int(inner)
+    if re.fullmatch(r"-?\d+\.\d+", inner):
+        return True, float(inner)
+    return False, None
+
+
+def _extract_zod_enum(expr: str, zkind: str) -> list[Any] | None:
+    """Extract static values from z.enum([...]) or z.literal(val)."""
+    m = re.match(rf"z\s*\.\s*{re.escape(zkind)}\s*\(", expr)
+    if not m:
+        return None
+    open_idx = m.end() - 1
+    close_idx = _find_matching(expr, open_idx, "(", ")")
+    if close_idx == -1:
+        return None
+    inner = expr[open_idx + 1 : close_idx].strip()
+    if zkind == "enum" and inner.startswith("[") and inner.endswith("]"):
+        vals: list[Any] = []
+        for item in _split_top_level(inner[1:-1], sep=","):
+            sval = _eval_string_expr(item)
+            if sval is None:
+                return None
+            vals.append(sval)
+        return vals or None
+    if zkind == "literal":
+        sval = _eval_string_expr(inner)
+        if sval is not None:
+            return [sval]
+        bval = _parse_bool(inner)
+        if bval is not None:
+            return [bval]
+        if re.fullmatch(r"-?\d+", inner):
+            return [int(inner)]
+        if re.fullmatch(r"-?\d+\.\d+", inner):
+            return [float(inner)]
+    return None
+
+
 def _zod_object_to_json_schema(obj_body: str) -> dict[str, Any]:
     """Convert a z.object({ ... }) inner object literal into a best-effort JSON Schema."""
     props_raw = _extract_object_props(obj_body)
@@ -469,18 +530,28 @@ def _zod_object_to_json_schema(obj_body: str) -> dict[str, Any]:
         if zmatch:
             zkind = zmatch.group(1)
             mapped = _ZOD_TYPE_MAP.get(zkind)
-            if mapped:
+            if zkind == "number" and re.search(r"\.\s*int\s*\(", val):
+                prop["type"] = "integer"
+            elif mapped:
                 prop["type"] = mapped
             elif zkind == "union":
                 prop["anyOf"] = []
             elif zkind not in ("any", "unknown"):
                 prop["type"] = "string"
+            if zkind in ("enum", "literal"):
+                enum_vals = _extract_zod_enum(val, zkind)
+                if enum_vals is not None:
+                    prop["enum"] = enum_vals
         else:
             prop["type"] = "string"
 
         desc = _extract_zod_describe(val)
         if desc:
             prop["description"] = desc
+
+        has_default, default_val = _extract_zod_default(val)
+        if has_default:
+            prop["default"] = default_val
 
         is_optional = ".optional(" in val or ".default(" in val or ".nullish(" in val
         if not is_optional:

@@ -120,8 +120,12 @@ class ToolSpec:
         }
         if self.title is not None:
             payload["title"] = self.title
+        if self.input_schema is not None:
+            payload["input_schema"] = self.input_schema
         if self.output_schema is not None:
             payload["has_output_schema"] = True
+        if self.annotations:
+            payload["annotations"] = self.annotations
         if self.scope != ".":
             payload["scope"] = self.scope
         if self.version is not None:

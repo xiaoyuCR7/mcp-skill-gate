@@ -859,6 +859,26 @@ def format_diff_terminal(report: DiffReport, *, color: bool = True) -> str:
                 lines.append(f"  - {sev} {rid}  {loc}")
             if len(fixed_details) > 10:
                 lines.append(f"  ... {len(fixed_details) - 10} more fixed finding(s) omitted")
+        cat = report.deltas.get("catalog_changes")
+        if isinstance(cat, dict):
+            if cat.get("added_tools") or cat.get("removed_tools") or cat.get("added_skills") or cat.get("removed_skills"):
+                lines.append("")
+                lines.append(_paint("Catalog Changes:", _BOLD, color))
+                if cat.get("added_tools"):
+                    lines.append(f"  + Tools: {', '.join(cat['added_tools'])}")
+                if cat.get("removed_tools"):
+                    lines.append(f"  - Tools: {', '.join(cat['removed_tools'])}")
+                if cat.get("added_skills"):
+                    lines.append(f"  + Skills: {', '.join(cat['added_skills'])}")
+                if cat.get("removed_skills"):
+                    lines.append(f"  - Skills: {', '.join(cat['removed_skills'])}")
+            breaking = cat.get("breaking_schema_changes") or []
+            if breaking:
+                lines.append("")
+                lines.append(_paint("Breaking Schema Changes:", _BOLD, color))
+                for bc in breaking[:20]:
+                    sev = str(bc.get("severity") or "").upper().ljust(7)
+                    lines.append(f"  ! {sev} {bc.get('kind')}  {bc.get('path')} - {bc.get('detail')}")
     if report.routing_changes:
         lines.append("")
         lines.append(_paint("Routing Changes:", _BOLD, color))
@@ -937,6 +957,25 @@ def format_diff_pr_comment(report: DiffReport) -> str:
                 lines.append(f"| `{sev}` | `{rid}` | `{loc}` | {msg} |")
             if len(new_details) > 20:
                 lines.append(f"| ... | | | {len(new_details) - 20} more finding(s) omitted |")
+        cat = report.deltas.get("catalog_changes")
+        if isinstance(cat, dict):
+            breaking = cat.get("breaking_schema_changes") or []
+            if breaking:
+                lines.extend(
+                    [
+                        "",
+                        "### Breaking Schema Changes",
+                        "",
+                        "| Severity | Change | Tool | Parameter | Detail |",
+                        "| --- | --- | --- | --- | --- |",
+                    ]
+                )
+                for bc in breaking[:20]:
+                    lines.append(
+                        f"| `{str(bc.get('severity') or '').upper()}` | `{bc.get('kind')}` | "
+                        f"`{bc.get('tool')}` | `{bc.get('param')}` | "
+                        f"{_escape_md_cell(str(bc.get('detail') or ''))} |"
+                    )
     if report.routing_changes:
         lines.extend(["", "### Routing Changes", "", "| Case | Field | Baseline | Candidate |", "| --- | --- | --- | --- |"])
         for rc in report.routing_changes:
@@ -971,11 +1010,12 @@ def format_diff_junit(report: DiffReport) -> str:
 
 
 def format_diff_sarif(report: DiffReport) -> str:
+    rule_id = "LINT_REGRESSION" if report.kind == "lint" else "EVAL_REGRESSION"
     results = []
     if report.verdict == "REGRESSION":
         results.append(
             {
-                "ruleId": "EVAL_REGRESSION",
+                "ruleId": rule_id,
                 "level": "error",
                 "message": {"text": "; ".join(report.reasons)},
                 "locations": [
@@ -1000,7 +1040,7 @@ def format_diff_sarif(report: DiffReport) -> str:
                         "informationUri": "https://github.com/xiaoyuCR7/mcp-skill-gate",
                         "rules": [
                             {
-                                "id": "EVAL_REGRESSION",
+                                "id": rule_id,
                                 "shortDescription": {"text": "Regression detected against baseline"},
                                 "defaultConfiguration": {"level": "error"},
                             }
@@ -1057,6 +1097,24 @@ def format_diff_html(report: DiffReport) -> str:
                 "<table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Message</th></tr></thead>"
                 f"<tbody>{new_rows}</tbody></table></div>"
             )
+        cat = report.deltas.get("catalog_changes")
+        if isinstance(cat, dict):
+            breaking = cat.get("breaking_schema_changes") or []
+            if breaking:
+                bc_rows = "".join(
+                    f'<tr><td><span class="badge {esc(str(bc.get("severity") or "info"))}">'
+                    f'{esc(str(bc.get("severity") or "").upper())}</span></td>'
+                    f'<td><code>{esc(str(bc.get("kind") or ""))}</code></td>'
+                    f'<td><code>{esc(str(bc.get("tool") or ""))}</code></td>'
+                    f'<td><code>{esc(str(bc.get("param") or ""))}</code></td>'
+                    f'<td>{esc(str(bc.get("detail") or ""))}</td></tr>'
+                    for bc in breaking[:25]
+                )
+                extra_cards += (
+                    '<div class="card"><h2>Breaking Schema Changes</h2>'
+                    "<table><thead><tr><th>Severity</th><th>Change</th><th>Tool</th><th>Parameter</th><th>Detail</th></tr></thead>"
+                    f"<tbody>{bc_rows}</tbody></table></div>"
+                )
     else:
         max_bar = max(1, len(report.new_failures), len(report.new_passes), len(report.routing_changes), len(report.arg_mutations))
         kpis = (

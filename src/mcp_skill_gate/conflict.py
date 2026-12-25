@@ -344,6 +344,15 @@ def detect_collisions(
             if _are_opposing_tool_verbs(name_a, name_b):
                 if jaccard_similarity(desc_token_sets[i], desc_token_sets[j]) < 0.85:
                     continue
+        if (kind_a, name_a, path_a) > (kind_b, name_b, path_b):
+            kind_a, name_a, path_a, kind_b, name_b, path_b = (
+                kind_b,
+                name_b,
+                path_b,
+                kind_a,
+                name_a,
+                path_a,
+            )
         set_a = token_sets[i]
         set_b = token_sets[j]
         shared = sorted(set_a & set_b)

@@ -67,6 +67,31 @@ RISKY_NAME_PHRASES = frozenset(
     }
 )
 
+_UNAMBIGUOUS_MUTATION_NAME_TOKENS = frozenset(
+    {"delete", "remove", "drop", "destroy", "purge", "wipe", "truncate", "overwrite"}
+)
+_UNAMBIGUOUS_MUTATION_PHRASES = frozenset({"write_file", "append_file", "edit_file"})
+_NEGATED_ACTION_RE = re.compile(
+    r"\b(?:never|does\s+not|doesn't|do\s+not|don't|cannot|can't|won't|will\s+not|"
+    r"not\s+allowed\s+to)\b",
+    re.IGNORECASE,
+)
+_DESTRUCTIVE_DESC_RE = re.compile(
+    r"(?:\bpermanently\s+(?:delete|remove|erase|destroy|drop|wipe)\w*"
+    r"|\b(?:drop|truncate)\s+(?:a\s+|the\s+)?(?:table|database|schema|collection)\b"
+    r"|\b(?:deletes?|removes?|wipes?|erases?)\s+(?:all\s+|target\s+|existing\s+)?"
+    r"(?:files?|records?|rows?|director(?:y|ies)|folders?)\b"
+    r"|\boverwrites?\s+(?:existing\s+|target\s+)?(?:files?|data|records?)\b"
+    r"|\bexecute\s+arbitrary\s+(?:shell|bash|system)\s+commands?\b)",
+    re.IGNORECASE,
+)
+_MUTATING_DESC_RE = re.compile(
+    r"(?:\bappends?\s+text\s+to\s+(?:the\s+end\s+of\s+)?a\s+file\b"
+    r"|\bcreate\s+a\s+new\s+file\s+or\s+(?:completely\s+)?overwrite\b"
+    r"|\bwrites?\s+(?:new\s+)?(?:content|text|data)\s+to\s+(?:a\s+|the\s+)?file\b)",
+    re.IGNORECASE,
+)
+
 _ANNOTATION_HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 _ARRAY_TYPE_NAMES = frozenset(
     {"list", "List", "Sequence", "Iterable", "set", "Set", "frozenset", "tuple", "Tuple"}
@@ -464,6 +489,37 @@ def _is_risky_tool_name(name: str) -> bool:
     return bool(bigrams & RISKY_NAME_PHRASES)
 
 
+def _is_unambiguous_mutation_name(name: str) -> bool:
+    spaced = _CAMEL_SPLIT_RE.sub(r"\1_\2", name)
+    tokens = [tok for tok in _TOKEN_SPLIT_RE.split(spaced.lower()) if tok]
+    if any(tok in _UNAMBIGUOUS_MUTATION_NAME_TOKENS for tok in tokens):
+        return True
+    bigrams = {f"{tokens[i]}_{tokens[i + 1]}" for i in range(len(tokens) - 1)}
+    return bool(bigrams & _UNAMBIGUOUS_MUTATION_PHRASES)
+
+
+def _desc_has_non_negated(desc: str, pattern: re.Pattern[str]) -> bool:
+    if not desc:
+        return False
+    for sentence in re.split(r"[.;!?\n]+", desc):
+        match = pattern.search(sentence)
+        if not match:
+            continue
+        prefix = sentence[: match.start()]
+        if _NEGATED_ACTION_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _has_destructive_description(desc: str) -> bool:
+    return _desc_has_non_negated(desc, _DESTRUCTIVE_DESC_RE)
+
+
+def _has_mutating_description(desc: str) -> bool:
+    return _has_destructive_description(desc) or _desc_has_non_negated(desc, _MUTATING_DESC_RE)
+
+
 def _find_python_sse_line(tree: ast.AST) -> int | None:
     """Detect deprecated HTTP+SSE MCP transport usage via AST (ignoring comments/docstrings)."""
     lines: list[int] = []
@@ -608,6 +664,67 @@ def _extract_field_description(
     return None
 
 
+def _extract_literal_enum(annotation: ast.expr | None) -> list[Any] | None:
+    """Extract constant values from Literal[...] annotations (incl. Optional/Annotated)."""
+    if annotation is None:
+        return None
+    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        try:
+            annotation = ast.parse(annotation.value, mode="eval").body
+        except SyntaxError:
+            return None
+    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+        left = None if _is_none_node(annotation.left) else annotation.left
+        right = None if _is_none_node(annotation.right) else annotation.right
+        return _extract_literal_enum(left) if left is not None else _extract_literal_enum(right)
+    if isinstance(annotation, ast.Subscript):
+        outer = _outer_type_name(annotation.value)
+        if outer in ("Optional", "Annotated"):
+            inner = (
+                annotation.slice.elts[0]
+                if isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts
+                else annotation.slice
+            )
+            return _extract_literal_enum(inner)
+        if outer == "Literal":
+            elts = (
+                annotation.slice.elts
+                if isinstance(annotation.slice, ast.Tuple)
+                else [annotation.slice]
+            )
+            vals: list[Any] = []
+            for elt in elts:
+                if isinstance(elt, ast.Constant):
+                    vals.append(elt.value)
+                else:
+                    return None
+            return vals or None
+    return None
+
+
+def _extract_literal_default(expr: ast.expr | None) -> tuple[bool, Any]:
+    """Extract a static literal default from a Python parameter default or Field(default=...)."""
+    if expr is None:
+        return False, None
+    target = expr
+    if isinstance(expr, ast.Call):
+        found = None
+        for kw in expr.keywords:
+            if kw.arg == "default":
+                found = kw.value
+                break
+        if found is None:
+            return False, None
+        target = found
+    try:
+        val = ast.literal_eval(target)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return False, None
+    if isinstance(val, (str, int, float, bool, list, dict)) or val is None:
+        return True, val
+    return False, None
+
+
 def _build_python_func_tool(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     rel_path: str,
@@ -642,6 +759,9 @@ def _build_python_func_tool(
             mapped = _annotation_to_json_type(arg.annotation)
             if mapped is not None:
                 prop["type"] = mapped
+            enum_vals = _extract_literal_enum(arg.annotation)
+            if enum_vals is not None:
+                prop["enum"] = enum_vals
             param_desc = _extract_annotated_description(arg.annotation)
             if param_desc:
                 prop["description"] = param_desc
@@ -649,6 +769,10 @@ def _build_python_func_tool(
             default_desc = _extract_field_description(arg_default, str_consts)
             if default_desc:
                 prop["description"] = default_desc
+        if arg_default is not None:
+            has_def, def_val = _extract_literal_default(arg_default)
+            if has_def:
+                prop["default"] = def_val
         properties[arg.arg] = prop
         if is_required:
             required.append(arg.arg)
@@ -996,10 +1120,9 @@ def _audit_single_tool(tool: ToolSpec, findings: list[Finding]) -> None:
             )
         )
 
-    if (
-        tool.annotations.get("readOnlyHint") is True
-        and tool.annotations.get("destructiveHint") is True
-    ):
+    read_only_hint = tool.annotations.get("readOnlyHint")
+    destructive_hint = tool.annotations.get("destructiveHint")
+    if read_only_hint is True and destructive_hint is True:
         findings.append(
             Finding(
                 rule_id="MCP_CONFLICTING_ANNOTATIONS",
@@ -1015,16 +1138,34 @@ def _audit_single_tool(tool: ToolSpec, findings: list[Finding]) -> None:
                 suggestion="Set `destructiveHint: false` for read-only tools.",
             )
         )
+    elif read_only_hint is True and (
+        _is_unambiguous_mutation_name(tool.name) or _has_mutating_description(tool.description)
+    ):
+        findings.append(
+            Finding(
+                rule_id="MCP_CONFLICTING_ANNOTATIONS",
+                severity=Severity.ERROR,
+                category="mcp",
+                message=(
+                    f"Tool `{tool.name}` sets `readOnlyHint: true` despite a mutating or "
+                    "destructive name/description."
+                ),
+                path=tool.path,
+                line=tool.line,
+                target=tool.name,
+                suggestion=(
+                    "Set `readOnlyHint: false` on tools that create, modify, or delete state."
+                ),
+            )
+        )
 
     desc_lower = tool.description.lower()
-    read_only_hint = tool.annotations.get("readOnlyHint")
-    destructive_hint = tool.annotations.get("destructiveHint")
     if destructive_hint is True:
         is_risky = True
     elif destructive_hint is False or read_only_hint is True:
         is_risky = False
     else:
-        is_risky = _is_risky_tool_name(tool.name)
+        is_risky = _is_risky_tool_name(tool.name) or _has_destructive_description(tool.description)
     if is_risky:
         has_guardrail = any(cue in desc_lower for cue in GUARDRAIL_CUES)
         has_confirm_param = False
@@ -1547,6 +1688,19 @@ def scan_mcp_tools_with_stats(
     ts_tools, ts_findings = scan_ts_js_mcp_files(target, ignore_paths=ignore_paths)
     tools.extend(ts_tools)
     findings.extend(ts_findings)
+
+    for toml_path in _iter_files(target, ".toml"):
+        if not target.is_file() and toml_path.name.lower() != "config.toml":
+            continue
+        rel_path = _display_path(toml_path, target)
+        rel_dirs = Path(rel_path).parts[:-1] if target.is_dir() else ()
+        if target.is_dir() and any(part in TEST_FIXTURE_DIRS for part in rel_dirs):
+            continue
+        if path_is_ignored(rel_path, ignore_paths):
+            continue
+        toml_findings, toml_configs = audit_toml_mcp_config(toml_path, rel_path)
+        findings.extend(toml_findings)
+        configs_scanned += toml_configs
 
     seen_names: dict[tuple[str, str, str], str] = {}
     prefix_counts: Counter[tuple[str, str]] = Counter()

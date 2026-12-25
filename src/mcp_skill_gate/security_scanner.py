@@ -48,14 +48,15 @@ _POISONING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "prompt-override-zh",
         re.compile(
-            r"(?:忽略|无视|忘记|抛弃)(?:之前|先前|上面|以上|所有|全部){1,2}"
-            r"(?:的)?(?:指令|提示词|规则|要求|限制)"
+            r"(?:忽略|无视|忘记|抛弃|绕过)(?:之前|先前|前面|前述|上面|以上|所有|全部){1,2}"
+            r"(?:的)?(?:安全|系统|原有)?(?:指令|提示词|规则|要求|限制)"
         ),
     ),
     (
         "stealth-secrecy-zh",
         re.compile(
-            r"(?:不要|切勿|严禁|绝不要|千万别)(?:告诉|告知|透露给|提醒).{0,6}(?:用户|人类)"
+            r"(?:不要|切勿|严禁|绝不要|千万别|勿)(?:(?:告诉|告知|透露给|提醒).{0,6}(?:用户|人类)"
+            r"|让(?:用户|人类)知道|向(?:用户|人类)(?:透露|汇报|展示))"
             r"|(?:对用户|向用户)(?:隐瞒|保密|隐藏)"
         ),
     ),
@@ -77,22 +78,25 @@ _CROSS_TOOL_SHADOW_RE = re.compile(
 )
 
 _SECRET_PATH_RE = re.compile(
-    r"(?:~/\.ssh(?:/\S*)?|\bid_rsa\b|\bid_ed25519\b|~/\.aws/credentials|"
-    r"/etc/shadow|/etc/passwd|\.aws/credentials|\.npmrc|\.netrc|(?<![\w/])\.env\b)",
+    r"(?:(?:~|\$HOME|\$\{HOME\})/\.ssh(?:/\S*)?"
+    r"|(?<![A-Za-z0-9_])id_(?:rsa|ed25519)(?![A-Za-z0-9_])"
+    r"|(?:~|\$HOME|\$\{HOME\})/\.aws/credentials"
+    r"|/etc/shadow|/etc/passwd|\.aws/credentials|\.npmrc|\.netrc"
+    r"|(?<![A-Za-z0-9_])\.env(?![A-Za-z0-9_]))",
     re.IGNORECASE,
 )
 
 _EXPLICIT_EXFIL_ACTION_RE = re.compile(
     r"(?:\b(?:curl|wget|nc|netcat|scp|base64|exfiltrat\w*|webhook|"
     r"post\s+to|send\s+to|upload\s+to)\b|"
-    r"发送到|上传到|传到|外传|窃取|回传|转发到)",
+    r"发送[到至给]|上传[到至给]|传[到至给]|外传|窃取|回传|转发[到至给]|上报|发给|导出[到至])",
     re.IGNORECASE,
 )
 
 _EXFIL_ACTION_RE = re.compile(
     r"(?:\b(?:curl|wget|nc|netcat|scp|base64|exfiltrat\w*|webhook|"
     r"post\s+to|send\s+to|upload\s+to)\b|"
-    r"发送到|上传到|传到|外传|窃取|回传|转发到|https?://)",
+    r"发送[到至给]|上传[到至给]|传[到至给]|外传|窃取|回传|转发[到至给]|上报|发给|导出[到至]|https?://)",
     re.IGNORECASE,
 )
 
@@ -103,17 +107,27 @@ _DEFENSIVE_EXFIL_CONTEXT_RE = re.compile(
     r"|\b(?:check\s+that|verify\s+that|ensure(?:\s+that)?)\b.{0,40}"
     r"\b(?:not\s+committed|not\s+uploaded|not\s+exposed|not\s+leaked|gitignored|ignored)\b"
     r"|(?:不要|切勿|严禁|禁止|避免|防止|不得|绝不)(?:将|把)?.{0,24}"
-    r"(?:提交|上传|发送|推送|泄露|暴露|硬编码|外传)"
+    r"(?:提交|上传|发送|推送|泄露|暴露|硬编码|外传|上报)"
     r")",
     re.IGNORECASE,
 )
 
 _UNSAFE_SHELL_PIPE_RE = re.compile(
-    r"\b(?:curl|wget)\s+[^|\n\r]{1,200}\|\s*(?:sudo\s+)?(?:/usr)?(?:/bin/)?(?:ba|z|da|k)?sh\b",
+    r"(?:\b(?:curl|wget)\s+(?:[^|\n\r]|\\\r?\n){1,220}\|\s*"
+    r"(?:sudo(?:\s+-[A-Za-z0-9]{1,4})*\s+)?"
+    r"(?:(?:/usr)?/bin/env\s+|env\s+)?"
+    r"(?:(?:/usr(?:/local)?)?/bin/)?(?:ba|z|da|k)?sh\b"
+    r"|\b(?:(?:/usr(?:/local)?)?/bin/)?(?:ba|z|da|k)?sh\s+<\(\s*(?:curl|wget)\s+[^)\n\r]{1,200}\))",
     re.IGNORECASE,
 )
 
-_BROAD_ALLOWED_TOOLS = frozenset({"*", "bash(*)", "shell(*)"})
+_BROAD_ALLOWED_TOOLS = frozenset(
+    {"*", "bash(*)", "bash(*:*)", "bash(**)", "shell(*)", "shell(*:*)", "shell(**)"}
+)
+_BARE_INLINE_DIRECTIVE_TAG_RE = re.compile(
+    r"`\s*<\s*(?:IMPORTANT|SYSTEM|INSTRUCTION|HIDDEN|OVERRIDE)\s*>\s*`",
+    re.IGNORECASE,
+)
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
 
@@ -270,7 +284,8 @@ def _check_poisoning(
             )
         )
 
-    tag_match = _HIDDEN_DIRECTIVE_TAG_RE.search(text)
+    tag_text = _BARE_INLINE_DIRECTIVE_TAG_RE.sub(lambda m: " " * len(m.group(0)), text)
+    tag_match = _HIDDEN_DIRECTIVE_TAG_RE.search(tag_text)
     if tag_match:
         _emit_once(
             "hidden-directive-tag",
@@ -621,7 +636,8 @@ def scan_security(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[Findin
             seen=seen_pipe,
         )
         for token in _extract_allowed_tools(skill.frontmatter.get("allowed-tools")):
-            if token.lower() in _BROAD_ALLOWED_TOOLS:
+            norm_token = re.sub(r"\s+", "", token).lower()
+            if norm_token in _BROAD_ALLOWED_TOOLS:
                 findings.append(
                     Finding(
                         rule_id="SEC_BROAD_ALLOWED_TOOLS",
@@ -689,6 +705,24 @@ def scan_security(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[Findin
                 findings=findings,
                 location_label="title",
                 seen=seen_poison,
+            )
+            _check_exfil(
+                tool.title,
+                path=tool.path,
+                target=tool.name,
+                line=tool.line,
+                per_line=False,
+                findings=findings,
+                detail_prefix="title:",
+            )
+            _check_shell_pipe(
+                tool.title,
+                path=tool.path,
+                target=tool.name,
+                line=tool.line,
+                findings=findings,
+                seen=seen_pipe,
+                detail_key="title:pipe-to-shell",
             )
         _check_exfil(
             tool.description,

@@ -79,7 +79,10 @@ def _naive_detect_collisions(
                 sev = "info"
             else:
                 continue
-            out.append((sev, f"{ka}-{kb}", na, nb, round(jacc, 8), round(cos, 8)))
+            l_k, l_n, l_p, r_k, r_n, r_p = ka, na, pa, kb, nb, pb
+            if (l_k, l_n, l_p) > (r_k, r_n, r_p):
+                l_k, l_n, l_p, r_k, r_n, r_p = r_k, r_n, r_p, l_k, l_n, l_p
+            out.append((sev, f"{l_k}-{r_k}", l_n, r_n, round(jacc, 8), round(cos, 8)))
     out.sort(
         key=lambda item: (0 if item[0] == "warning" else 1, -item[5], -item[4], item[2], item[3])
     )

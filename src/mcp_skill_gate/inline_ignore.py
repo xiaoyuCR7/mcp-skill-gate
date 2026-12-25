@@ -346,7 +346,7 @@ class InlineIgnoreResolver:
             return False
         try:
             key = resolved.resolve()
-        except OSError:
+        except (OSError, RuntimeError):
             return False
         if not key.is_file():
             return False

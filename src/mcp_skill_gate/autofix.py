@@ -15,7 +15,14 @@ _FRONTMATTER_BLOCK_RE = re.compile(
     r"\A(---[ \t]*\r?\n)(.*?)(\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z))",
     re.DOTALL,
 )
-_NAME_LINE_RE = re.compile(r"^([ \t]*name[ \t]*:[ \t]*)(.+?)([ \t]*)$")
+_NAME_LINE_RE = re.compile(r"^(name[ \t]*:[ \t]*)(.+?)([ \t]*)$")
+
+
+def _safe_resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return None
 
 
 @dataclass(slots=True)
@@ -38,7 +45,9 @@ class FixResult:
 
 def _resolve_safe_path(target: Path, rel_path: str) -> Path | None:
     """Resolve finding path strictly within target without escaping via symlinks."""
-    resolved_target = target.resolve()
+    resolved_target = _safe_resolve(target)
+    if resolved_target is None:
+        return None
     if resolved_target.is_file():
         if rel_path in {resolved_target.name, target.name, rel_path.replace("\\", "/")}:
             candidate = resolved_target
@@ -46,7 +55,9 @@ def _resolve_safe_path(target: Path, rel_path: str) -> Path | None:
             return None
         return candidate if candidate.is_file() else None
 
-    candidate = (resolved_target / rel_path).resolve()
+    candidate = _safe_resolve(resolved_target / rel_path)
+    if candidate is None:
+        return None
     if candidate != resolved_target and resolved_target not in candidate.parents:
         return None
     return candidate if candidate.is_file() else None
@@ -132,7 +143,12 @@ def _fix_json_manifest(
     else:
         return raw, []
 
-    wants_output_fix = any(f.rule_id == "MCP_INVALID_OUTPUT_SCHEMA" for f in file_findings)
+    output_targets = {
+        f.target for f in file_findings if f.rule_id == "MCP_INVALID_OUTPUT_SCHEMA" and f.target
+    }
+    has_untargeted_output = any(
+        f.rule_id == "MCP_INVALID_OUTPUT_SCHEMA" and not f.target for f in file_findings
+    )
     loose_targets = {
         f.target for f in file_findings if f.rule_id == "MCP_LOOSE_OBJECT_SCHEMA" and f.target
     }
@@ -140,31 +156,35 @@ def _fix_json_manifest(
     actions: list[FixAction] = []
     for item in tool_items:
         tname = str(item.get("name") or "")
-        if wants_output_fix and "outputSchema" in item and item["outputSchema"] is None:
-            del item["outputSchema"]
-            actions.append(
-                FixAction(
-                    path=rel_path,
-                    rule_id="MCP_INVALID_OUTPUT_SCHEMA",
-                    description=f"Removed null `outputSchema` from tool `{tname}`.",
-                )
-            )
-        if tname in loose_targets and item.get("inputSchema") == {"type": "object"}:
-            item["inputSchema"] = {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": False,
-            }
-            actions.append(
-                FixAction(
-                    path=rel_path,
-                    rule_id="MCP_LOOSE_OBJECT_SCHEMA",
-                    description=(
-                        f"Tightened empty `inputSchema` on tool `{tname}` to "
-                        "`properties: {}, additionalProperties: false`."
-                    ),
-                )
-            )
+        if has_untargeted_output or tname in output_targets:
+            for out_key in ("outputSchema", "output_schema"):
+                if out_key in item and item[out_key] is None:
+                    del item[out_key]
+                    actions.append(
+                        FixAction(
+                            path=rel_path,
+                            rule_id="MCP_INVALID_OUTPUT_SCHEMA",
+                            description=f"Removed null `{out_key}` from tool `{tname}`.",
+                        )
+                    )
+        if tname in loose_targets:
+            for in_key in ("inputSchema", "input_schema"):
+                if item.get(in_key) == {"type": "object"}:
+                    item[in_key] = {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": False,
+                    }
+                    actions.append(
+                        FixAction(
+                            path=rel_path,
+                            rule_id="MCP_LOOSE_OBJECT_SCHEMA",
+                            description=(
+                                f"Tightened empty `{in_key}` on tool `{tname}` to "
+                                "`properties: {}, additionalProperties: false`."
+                            ),
+                        )
+                    )
 
     if not actions:
         return raw, []
@@ -218,7 +238,8 @@ def apply_safe_fixes(
                 None,
             )
             if name_finding is not None:
-                parent_dir = file_path.resolve().parent.name
+                resolved_file = _safe_resolve(file_path) or file_path
+                parent_dir = resolved_file.parent.name
                 updated, acts = _fix_skill_name(updated, rel_path, parent_dir, name_finding.rule_id)
                 file_actions.extend(acts)
         elif file_path.suffix.lower() == ".json":
