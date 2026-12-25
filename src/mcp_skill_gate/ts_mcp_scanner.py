@@ -441,6 +441,21 @@ def _parse_annotations(raw: str | None) -> dict[str, Any]:
     return out
 
 
+def _extract_zod_describe(expr: str) -> str | None:
+    """Extract a static string literal passed to `.describe(...)` in a Zod chain."""
+    idx = expr.find(".describe(")
+    while idx != -1:
+        open_idx = expr.find("(", idx)
+        close_idx = _find_matching(expr, open_idx, "(", ")")
+        if close_idx != -1:
+            inner = expr[open_idx + 1 : close_idx].strip()
+            val = _eval_string_expr(inner)
+            if val:
+                return val
+        idx = expr.find(".describe(", idx + 10)
+    return None
+
+
 def _zod_object_to_json_schema(obj_body: str) -> dict[str, Any]:
     """Convert a z.object({ ... }) inner object literal into a best-effort JSON Schema."""
     props_raw = _extract_object_props(obj_body)
@@ -450,7 +465,7 @@ def _zod_object_to_json_schema(obj_body: str) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
             continue
         prop: dict[str, Any] = {}
-        zmatch = re.match(r"z\.(?:coerce\.)?([A-Za-z]+)\s*\(", val)
+        zmatch = re.match(r"z\s*\.\s*(?:coerce\s*\.\s*)?([A-Za-z]+)\s*\(", val)
         if zmatch:
             zkind = zmatch.group(1)
             mapped = _ZOD_TYPE_MAP.get(zkind)
@@ -463,6 +478,10 @@ def _zod_object_to_json_schema(obj_body: str) -> dict[str, Any]:
         else:
             prop["type"] = "string"
 
+        desc = _extract_zod_describe(val)
+        if desc:
+            prop["description"] = desc
+
         is_optional = ".optional(" in val or ".default(" in val or ".nullish(" in val
         if not is_optional:
             required.append(key)
@@ -470,25 +489,216 @@ def _zod_object_to_json_schema(obj_body: str) -> dict[str, Any]:
     return {"type": "object", "properties": properties, "required": required}
 
 
+_HAS_ZOD_RE = re.compile(r"\bz\s*\.")
+_STD_SCHEMA_OBJ_RE = re.compile(r"^(?:v\.object|type|Type\.Object)\s*\(")
+_SCHEMA_HELPER_NAMES = (
+    "fromJsonSchema",
+    "jsonSchema2020",
+    "zodToJsonSchema",
+    "toJsonSchema",
+    "toStandardJsonSchema",
+)
+_CTX_PARAM = r"(?:_?ctx|_?context|_?extra)(?:\s*:\s*[^)=,]+)?\s*"
+_ZERO_ARG_HANDLER_RE = re.compile(
+    rf"^(?:async\s+)?(?:"
+    rf"\(\s*(?:{_CTX_PARAM})?\)\s*(?::[^=]+)?=>|"
+    rf"(?:_?ctx|_?context|_?extra)\s*=>|"
+    rf"function(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(\s*(?:{_CTX_PARAM})?\)"
+    rf")"
+)
+
+
+_VALIBOT_TYPE_MAP = {
+    "string": "string",
+    "picklist": "string",
+    "enum": "string",
+    "literal": "string",
+    "date": "string",
+    "number": "number",
+    "boolean": "boolean",
+    "array": "array",
+    "object": "object",
+    "record": "object",
+}
+_TYPEBOX_TYPE_MAP = {
+    "String": "string",
+    "Literal": "string",
+    "Number": "number",
+    "Integer": "integer",
+    "Boolean": "boolean",
+    "Array": "array",
+    "Object": "object",
+    "Record": "object",
+}
+_STD_WRAPPER_RE = re.compile(r"^(?:v\.(?:optional|nullable|nullish|pipe)|Type\.Optional)\s*\(")
+
+
+def _infer_standard_prop_type(raw_val: str) -> str | None:
+    """Infer JSON Schema type from Valibot, TypeBox, or ArkType property expressions."""
+    cur = raw_val.strip()
+    for _ in range(3):
+        wm = _STD_WRAPPER_RE.match(cur)
+        if not wm:
+            break
+        open_idx = wm.end() - 1
+        close_idx = _find_matching(cur, open_idx, "(", ")")
+        if close_idx == -1:
+            break
+        args = _split_top_level(cur[open_idx + 1 : close_idx], sep=",")
+        if not args or not args[0].strip():
+            break
+        cur = args[0].strip()
+
+    vm = re.match(r"^v\.([a-zA-Z]+)\s*\(", cur)
+    if vm and vm.group(1) in _VALIBOT_TYPE_MAP:
+        return _VALIBOT_TYPE_MAP[vm.group(1)]
+
+    tm = re.match(r"^Type\.([A-Za-z]+)\s*\(", cur)
+    if tm and tm.group(1) in _TYPEBOX_TYPE_MAP:
+        return _TYPEBOX_TYPE_MAP[tm.group(1)]
+
+    ark_str = _eval_string_expr(cur)
+    if ark_str:
+        lower = ark_str.strip().lower()
+        if lower.endswith("[]"):
+            return "array"
+        if "integer" in lower:
+            return "integer"
+        if "number" in lower:
+            return "number"
+        if "boolean" in lower:
+            return "boolean"
+        if "string" in lower:
+            return "string"
+        if "object" in lower:
+            return "object"
+    return None
+
+
+def _parse_standard_object_builder(s: str) -> dict[str, Any] | None:
+    """Parse best-effort object keys from v.object({...}), type({...}), or Type.Object({...})."""
+    m = _STD_SCHEMA_OBJ_RE.match(s)
+    if not m:
+        return None
+    open_idx = m.end() - 1
+    close_idx = _find_matching(s, open_idx, "(", ")")
+    if close_idx == -1:
+        return None
+    inner = s[open_idx + 1 : close_idx].strip()
+    if not inner.startswith("{"):
+        return None
+    props_raw = _extract_object_props(inner)
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    for raw_key, raw_val in props_raw.items():
+        clean_key = raw_key.rstrip("?").strip()
+        if not clean_key:
+            continue
+        inferred = _infer_standard_prop_type(raw_val)
+        properties[clean_key] = {"type": inferred} if inferred else {}
+        is_opt = raw_key.endswith("?") or "v.optional(" in raw_val or "Type.Optional(" in raw_val
+        if not is_opt:
+            required.append(clean_key)
+    return {"type": "object", "properties": properties, "required": required}
+
+
+def _unwrap_schema_helper(s: str) -> str | None:
+    """Unwrap helpers like fromJsonSchema<T>(expr) or jsonSchema2020(expr)."""
+    for helper in _SCHEMA_HELPER_NAMES:
+        if not s.startswith(helper):
+            continue
+        after_name = s[len(helper) :]
+        if after_name and (after_name[0].isalnum() or after_name[0] in ("_", "$")):
+            continue
+        i = 0
+        n = len(after_name)
+        while i < n and after_name[i].isspace():
+            i += 1
+        if i < n and after_name[i] == "<":
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                ch = after_name[i]
+                if ch == "<":
+                    depth += 1
+                elif ch == ">":
+                    depth -= 1
+                i += 1
+            if depth != 0:
+                continue
+            while i < n and after_name[i].isspace():
+                i += 1
+        if i < n and after_name[i] == "(":
+            open_idx = len(helper) + i
+            close_idx = _find_matching(s, open_idx, "(", ")")
+            if close_idx != -1:
+                args = _split_top_level(s[open_idx + 1 : close_idx], sep=",")
+                if args and args[0].strip():
+                    return args[0].strip()
+    return None
+
+
+def _is_zero_arg_handler(raw: str) -> bool:
+    return bool(_ZERO_ARG_HANDLER_RE.match(raw.strip()))
+
+
 def _parse_input_schema(
-    raw: str | None, zod_consts: dict[str, dict[str, Any]]
+    raw: str | None,
+    zod_consts: dict[str, dict[str, Any]],
+    obj_raw_consts: dict[str, str] | None = None,
+    obj_consts: dict[str, dict[str, str]] | None = None,
+    _depth: int = 0,
 ) -> dict[str, Any] | None:
-    if not raw:
+    if not raw or _depth > 4:
         return None
     s = raw.strip()
     if not s:
         return None
+    unwrapped = _unwrap_schema_helper(s)
+    if unwrapped is not None and unwrapped != s:
+        return _parse_input_schema(
+            unwrapped,
+            zod_consts,
+            obj_raw_consts=obj_raw_consts,
+            obj_consts=obj_consts,
+            _depth=_depth + 1,
+        )
+
+    std_obj = _parse_standard_object_builder(s)
+    if std_obj is not None:
+        return std_obj
+
     ref_match = re.fullmatch(r"([A-Za-z_$][A-Za-z0-9_$]*)(?:\.shape)?", s)
-    if ref_match and ref_match.group(1) in zod_consts:
-        return zod_consts[ref_match.group(1)]
+    if ref_match:
+        ref_name = ref_match.group(1)
+        if ref_name in zod_consts:
+            return zod_consts[ref_name]
+        if obj_raw_consts and ref_name in obj_raw_consts:
+            return _parse_input_schema(
+                obj_raw_consts[ref_name],
+                zod_consts,
+                obj_raw_consts=obj_raw_consts,
+                obj_consts=obj_consts,
+                _depth=_depth + 1,
+            )
 
     wrap_match = re.match(r"[A-Za-z_$][A-Za-z0-9_$]*\s*\((.*)\)\s*$", s, re.DOTALL)
     if wrap_match and not s.startswith("z."):
         inner = wrap_match.group(1).strip()
         inner_ref = re.fullmatch(r"([A-Za-z_$][A-Za-z0-9_$]*)(?:\.shape)?", inner)
-        if inner_ref and inner_ref.group(1) in zod_consts:
-            return zod_consts[inner_ref.group(1)]
-        if inner.startswith("{") and "z." in inner:
+        if inner_ref:
+            inner_name = inner_ref.group(1)
+            if inner_name in zod_consts:
+                return zod_consts[inner_name]
+            if obj_raw_consts and inner_name in obj_raw_consts:
+                return _parse_input_schema(
+                    obj_raw_consts[inner_name],
+                    zod_consts,
+                    obj_raw_consts=obj_raw_consts,
+                    obj_consts=obj_consts,
+                    _depth=_depth + 1,
+                )
+        if inner.startswith("{") and _HAS_ZOD_RE.search(inner):
             return _zod_object_to_json_schema(inner)
 
     if s.startswith("z.object("):
@@ -501,7 +711,7 @@ def _parse_input_schema(
         return {"type": "object", "properties": {}, "required": []}
 
     if s.startswith("{") and s.endswith("}"):
-        props = _extract_object_props(s)
+        props = _extract_object_props(s, obj_consts=obj_consts)
         if props.get("type") and _eval_string_expr(props["type"]) == "object":
             schema: dict[str, Any] = {"type": "object"}
             if "additionalProperties" in props:
@@ -510,19 +720,49 @@ def _parse_input_schema(
                     schema["additionalProperties"] = bval
             if "properties" in props and props["properties"].startswith("{"):
                 js_props: dict[str, Any] = {}
-                for p_name, p_val in _extract_object_props(props["properties"]).items():
+                for p_name, p_val in _extract_object_props(
+                    props["properties"], obj_consts=obj_consts
+                ).items():
                     if p_val.startswith("{"):
-                        sub = _extract_object_props(p_val)
+                        sub = _extract_object_props(p_val, obj_consts=obj_consts)
                         p_obj: dict[str, Any] = {}
                         tval = _eval_string_expr(sub.get("type", ""))
                         if tval:
                             p_obj["type"] = tval
+                        dval = _eval_string_expr(sub.get("description", ""))
+                        if dval:
+                            p_obj["description"] = dval
+                        if "enum" in sub:
+                            enum_raw = sub["enum"].strip()
+                            if enum_raw.startswith("[") and enum_raw.endswith("]"):
+                                items = _split_top_level(enum_raw[1:-1], sep=",")
+                                resolved_items = [
+                                    _eval_string_expr(it) or it.strip()
+                                    for it in items
+                                    if it.strip()
+                                ]
+                                p_obj["enum"] = resolved_items
+                            else:
+                                p_obj["enum"] = [enum_raw]
+                        for schema_kw in ("anyOf", "oneOf", "$ref"):
+                            if schema_kw in sub:
+                                p_obj[schema_kw] = (
+                                    _eval_string_expr(sub[schema_kw]) or sub[schema_kw].strip()
+                                )
+                        if "x-mcp-header" in sub:
+                            hdr_raw = sub["x-mcp-header"].strip()
+                            hdr_val = _eval_string_expr(hdr_raw)
+                            p_obj["x-mcp-header"] = hdr_val if hdr_val is not None else None
+                        if "additionalProperties" in sub:
+                            sub_ap = _parse_bool(sub["additionalProperties"])
+                            if sub_ap is not None:
+                                p_obj["additionalProperties"] = sub_ap
                         js_props[p_name] = p_obj
                     else:
                         js_props[p_name] = {}
                 schema["properties"] = js_props
             return schema
-        if "z." in s:
+        if _HAS_ZOD_RE.search(s):
             return _zod_object_to_json_schema(s)
         if not props:
             return {"type": "object", "properties": {}, "required": []}
@@ -530,7 +770,10 @@ def _parse_input_schema(
 
 
 def _parse_output_schema(
-    raw: str | None, zod_consts: dict[str, dict[str, Any]]
+    raw: str | None,
+    zod_consts: dict[str, dict[str, Any]],
+    obj_raw_consts: dict[str, str] | None = None,
+    obj_consts: dict[str, dict[str, str]] | None = None,
 ) -> Any:
     if raw is None:
         return None
@@ -539,7 +782,7 @@ def _parse_output_schema(
         return None
     if s == "null":
         return "null"
-    return _parse_input_schema(s, zod_consts)
+    return _parse_input_schema(s, zod_consts, obj_raw_consts=obj_raw_consts, obj_consts=obj_consts)
 
 
 def _collect_local_consts(
@@ -549,6 +792,7 @@ def _collect_local_consts(
     dict[str, dict[str, str]],
     dict[str, dict[str, Any]],
     dict[str, list[str]],
+    dict[str, str],
 ]:
     str_consts: dict[str, str] = {}
     for m in _CONST_STR_RE.finditer(clean):
@@ -568,12 +812,15 @@ def _collect_local_consts(
                 zod_consts[var_name] = _zod_object_to_json_schema(inner)
 
     obj_consts: dict[str, dict[str, str]] = {}
+    obj_raw_consts: dict[str, str] = {}
     for m in _CONST_OBJ_RE.finditer(clean):
         var_name = m.group(1)
         open_idx = m.end() - 1
         close_idx = _find_matching(clean, open_idx, "{", "}")
         if close_idx != -1:
-            obj_consts.setdefault(var_name, _extract_object_props(clean[open_idx : close_idx + 1]))
+            raw_obj = clean[open_idx : close_idx + 1]
+            obj_raw_consts.setdefault(var_name, raw_obj)
+            obj_consts.setdefault(var_name, _extract_object_props(raw_obj))
 
     arr_consts: dict[str, list[str]] = {}
     for m in _CONST_ARR_RE.finditer(clean):
@@ -584,7 +831,7 @@ def _collect_local_consts(
             items = _split_top_level(clean[open_idx + 1 : close_idx], sep=",")
             arr_consts.setdefault(var_name, items)
 
-    return str_consts, obj_consts, zod_consts, arr_consts
+    return str_consts, obj_consts, zod_consts, arr_consts, obj_raw_consts
 
 
 def _line_of(src: str, offset: int) -> int:
@@ -597,7 +844,7 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
         return []
 
     clean = _mask_comments(raw.replace("\r\n", "\n"))
-    str_consts, obj_consts, zod_consts, arr_consts = _collect_local_consts(clean)
+    str_consts, obj_consts, zod_consts, arr_consts, obj_raw_consts = _collect_local_consts(clean)
     tools: list[ToolSpec] = []
     seen_keys: set[tuple[str, int]] = set()
 
@@ -628,8 +875,25 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
             props = {}
         title = _eval_string_expr(props.get("title", ""), str_consts)
         desc = _eval_string_expr(props.get("description", ""), str_consts) or ""
-        input_schema = _parse_input_schema(props.get("inputSchema"), zod_consts)
-        output_schema = _parse_output_schema(props.get("outputSchema"), zod_consts)
+        input_schema = _parse_input_schema(
+            props.get("inputSchema"),
+            zod_consts,
+            obj_raw_consts=obj_raw_consts,
+            obj_consts=obj_consts,
+        )
+        if (
+            input_schema is None
+            and "inputSchema" not in props
+            and len(args) >= 3
+            and _is_zero_arg_handler(args[2])
+        ):
+            input_schema = {"type": "object", "properties": {}, "required": []}
+        output_schema = _parse_output_schema(
+            props.get("outputSchema"),
+            zod_consts,
+            obj_raw_consts=obj_raw_consts,
+            obj_consts=obj_consts,
+        )
         annotations = _parse_annotations(props.get("annotations"))
         _append(
             ToolSpec(
@@ -669,11 +933,13 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
             if str_val is not None and not desc:
                 desc = str_val
                 continue
-            if s.startswith("{") and input_schema is None and "z." in s:
+            if s.startswith("{") and input_schema is None and _HAS_ZOD_RE.search(s):
                 input_schema = _zod_object_to_json_schema(s)
                 continue
             if s.startswith("z.object(") and input_schema is None:
-                input_schema = _parse_input_schema(s, zod_consts)
+                input_schema = _parse_input_schema(
+                    s, zod_consts, obj_raw_consts=obj_raw_consts, obj_consts=obj_consts
+                )
                 continue
             if s.startswith("{") and any(
                 k in s
@@ -682,7 +948,11 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
                 annotations = _parse_annotations(s)
                 continue
             if idx == 0 and input_schema is None and s.startswith("{"):
-                input_schema = _parse_input_schema(s, zod_consts)
+                input_schema = _parse_input_schema(
+                    s, zod_consts, obj_raw_consts=obj_raw_consts, obj_consts=obj_consts
+                )
+        if input_schema is None and _is_zero_arg_handler(args[-1]):
+            input_schema = {"type": "object", "properties": {}, "required": []}
         _append(
             ToolSpec(
                 name=tool_name.strip(),
@@ -734,8 +1004,18 @@ def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
                     continue
                 title = _eval_string_expr(props.get("title", ""), str_consts)
                 desc = _eval_string_expr(props.get("description", ""), str_consts) or ""
-                input_schema = _parse_input_schema(props.get("inputSchema"), zod_consts)
-                output_schema = _parse_output_schema(props.get("outputSchema"), zod_consts)
+                input_schema = _parse_input_schema(
+                    props.get("inputSchema"),
+                    zod_consts,
+                    obj_raw_consts=obj_raw_consts,
+                    obj_consts=obj_consts,
+                )
+                output_schema = _parse_output_schema(
+                    props.get("outputSchema"),
+                    zod_consts,
+                    obj_raw_consts=obj_raw_consts,
+                    obj_consts=obj_consts,
+                )
                 annotations = _parse_annotations(props.get("annotations"))
                 _append(
                     ToolSpec(

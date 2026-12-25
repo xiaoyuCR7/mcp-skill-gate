@@ -6,10 +6,11 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
-from mcp_skill_gate.evaluator import CaseTrace, ToolCall
+from mcp_skill_gate.evaluator import BackendExecutionError, CaseTrace, ToolCall
 from mcp_skill_gate.models import SkillSpec, ToolSpec
 from mcp_skill_gate.spec import EvalCase
 
@@ -38,11 +39,13 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
 }
 
 _REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5")
-
+_RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+_LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+_MAX_SKILL_BODY_CHARS = 16_000
 _SKILL_ROUTER_TOOL = "select_skill"
 
 
-class LiveBackendError(RuntimeError):
+class LiveBackendError(BackendExecutionError):
     """Raised when a live HTTP recording backend fails configuration or request execution."""
 
 
@@ -75,6 +78,41 @@ def estimate_cost_usd(
     return round(in_val + out_val, 6)
 
 
+def _strip_non_standard_keys(node: Any) -> Any:
+    if isinstance(node, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in node.items():
+            if k == "pythonType":
+                continue
+            cleaned[k] = _strip_non_standard_keys(v)
+        return cleaned
+    if isinstance(node, list):
+        return [_strip_non_standard_keys(item) for item in node]
+    return node
+
+
+def _sanitize_json_schema(schema: Any) -> dict[str, Any]:
+    """Strip internal metadata keys and normalize empty untyped property schemas."""
+    if not isinstance(schema, dict):
+        return {"type": "object", "properties": {}}
+    cleaned = _strip_non_standard_keys(schema)
+    if not isinstance(cleaned, dict):
+        return {"type": "object", "properties": {}}
+    cleaned.setdefault("type", "object")
+    props = cleaned.get("properties")
+    if not isinstance(props, dict):
+        cleaned["properties"] = {}
+    else:
+        norm_props: dict[str, Any] = {}
+        for pname, pval in props.items():
+            if isinstance(pval, dict) and not pval:
+                norm_props[pname] = {"type": "string"}
+            else:
+                norm_props[pname] = pval
+        cleaned["properties"] = norm_props
+    return cleaned
+
+
 def _skill_router_entry(skills: list[SkillSpec]) -> tuple[str, str, dict[str, Any]]:
     return (
         _SKILL_ROUTER_TOOL,
@@ -95,9 +133,14 @@ def _skill_router_entry(skills: list[SkillSpec]) -> tuple[str, str, dict[str, An
     )
 
 
-def _build_openai_tools(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[dict[str, Any]]:
+def _build_openai_tools(
+    skills: list[SkillSpec],
+    tools: list[ToolSpec],
+    *,
+    include_router: bool = True,
+) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
-    if skills:
+    if skills and include_router:
         name, desc, schema = _skill_router_entry(skills)
         payload.append(
             {
@@ -106,7 +149,7 @@ def _build_openai_tools(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[
             }
         )
     for tool in tools:
-        schema = tool.input_schema or {"type": "object", "properties": {}}
+        schema = _sanitize_json_schema(tool.input_schema)
         payload.append(
             {
                 "type": "function",
@@ -120,13 +163,18 @@ def _build_openai_tools(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[
     return payload
 
 
-def _build_anthropic_tools(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[dict[str, Any]]:
+def _build_anthropic_tools(
+    skills: list[SkillSpec],
+    tools: list[ToolSpec],
+    *,
+    include_router: bool = True,
+) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
-    if skills:
+    if skills and include_router:
         name, desc, schema = _skill_router_entry(skills)
         payload.append({"name": name, "description": desc, "input_schema": schema})
     for tool in tools:
-        schema = tool.input_schema or {"type": "object", "properties": {}}
+        schema = _sanitize_json_schema(tool.input_schema)
         payload.append(
             {
                 "name": tool.name,
@@ -153,31 +201,83 @@ def _system_prompt(skills: list[SkillSpec]) -> str:
     )
 
 
+def _is_local_base_url(base_url: str) -> bool:
+    parsed = urllib.parse.urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    return host in _LOCAL_HOSTNAMES
+
+
+def _retry_delay_seconds(
+    exc: urllib.error.HTTPError | None,
+    attempt: int,
+    *,
+    backoff_base: float,
+    timeout: float,
+) -> float:
+    cap = max(0.0, min(timeout, 30.0))
+    if exc is not None and exc.headers is not None:
+        raw_after = exc.headers.get("Retry-After")
+        if raw_after:
+            try:
+                parsed = float(raw_after.strip())
+                if parsed >= 0:
+                    return min(parsed, cap)
+            except ValueError:
+                pass
+    return min(backoff_base * (2**attempt), cap)
+
+
 def _post_json(
     url: str,
     headers: dict[str, str],
     body: dict[str, Any],
     *,
     timeout: float,
+    max_retries: int = 2,
+    backoff_base: float = 0.5,
 ) -> dict[str, Any]:
     data = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        detail = ""
+    raw = ""
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
-        except Exception:
-            pass
-        raise LiveBackendError(f"HTTP {exc.code} from {url}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise LiveBackendError(f"Network error calling {url}: {exc.reason}") from exc
-    except (TimeoutError, OSError) as exc:
-        raise LiveBackendError(f"Request error calling {url}: {exc}") from exc
-    except UnicodeDecodeError as exc:
-        raise LiveBackendError(f"Non-UTF-8 response from {url}: {exc}") from exc
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+            break
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
+            if exc.code in _RETRYABLE_HTTP_STATUS and attempt < max_retries:
+                time.sleep(
+                    _retry_delay_seconds(
+                        exc, attempt, backoff_base=backoff_base, timeout=timeout
+                    )
+                )
+                continue
+            raise LiveBackendError(f"HTTP {exc.code} from {url}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            if attempt < max_retries:
+                time.sleep(
+                    _retry_delay_seconds(
+                        None, attempt, backoff_base=backoff_base, timeout=timeout
+                    )
+                )
+                continue
+            raise LiveBackendError(f"Network error calling {url}: {exc.reason}") from exc
+        except (TimeoutError, OSError) as exc:
+            if isinstance(exc, TimeoutError) and attempt < max_retries:
+                time.sleep(
+                    _retry_delay_seconds(
+                        None, attempt, backoff_base=backoff_base, timeout=timeout
+                    )
+                )
+                continue
+            raise LiveBackendError(f"Request error calling {url}: {exc}") from exc
+        except UnicodeDecodeError as exc:
+            raise LiveBackendError(f"Non-UTF-8 response from {url}: {exc}") from exc
 
     try:
         decoded = json.loads(raw)
@@ -188,14 +288,81 @@ def _post_json(
     return decoded
 
 
-def _read_api_key(env_var: str) -> str:
+def _read_api_key(env_var: str, *, allow_empty: bool = False) -> str:
     key = os.environ.get(env_var, "").strip()
-    if not key:
+    if not key and not allow_empty:
         raise LiveBackendError(
             f"Missing API key in environment variable '{env_var}'. "
             "Export it before running live eval recording."
         )
     return key
+
+
+def _skill_body_text(skills: list[SkillSpec], selected_skill: str) -> str | None:
+    for skill in skills:
+        if skill.name == selected_skill:
+            body = skill.body.strip()
+            if len(body) > _MAX_SKILL_BODY_CHARS:
+                return body[:_MAX_SKILL_BODY_CHARS] + "\n...[truncated]"
+            return body or skill.description
+    return None
+
+
+def _parse_openai_tool_calls(
+    message: dict[str, Any],
+) -> tuple[str | None, str | None, list[ToolCall]]:
+    selected_skill: str | None = None
+    router_call_id: str | None = None
+    called_tools: list[ToolCall] = []
+    for tc in message.get("tool_calls") or []:
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        fn_name = str(fn.get("name", ""))
+        raw_args = fn.get("arguments", "{}")
+        try:
+            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+        except (json.JSONDecodeError, TypeError):
+            parsed_args = {}
+        if not isinstance(parsed_args, dict):
+            parsed_args = {}
+        if fn_name == _SKILL_ROUTER_TOOL:
+            val = parsed_args.get("skill_name")
+            if isinstance(val, str) and val:
+                selected_skill = val
+                cid = tc.get("id")
+                router_call_id = str(cid) if cid else "call_select_skill"
+        elif fn_name:
+            called_tools.append(ToolCall(name=fn_name, args=parsed_args))
+    return selected_skill, router_call_id, called_tools
+
+
+def _parse_anthropic_blocks(
+    blocks: list[Any],
+) -> tuple[str | None, str | None, list[ToolCall], list[str]]:
+    selected_skill: str | None = None
+    router_block_id: str | None = None
+    called_tools: list[ToolCall] = []
+    text_parts: list[str] = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "tool_use":
+            bname = str(block.get("name", ""))
+            binput = block.get("input")
+            parsed_args = dict(binput) if isinstance(binput, dict) else {}
+            if bname == _SKILL_ROUTER_TOOL:
+                val = parsed_args.get("skill_name")
+                if isinstance(val, str) and val:
+                    selected_skill = val
+                    bid = block.get("id")
+                    router_block_id = str(bid) if bid else "tu_select_skill"
+            elif bname:
+                called_tools.append(ToolCall(name=bname, args=parsed_args))
+        elif btype == "text" and isinstance(block.get("text"), str):
+            text_parts.append(block["text"])
+    return selected_skill, router_block_id, called_tools, text_parts
 
 
 class OpenAICompatibleBackend:
@@ -210,6 +377,7 @@ class OpenAICompatibleBackend:
         timeout: float = 30.0,
         input_cost_per_1m: float | None = None,
         output_cost_per_1m: float | None = None,
+        two_stage: bool = False,
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
@@ -219,7 +387,11 @@ class OpenAICompatibleBackend:
         self.timeout = timeout
         self.input_cost_per_1m = input_cost_per_1m
         self.output_cost_per_1m = output_cost_per_1m
+        self.two_stage = bool(two_stage)
         self.name = f"openai:{model}"
+
+    def validate_config(self) -> None:
+        _read_api_key(self.api_key_env, allow_empty=_is_local_base_url(self.base_url))
 
     def run_case(
         self,
@@ -227,15 +399,15 @@ class OpenAICompatibleBackend:
         skills: list[SkillSpec],
         tools: list[ToolSpec],
     ) -> CaseTrace:
-        api_key = _read_api_key(self.api_key_env)
+        api_key = _read_api_key(
+            self.api_key_env, allow_empty=_is_local_base_url(self.base_url)
+        )
         url = f"{self.base_url}/chat/completions"
-        req_body: dict[str, Any] = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": _system_prompt(skills)},
-                {"role": "user", "content": case.prompt},
-            ],
-        }
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _system_prompt(skills)},
+            {"role": "user", "content": case.prompt},
+        ]
+        req_body: dict[str, Any] = {"model": self.model, "messages": messages}
         if not self.model.lower().startswith(_REASONING_MODEL_PREFIXES):
             req_body["temperature"] = 0
         api_tools = _build_openai_tools(skills, tools)
@@ -243,41 +415,69 @@ class OpenAICompatibleBackend:
             req_body["tools"] = api_tools
             req_body["tool_choice"] = "auto"
 
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
         start = time.perf_counter()
         data = _post_json(url, headers, req_body, timeout=self.timeout)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
 
         choices = data.get("choices") or []
         message = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
-        selected_skill: str | None = None
-        called_tools: list[ToolCall] = []
-
-        for tc in message.get("tool_calls") or []:
-            fn = tc.get("function") if isinstance(tc, dict) else None
-            if not isinstance(fn, dict):
-                continue
-            fn_name = str(fn.get("name", ""))
-            raw_args = fn.get("arguments", "{}")
-            try:
-                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except (json.JSONDecodeError, TypeError):
-                parsed_args = {}
-            if not isinstance(parsed_args, dict):
-                parsed_args = {}
-            if fn_name == _SKILL_ROUTER_TOOL:
-                val = parsed_args.get("skill_name")
-                if isinstance(val, str) and val:
-                    selected_skill = val
-            elif fn_name:
-                called_tools.append(ToolCall(name=fn_name, args=parsed_args))
+        selected_skill, router_call_id, called_tools = _parse_openai_tool_calls(message)
 
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         in_tok = int(usage.get("prompt_tokens", 0) or 0)
         out_tok = int(usage.get("completion_tokens", 0) or 0)
+        raw_content = message.get("content") if isinstance(message.get("content"), str) else ""
+
+        if self.two_stage and selected_skill and not called_tools and tools:
+            skill_body = _skill_body_text(skills, selected_skill)
+            if skill_body is not None:
+                stage2_msgs = [
+                    *messages,
+                    {
+                        "role": "assistant",
+                        "content": raw_content or None,
+                        "tool_calls": [
+                            {
+                                "id": router_call_id or "call_select_skill",
+                                "type": "function",
+                                "function": {
+                                    "name": _SKILL_ROUTER_TOOL,
+                                    "arguments": json.dumps({"skill_name": selected_skill}),
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": router_call_id or "call_select_skill",
+                        "content": f"Loaded skill `{selected_skill}` instructions:\n\n{skill_body}",
+                    },
+                ]
+                stage2_body: dict[str, Any] = {
+                    "model": self.model,
+                    "messages": stage2_msgs,
+                    "tools": _build_openai_tools([], tools, include_router=False),
+                    "tool_choice": "auto",
+                }
+                if not self.model.lower().startswith(_REASONING_MODEL_PREFIXES):
+                    stage2_body["temperature"] = 0
+                t2_start = time.perf_counter()
+                data2 = _post_json(url, headers, stage2_body, timeout=self.timeout)
+                elapsed_ms += (time.perf_counter() - t2_start) * 1000.0
+                c2 = data2.get("choices") or []
+                m2 = c2[0].get("message", {}) if c2 and isinstance(c2[0], dict) else {}
+                _, _, stage2_tools = _parse_openai_tool_calls(m2)
+                called_tools.extend(stage2_tools)
+                usage2 = data2.get("usage") if isinstance(data2.get("usage"), dict) else {}
+                in_tok += int(usage2.get("prompt_tokens", 0) or 0)
+                out_tok += int(usage2.get("completion_tokens", 0) or 0)
+                if isinstance(m2.get("content"), str) and m2["content"]:
+                    raw_content = m2["content"]
+
         cost_usd = estimate_cost_usd(
             self.model,
             in_tok,
@@ -285,7 +485,6 @@ class OpenAICompatibleBackend:
             input_cost_per_1m=self.input_cost_per_1m,
             output_cost_per_1m=self.output_cost_per_1m,
         )
-        raw_content = message.get("content")
         steps = (1 if selected_skill else 0) + len(called_tools)
 
         return CaseTrace(
@@ -298,7 +497,7 @@ class OpenAICompatibleBackend:
             cost_usd=cost_usd,
             latency_ms=elapsed_ms,
             backend=self.name,
-            raw_output=raw_content if isinstance(raw_content, str) else "",
+            raw_output=raw_content,
         )
 
 
@@ -315,6 +514,7 @@ class AnthropicCompatibleBackend:
         max_tokens: int = 1024,
         input_cost_per_1m: float | None = None,
         output_cost_per_1m: float | None = None,
+        two_stage: bool = False,
     ) -> None:
         self.model = model
         self.base_url = base_url.rstrip("/")
@@ -325,7 +525,11 @@ class AnthropicCompatibleBackend:
         self.max_tokens = max_tokens
         self.input_cost_per_1m = input_cost_per_1m
         self.output_cost_per_1m = output_cost_per_1m
+        self.two_stage = bool(two_stage)
         self.name = f"anthropic:{model}"
+
+    def validate_config(self) -> None:
+        _read_api_key(self.api_key_env, allow_empty=_is_local_base_url(self.base_url))
 
     def run_case(
         self,
@@ -333,56 +537,95 @@ class AnthropicCompatibleBackend:
         skills: list[SkillSpec],
         tools: list[ToolSpec],
     ) -> CaseTrace:
-        api_key = _read_api_key(self.api_key_env)
+        api_key = _read_api_key(
+            self.api_key_env, allow_empty=_is_local_base_url(self.base_url)
+        )
         url = (
             f"{self.base_url}/messages"
             if self.base_url.endswith("/v1")
             else f"{self.base_url}/v1/messages"
         )
+        system_text = _system_prompt(skills)
+        messages: list[dict[str, Any]] = [{"role": "user", "content": case.prompt}]
         req_body: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self.max_tokens,
             "temperature": 0,
-            "system": _system_prompt(skills),
-            "messages": [{"role": "user", "content": case.prompt}],
+            "system": system_text,
+            "messages": messages,
         }
         api_tools = _build_anthropic_tools(skills, tools)
         if api_tools:
             req_body["tools"] = api_tools
 
         headers = {
-            "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         }
+        if api_key:
+            headers["x-api-key"] = api_key
+
         start = time.perf_counter()
         data = _post_json(url, headers, req_body, timeout=self.timeout)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
 
-        selected_skill: str | None = None
-        called_tools: list[ToolCall] = []
-        text_parts: list[str] = []
-
-        for block in data.get("content") or []:
-            if not isinstance(block, dict):
-                continue
-            btype = block.get("type")
-            if btype == "tool_use":
-                bname = str(block.get("name", ""))
-                binput = block.get("input")
-                parsed_args = dict(binput) if isinstance(binput, dict) else {}
-                if bname == _SKILL_ROUTER_TOOL:
-                    val = parsed_args.get("skill_name")
-                    if isinstance(val, str) and val:
-                        selected_skill = val
-                elif bname:
-                    called_tools.append(ToolCall(name=bname, args=parsed_args))
-            elif btype == "text" and isinstance(block.get("text"), str):
-                text_parts.append(block["text"])
-
+        raw_blocks = data.get("content") or []
+        selected_skill, router_block_id, called_tools, text_parts = _parse_anthropic_blocks(
+            raw_blocks
+        )
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         in_tok = int(usage.get("input_tokens", 0) or 0)
         out_tok = int(usage.get("output_tokens", 0) or 0)
+
+        if self.two_stage and selected_skill and not called_tools and tools:
+            skill_body = _skill_body_text(skills, selected_skill)
+            if skill_body is not None:
+                stage2_msgs = [
+                    *messages,
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": router_block_id or "tu_select_skill",
+                                "name": _SKILL_ROUTER_TOOL,
+                                "input": {"skill_name": selected_skill},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": router_block_id or "tu_select_skill",
+                                "content": (
+                                    f"Loaded skill `{selected_skill}` instructions:\n\n{skill_body}"
+                                ),
+                            }
+                        ],
+                    },
+                ]
+                stage2_body: dict[str, Any] = {
+                    "model": self.model,
+                    "max_tokens": self.max_tokens,
+                    "temperature": 0,
+                    "system": system_text,
+                    "messages": stage2_msgs,
+                    "tools": _build_anthropic_tools([], tools, include_router=False),
+                }
+                t2_start = time.perf_counter()
+                data2 = _post_json(url, headers, stage2_body, timeout=self.timeout)
+                elapsed_ms += (time.perf_counter() - t2_start) * 1000.0
+                _, _, stage2_tools, stage2_texts = _parse_anthropic_blocks(
+                    data2.get("content") or []
+                )
+                called_tools.extend(stage2_tools)
+                text_parts.extend(stage2_texts)
+                usage2 = data2.get("usage") if isinstance(data2.get("usage"), dict) else {}
+                in_tok += int(usage2.get("input_tokens", 0) or 0)
+                out_tok += int(usage2.get("output_tokens", 0) or 0)
+
         cost_usd = estimate_cost_usd(
             self.model,
             in_tok,

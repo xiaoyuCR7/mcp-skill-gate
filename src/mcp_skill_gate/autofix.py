@@ -1,0 +1,234 @@
+"""Safe, deterministic auto-fixes for selected Layer 0 findings."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from mcp_skill_gate.models import Finding
+from mcp_skill_gate.skill_scanner import MAX_SKILL_NAME_CHARS, VALID_NAME_RE
+
+_FRONTMATTER_BLOCK_RE = re.compile(
+    r"\A(---[ \t]*\r?\n)(.*?)(\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z))",
+    re.DOTALL,
+)
+_NAME_LINE_RE = re.compile(r"^([ \t]*name[ \t]*:[ \t]*)(.+?)([ \t]*)$")
+
+
+@dataclass(slots=True)
+class FixAction:
+    """Single safe auto-fix operation planned or applied."""
+
+    path: str
+    rule_id: str
+    description: str
+
+
+@dataclass(slots=True)
+class FixResult:
+    """Summary of safe auto-fix operations."""
+
+    applied: list[FixAction] = field(default_factory=list)
+    files_modified: list[str] = field(default_factory=list)
+    dry_run: bool = False
+
+
+def _resolve_safe_path(target: Path, rel_path: str) -> Path | None:
+    """Resolve finding path strictly within target without escaping via symlinks."""
+    resolved_target = target.resolve()
+    if resolved_target.is_file():
+        if rel_path in {resolved_target.name, target.name, rel_path.replace("\\", "/")}:
+            candidate = resolved_target
+        else:
+            return None
+        return candidate if candidate.is_file() else None
+
+    candidate = (resolved_target / rel_path).resolve()
+    if candidate != resolved_target and resolved_target not in candidate.parents:
+        return None
+    return candidate if candidate.is_file() else None
+
+
+def _detect_json_indent(raw: str) -> int:
+    for line in raw.splitlines():
+        stripped = line.lstrip(" ")
+        if stripped and stripped != line:
+            spaces = len(line) - len(stripped)
+            if 1 <= spaces <= 8:
+                return spaces
+    return 2
+
+
+def _fix_skill_name(
+    raw: str,
+    rel_path: str,
+    parent_dir: str,
+    rule_id: str,
+) -> tuple[str, list[FixAction]]:
+    if (
+        not parent_dir
+        or not VALID_NAME_RE.match(parent_dir)
+        or len(parent_dir) > MAX_SKILL_NAME_CHARS
+    ):
+        return raw, []
+    match = _FRONTMATTER_BLOCK_RE.match(raw)
+    if not match:
+        return raw, []
+    prefix, fm_body, suffix = match.group(1), match.group(2), match.group(3)
+    eol = "\r\n" if "\r\n" in prefix else "\n"
+    lines = fm_body.split(eol)
+    changed = False
+    actions: list[FixAction] = []
+    for idx, line in enumerate(lines):
+        m = _NAME_LINE_RE.match(line)
+        if not m:
+            continue
+        current_val = m.group(2).strip().strip("\"'")
+        # Skip multiline YAML scalars or empty placeholders.
+        if not current_val or current_val in {"|", ">", "|-", ">-", "|+", ">+"}:
+            return raw, []
+        if "#" in m.group(2) and not (
+            (m.group(2).strip().startswith('"') and m.group(2).strip().endswith('"'))
+            or (m.group(2).strip().startswith("'") and m.group(2).strip().endswith("'"))
+        ):
+            return raw, []
+        if current_val == parent_dir:
+            return raw, []
+        lines[idx] = f"{m.group(1)}{parent_dir}{m.group(3)}"
+        actions.append(
+            FixAction(
+                path=rel_path,
+                rule_id=rule_id,
+                description=f"Set frontmatter `name` from `{current_val}` to `{parent_dir}`.",
+            )
+        )
+        changed = True
+        break
+    if not changed:
+        return raw, []
+    new_raw = prefix + eol.join(lines) + suffix + raw[match.end() :]
+    return new_raw, actions
+
+
+def _fix_json_manifest(
+    raw: str,
+    rel_path: str,
+    file_findings: list[Finding],
+) -> tuple[str, list[FixAction]]:
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        # Skip JSONC (comments/trailing commas) so user formatting and comments are preserved.
+        return raw, []
+
+    tool_items: list[dict[str, Any]] = []
+    if isinstance(data, dict) and isinstance(data.get("tools"), list):
+        tool_items = [item for item in data["tools"] if isinstance(item, dict)]
+    elif isinstance(data, list):
+        tool_items = [item for item in data if isinstance(item, dict)]
+    else:
+        return raw, []
+
+    wants_output_fix = any(f.rule_id == "MCP_INVALID_OUTPUT_SCHEMA" for f in file_findings)
+    loose_targets = {
+        f.target for f in file_findings if f.rule_id == "MCP_LOOSE_OBJECT_SCHEMA" and f.target
+    }
+
+    actions: list[FixAction] = []
+    for item in tool_items:
+        tname = str(item.get("name") or "")
+        if wants_output_fix and "outputSchema" in item and item["outputSchema"] is None:
+            del item["outputSchema"]
+            actions.append(
+                FixAction(
+                    path=rel_path,
+                    rule_id="MCP_INVALID_OUTPUT_SCHEMA",
+                    description=f"Removed null `outputSchema` from tool `{tname}`.",
+                )
+            )
+        if tname in loose_targets and item.get("inputSchema") == {"type": "object"}:
+            item["inputSchema"] = {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            }
+            actions.append(
+                FixAction(
+                    path=rel_path,
+                    rule_id="MCP_LOOSE_OBJECT_SCHEMA",
+                    description=(
+                        f"Tightened empty `inputSchema` on tool `{tname}` to "
+                        "`properties: {}, additionalProperties: false`."
+                    ),
+                )
+            )
+
+    if not actions:
+        return raw, []
+    indent = _detect_json_indent(raw)
+    trailing_nl = "\n" if raw.endswith("\n") else ""
+    new_raw = json.dumps(data, indent=indent, ensure_ascii=False) + trailing_nl
+    return new_raw, actions
+
+
+def apply_safe_fixes(
+    target: Path,
+    findings: list[Finding],
+    *,
+    dry_run: bool = False,
+) -> FixResult:
+    """Apply safe, deterministic auto-fixes for supported findings under target."""
+    fixable_rules = frozenset(
+        {
+            "SKILL_NAME_MISMATCH_DIR",
+            "SKILL_INVALID_NAME",
+            "MCP_INVALID_OUTPUT_SCHEMA",
+            "MCP_LOOSE_OBJECT_SCHEMA",
+        }
+    )
+    by_path: dict[str, list[Finding]] = {}
+    for finding in findings:
+        if finding.rule_id in fixable_rules:
+            by_path.setdefault(finding.path, []).append(finding)
+
+    result = FixResult(dry_run=dry_run)
+    for rel_path in sorted(by_path):
+        file_path = _resolve_safe_path(target, rel_path)
+        if file_path is None:
+            continue
+        try:
+            raw = file_path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+
+        file_findings = by_path[rel_path]
+        updated = raw
+        file_actions: list[FixAction] = []
+
+        if file_path.name.lower() == "skill.md":
+            name_finding = next(
+                (
+                    f
+                    for f in file_findings
+                    if f.rule_id in {"SKILL_NAME_MISMATCH_DIR", "SKILL_INVALID_NAME"}
+                ),
+                None,
+            )
+            if name_finding is not None:
+                parent_dir = file_path.resolve().parent.name
+                updated, acts = _fix_skill_name(updated, rel_path, parent_dir, name_finding.rule_id)
+                file_actions.extend(acts)
+        elif file_path.suffix.lower() == ".json":
+            updated, acts = _fix_json_manifest(updated, rel_path, file_findings)
+            file_actions.extend(acts)
+
+        if file_actions and updated != raw:
+            result.applied.extend(file_actions)
+            result.files_modified.append(rel_path)
+            if not dry_run:
+                file_path.write_text(updated, encoding="utf-8")
+
+    return result

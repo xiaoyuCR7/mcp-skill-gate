@@ -14,7 +14,11 @@ from mcp_skill_gate.conflict import _CJK_RUN_RE, _CJK_STOPWORDS
 from mcp_skill_gate.mcp_scanner import scan_mcp_tools
 from mcp_skill_gate.models import SkillSpec, ToolSpec
 from mcp_skill_gate.skill_scanner import scan_skills
-from mcp_skill_gate.spec import EvalCase, EvalSuite
+from mcp_skill_gate.spec import ARG_MATCHER_OPS, EvalCase, EvalSuite
+
+
+class BackendExecutionError(RuntimeError):
+    """Raised when an eval backend fails to execute a single case."""
 
 _STOPWORDS = frozenset(
     {
@@ -264,6 +268,8 @@ def build_cassette_request(
     *,
     skills: list[SkillSpec] | None = None,
     tools: list[ToolSpec] | None = None,
+    two_stage: bool = False,
+    run_index: int = 0,
 ) -> dict[str, Any]:
     """Build the canonical request dictionary used for cassette fingerprinting."""
     request: dict[str, Any] = {
@@ -273,11 +279,15 @@ def build_cassette_request(
     }
     if skills or tools:
         request["catalog_sha"] = _catalog_fingerprint(skills or [], tools or [])
+    if two_stage:
+        request["two_stage"] = True
+    if run_index > 0:
+        request["run_index"] = run_index
     return request
 
 
 class CassetteBackend:
-    """Wraps a Cassette with an optional fallback backend for record/replay/strict modes."""
+    """Wraps a Cassette with an optional fallback backend for record/update/replay/strict modes."""
 
     def __init__(
         self,
@@ -294,20 +304,41 @@ class CassetteBackend:
         skills: list[SkillSpec],
         tools: list[ToolSpec],
     ) -> CaseTrace:
-        request = build_cassette_request(case, self.fallback.name, skills=skills, tools=tools)
+        return self.run_case_indexed(case, skills, tools, run_index=0)
+
+    def run_case_indexed(
+        self,
+        case: EvalCase,
+        skills: list[SkillSpec],
+        tools: list[ToolSpec],
+        *,
+        run_index: int = 0,
+    ) -> CaseTrace:
+        two_stage = bool(getattr(self.fallback, "two_stage", False))
+        request = build_cassette_request(
+            case,
+            self.fallback.name,
+            skills=skills,
+            tools=tools,
+            two_stage=two_stage,
+            run_index=run_index,
+        )
+        key_id = case.id if run_index == 0 else f"{case.id}#r{run_index}"
         if self.cassette.mode == "record":
             trace = self.fallback.run_case(case, skills, tools)
-            self.cassette.record(case.id, request, trace.to_dict())
+            self.cassette.record(key_id, request, trace.to_dict())
             return trace
 
-        entry = self.cassette.lookup(case.id, request)
+        entry = self.cassette.lookup(key_id, request)
         if entry is not None:
             trace = CaseTrace.from_dict(entry.response)
             trace.backend = self.name
             return trace
 
-        # Only reached in non-strict `replay` mode when entry is absent.
-        return self.fallback.run_case(case, skills, tools)
+        trace = self.fallback.run_case(case, skills, tools)
+        if self.cassette.mode == "update":
+            self.cassette.record(key_id, request, trace.to_dict())
+        return trace
 
 
 @dataclass(slots=True)
@@ -323,9 +354,11 @@ class CaseResult:
     arg_match: bool = True
     forbidden_hit: bool = False
     budget_ok: bool = True
+    runs_passed: int = 1
+    runs_total: int = 1
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.case.id,
             "prompt": self.case.prompt,
             "negative": self.case.negative,
@@ -346,6 +379,11 @@ class CaseResult:
             "failures": list(self.failures),
             "backend": self.trace.backend,
         }
+        if self.runs_total > 1:
+            payload["runs_passed"] = self.runs_passed
+            payload["runs_total"] = self.runs_total
+            payload["pass_rate"] = round(self.runs_passed / self.runs_total, 4)
+        return payload
 
 
 @dataclass(slots=True)
@@ -357,6 +395,7 @@ class EvalReport:
     results: list[CaseResult] = field(default_factory=list)
     duration_ms: float = 0.0
     suite_path: str | None = None
+    runs: int = 1
 
     @property
     def total_cases(self) -> int:
@@ -402,6 +441,18 @@ class EvalReport:
         return sum(1 for r in applicable if r.tool_match) / len(applicable)
 
     @property
+    def pass_at_k(self) -> float:
+        if not self.results:
+            return 1.0
+        return sum(1 for r in self.results if r.runs_passed >= 1) / len(self.results)
+
+    @property
+    def pass_all_k(self) -> float:
+        if not self.results:
+            return 1.0
+        return sum(1 for r in self.results if r.runs_passed == r.runs_total) / len(self.results)
+
+    @property
     def total_steps(self) -> int:
         return sum(r.trace.steps for r in self.results)
 
@@ -417,7 +468,7 @@ class EvalReport:
         return self.failed_cases > 0
 
     def summary(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "total_cases": self.total_cases,
             "passed_cases": self.passed_cases,
             "failed_cases": self.failed_cases,
@@ -431,6 +482,11 @@ class EvalReport:
             "total_cost_usd": round(self.total_cost_usd, 6),
             "duration_ms": round(self.duration_ms, 2),
         }
+        if self.runs > 1:
+            payload["runs"] = self.runs
+            payload["pass_at_k"] = round(self.pass_at_k, 4)
+            payload["pass_all_k"] = round(self.pass_all_k, 4)
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -442,6 +498,40 @@ class EvalReport:
             "summary": self.summary(),
             "cases": [r.to_dict() for r in self.results],
         }
+
+
+def _match_arg_value(actual_args: dict[str, Any], key: str, expected: Any) -> bool:
+    if isinstance(expected, dict) and expected and set(expected).issubset(ARG_MATCHER_OPS):
+        if "exists" in expected:
+            exists_actual = key in actual_args and actual_args[key] is not None
+            if exists_actual != expected["exists"]:
+                return False
+            if not expected["exists"] and len(expected) == 1:
+                return True
+        if key not in actual_args:
+            return False
+        val = actual_args[key]
+        if "eq" in expected and val != expected["eq"]:
+            return False
+        if "contains" in expected:
+            needle = expected["contains"]
+            if isinstance(val, (list, tuple, set)):
+                if needle not in val:
+                    return False
+            elif str(needle) not in str(val):
+                return False
+        if "regex" in expected and re.search(str(expected["regex"]), str(val)) is None:
+            return False
+        if "in" in expected and val not in expected["in"]:
+            return False
+        if "subset" in expected:
+            sub = expected["subset"]
+            if not isinstance(val, dict) or not isinstance(sub, dict):
+                return False
+            if not all(_match_arg_value(val, sk, sv) for sk, sv in sub.items()):
+                return False
+        return True
+    return key in actual_args and actual_args[key] == expected
 
 
 def _evaluate_case(case: EvalCase, trace: CaseTrace) -> CaseResult:
@@ -497,7 +587,7 @@ def _evaluate_case(case: EvalCase, trace: CaseTrace) -> CaseResult:
             continue
         matched_any = False
         for actual_args in invocations:
-            if all(actual_args.get(k) == v for k, v in expected_args.items()):
+            if all(_match_arg_value(actual_args, k, v) for k, v in expected_args.items()):
                 matched_any = True
                 break
         if not matched_any:
@@ -536,41 +626,88 @@ def evaluate_suite(
     suite: EvalSuite,
     *,
     backend: RunnerBackend | None = None,
+    tags: set[str] | None = None,
+    runs: int = 1,
 ) -> EvalReport:
-    """Run all cases in an EvalSuite against the chosen backend."""
+    """Run all (or tag-filtered) cases in an EvalSuite against the chosen backend."""
+    if runs < 1:
+        raise ValueError(f"runs must be >= 1, got {runs}.")
+
     start = time.perf_counter()
     active_backend = backend or OfflineHeuristicBackend()
 
     skills: list[SkillSpec] = []
     tools: list[ToolSpec] = []
     skills_path = suite.resolve_path(suite.skills_dir)
-    if skills_path is not None and skills_path.exists():
+    if suite.skills_dir:
+        if skills_path is None or not skills_path.exists():
+            raise FileNotFoundError(
+                f"Eval suite skills_dir not found: {skills_path or suite.skills_dir}"
+            )
         skills, _ = scan_skills(skills_path)
+
     tools_path = suite.resolve_path(suite.tools_file)
-    if tools_path is not None and tools_path.exists():
+    if suite.tools_file:
+        if tools_path is None or not tools_path.exists():
+            raise FileNotFoundError(
+                f"Eval suite tools_file not found: {tools_path or suite.tools_file}"
+            )
         tools, _ = scan_mcp_tools(tools_path)
     elif skills_path is not None and skills_path.exists():
         tools, _ = scan_mcp_tools(skills_path)
 
+    active_cases = list(suite.cases)
+    if tags:
+        norm_tags = {t.strip() for t in tags if t.strip()}
+        active_cases = [c for c in suite.cases if set(c.tags) & norm_tags]
+        if not active_cases:
+            raise ValueError(f"No eval cases matched tag filter: {sorted(norm_tags)}")
+
+    # Fail fast on missing cloud API keys before running individual cases.
+    if hasattr(active_backend, "validate_config"):
+        active_backend.validate_config()
+    elif (
+        isinstance(active_backend, CassetteBackend)
+        and active_backend.cassette.mode in ("record", "update")
+        and hasattr(active_backend.fallback, "validate_config")
+    ):
+        active_backend.fallback.validate_config()
+
     results: list[CaseResult] = []
-    for case in suite.cases:
-        try:
-            trace = active_backend.run_case(case, skills, tools)
-        except CassetteError as exc:
-            empty_trace = CaseTrace(case_id=case.id, backend=active_backend.name)
-            results.append(
-                CaseResult(
-                    case=case,
-                    trace=empty_trace,
-                    passed=False,
-                    failures=[str(exc)],
-                    trigger_classification="fp" if case.negative else "fn",
-                    tool_match=False,
-                    arg_match=False,
+    for case in active_cases:
+        run_results: list[CaseResult] = []
+        for run_idx in range(runs):
+            try:
+                if isinstance(active_backend, CassetteBackend):
+                    trace = active_backend.run_case_indexed(case, skills, tools, run_index=run_idx)
+                else:
+                    trace = active_backend.run_case(case, skills, tools)
+            except (CassetteError, BackendExecutionError) as exc:
+                empty_trace = CaseTrace(case_id=case.id, backend=active_backend.name)
+                run_results.append(
+                    CaseResult(
+                        case=case,
+                        trace=empty_trace,
+                        passed=False,
+                        failures=[str(exc)],
+                        trigger_classification="fp" if case.negative else "fn",
+                        tool_match=False,
+                        arg_match=False,
+                    )
                 )
-            )
+                continue
+            run_results.append(_evaluate_case(case, trace))
+
+        if runs == 1:
+            results.append(run_results[0])
             continue
-        results.append(_evaluate_case(case, trace))
+
+        runs_passed = sum(1 for r in run_results if r.passed)
+        representative = next((r for r in run_results if not r.passed), run_results[-1])
+        representative.runs_passed = runs_passed
+        representative.runs_total = runs
+        representative.passed = runs_passed == runs
+        results.append(representative)
 
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     return EvalReport(
@@ -579,4 +716,5 @@ def evaluate_suite(
         results=results,
         duration_ms=elapsed_ms,
         suite_path=suite.source_path,
+        runs=runs,
     )

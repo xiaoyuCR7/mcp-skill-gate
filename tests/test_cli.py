@@ -42,14 +42,15 @@ def test_cli_lint_demo_fixtures_exit_1_and_outputs(tmp_path: Path, capsys) -> No
 
 
 def test_cli_lint_clean_dir_returns_0(tmp_path: Path) -> None:
-    ref_dir = tmp_path / "references"
-    ref_dir.mkdir()
+    skill_dir = tmp_path / "clean-skill"
+    ref_dir = skill_dir / "references"
+    ref_dir.mkdir(parents=True)
     (ref_dir / "schema.md").write_text("# Schema\n", encoding="utf-8")
-    (tmp_path / "SKILL.md").write_text(
+    (skill_dir / "SKILL.md").write_text(
         "---\nname: clean-skill\n"
         "description: Extract structured dates from calendar invites. "
         "Do not use for email drafting or PDF editing.\n---\n"
         "See [schema](references/schema.md).\n",
         encoding="utf-8",
     )
-    assert main(["lint", str(tmp_path), "--fail-on", "warning", "--no-color"]) == 0
+    assert main(["lint", str(skill_dir), "--fail-on", "warning", "--no-color"]) == 0

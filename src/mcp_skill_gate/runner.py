@@ -9,12 +9,14 @@ from mcp_skill_gate.config import (
     GateConfig,
     apply_config_and_baseline,
     discover_config_path,
+    effective_ignore_paths,
     load_baseline,
     load_config,
     path_is_ignored,
 )
 from mcp_skill_gate.conflict import detect_collisions
-from mcp_skill_gate.mcp_scanner import scan_mcp_tools
+from mcp_skill_gate.inline_ignore import InlineIgnoreResolver
+from mcp_skill_gate.mcp_scanner import scan_mcp_tools_with_stats
 from mcp_skill_gate.models import Report
 from mcp_skill_gate.security_scanner import scan_security
 from mcp_skill_gate.skill_scanner import scan_skills
@@ -29,6 +31,9 @@ def run_layer0_audit(
     baseline_path: str | Path | None = None,
     cross_server_collisions: bool | None = None,
     max_catalog_tokens: int | None = None,
+    min_confidence: str | None = None,
+    categories: set[str] | None = None,
+    min_severity: str | None = None,
 ) -> Report:
     """Run Layer 0 static analysis on a file or directory."""
     start = time.perf_counter()
@@ -49,17 +54,22 @@ def run_layer0_audit(
     effective_max_tokens = (
         active_config.max_catalog_tokens if max_catalog_tokens is None else max_catalog_tokens
     )
+    eff_ignore_paths = effective_ignore_paths(active_config, target_path)
 
-    skills, skill_findings = scan_skills(target_path, ignore_paths=active_config.ignore_paths)
-    tools, mcp_findings = scan_mcp_tools(
+    skills, skill_findings = scan_skills(
+        target_path,
+        ignore_paths=eff_ignore_paths,
+        cross_server=use_cross_server,
+    )
+    tools, mcp_findings, configs_scanned = scan_mcp_tools_with_stats(
         target_path,
         cross_server=use_cross_server,
-        ignore_paths=active_config.ignore_paths,
+        ignore_paths=eff_ignore_paths,
     )
 
-    if active_config.ignore_paths:
-        skills = [s for s in skills if not path_is_ignored(s.path, active_config.ignore_paths)]
-        tools = [t for t in tools if not path_is_ignored(t.path, active_config.ignore_paths)]
+    if eff_ignore_paths:
+        skills = [s for s in skills if not path_is_ignored(s.path, eff_ignore_paths)]
+        tools = [t for t in tools if not path_is_ignored(t.path, eff_ignore_paths)]
 
     collisions, collision_findings = detect_collisions(
         skills,
@@ -77,6 +87,16 @@ def run_layer0_audit(
         max_catalog_tokens=effective_max_tokens,
     )
 
+    def _resolve_finding_path(rel_path: str) -> Path | None:
+        if target_path.is_file():
+            if rel_path == target_path.name or rel_path == target_path.as_posix():
+                return target_path
+            candidate = Path(rel_path)
+            return candidate if candidate.is_file() else None
+        candidate = target_path / rel_path
+        return candidate if candidate.is_file() else None
+
+    inline_resolver = InlineIgnoreResolver(_resolve_finding_path)
     baseline_fps = load_baseline(baseline_path) if baseline_path else None
     all_findings, filtered_collisions, suppressed = apply_config_and_baseline(
         [
@@ -89,6 +109,11 @@ def run_layer0_audit(
         collisions,
         active_config,
         baseline_fps=baseline_fps,
+        target=target_path,
+        min_confidence=min_confidence,
+        inline_ignores=inline_resolver,
+        categories=categories,
+        min_severity=min_severity,
     )
 
     skills.sort(key=lambda s: (s.path, s.name))
@@ -110,4 +135,6 @@ def run_layer0_audit(
         duration_ms=elapsed_ms,
         suppressed_count=suppressed,
         token_budget=token_budget,
+        configs_scanned=configs_scanned,
+        default_fail_on_confidence=active_config.fail_on_confidence,
     )

@@ -12,7 +12,7 @@ from mcp_skill_gate._version import __version__
 from mcp_skill_gate.config import _strip_leading_dot_slash, finding_fingerprint
 from mcp_skill_gate.diff import DiffReport
 from mcp_skill_gate.evaluator import EvalReport
-from mcp_skill_gate.models import Report, Severity
+from mcp_skill_gate.models import Report, Severity, _effective_confidence
 from mcp_skill_gate.rules import SARIF_PRECISION, get_rule, rule_help_uri
 
 _RESET = "\033[0m"
@@ -128,18 +128,25 @@ def _svg_bar_row(label: str, value_text: str, ratio: float, color_hex: str) -> s
 # ---------------------------------------------------------------------------
 
 
-def format_terminal(report: Report, *, color: bool = True, fail_on: str = "error") -> str:
+def format_terminal(
+    report: Report,
+    *,
+    color: bool = True,
+    fail_on: str = "error",
+    fail_on_confidence: str = "heuristic",
+) -> str:
     """Render a clean ANSI terminal summary report for Layer 0 static lint."""
     lines: list[str] = []
     status_text = (
         _paint("FAIL", f"{_BOLD}{_RED}", color)
-        if report.should_fail(fail_on)
+        if report.should_fail(fail_on, min_confidence=fail_on_confidence)
         else _paint("PASS", f"{_BOLD}{_GREEN}", color)
     )
     lines.append(f"{_paint('mcp-skill-gate', _BOLD, color)} Layer 0 Static Audit  [{status_text}]")
     lines.append(f"Target: {report.target}")
+    cfg_suffix = f", {report.configs_scanned} config(s)" if report.configs_scanned > 0 else ""
     lines.append(
-        f"Scanned: {len(report.skills)} skill(s), {len(report.tools)} tool(s) "
+        f"Scanned: {len(report.skills)} skill(s), {len(report.tools)} tool(s){cfg_suffix} "
         f"in {report.duration_ms:.1f} ms"
     )
     suppressed_suffix = f", {report.suppressed_count} suppressed" if report.suppressed_count > 0 else ""
@@ -170,8 +177,10 @@ def format_terminal(report: Report, *, color: bool = True, fail_on: str = "error
                 Severity.INFO: _BLUE,
             }[finding.severity]
             badge = _paint(finding.severity.value.upper().ljust(7), badge_color, color)
+            conf = _effective_confidence(finding)
+            conf_label = _paint(f"[{conf}]", _DIM, color)
             loc = f"{finding.path}:{finding.line}" if finding.line else finding.path
-            lines.append(f"  {badge} {finding.rule_id}  {loc}")
+            lines.append(f"  {badge} {finding.rule_id}  {conf_label}  {loc}")
             lines.append(f"          {finding.message}")
             if finding.suggestion:
                 lines.append(_paint(f"          Fix: {finding.suggestion}", _DIM, color))
@@ -180,7 +189,9 @@ def format_terminal(report: Report, *, color: bool = True, fail_on: str = "error
         lines.append("")
         lines.append(_paint("Trigger Collisions:", _BOLD, color))
         for col in report.collisions:
-            col_color = _RED if col.severity == Severity.ERROR else _YELLOW
+            col_color = _RED if col.severity == Severity.ERROR else (
+                _YELLOW if col.severity == Severity.WARNING else _BLUE
+            )
             sev = _paint(col.severity.value.upper().ljust(7), col_color, color)
             lines.append(
                 f"  {sev} [{col.kind}] {col.left_name} <-> {col.right_name} "
@@ -198,7 +209,7 @@ def format_terminal(report: Report, *, color: bool = True, fail_on: str = "error
 
     if not report.findings:
         lines.append("")
-        if not report.skills and not report.tools:
+        if report.is_empty_scan:
             lines.append(
                 _paint(
                     "No SKILL.md skills or MCP tools were found, so nothing was checked.",
@@ -217,9 +228,14 @@ def format_json(report: Report) -> str:
     return json.dumps(report.to_dict(), indent=2, sort_keys=False)
 
 
-def format_pr_comment(report: Report, *, fail_on: str = "error") -> str:
+def format_pr_comment(
+    report: Report,
+    *,
+    fail_on: str = "error",
+    fail_on_confidence: str = "heuristic",
+) -> str:
     """Render a GitHub PR Markdown comment for a Layer 0 static lint report."""
-    status = "FAIL" if report.should_fail(fail_on) else "PASS"
+    status = "FAIL" if report.should_fail(fail_on, min_confidence=fail_on_confidence) else "PASS"
     lines = [
         f"## mcp-skill-gate Layer 0 Audit: **{status}**",
         "",
@@ -227,11 +243,17 @@ def format_pr_comment(report: Report, *, fail_on: str = "error") -> str:
         "| --- | ---: |",
         f"| Skills Scanned | {len(report.skills)} |",
         f"| MCP Tools Scanned | {len(report.tools)} |",
-        f"| Errors | {report.error_count} |",
-        f"| Warnings | {report.warning_count} |",
-        f"| Info | {report.info_count} |",
-        f"| Trigger Collisions | {len(report.collisions)} |",
     ]
+    if report.configs_scanned > 0:
+        lines.append(f"| MCP Configs Scanned | {report.configs_scanned} |")
+    lines.extend(
+        [
+            f"| Errors | {report.error_count} |",
+            f"| Warnings | {report.warning_count} |",
+            f"| Info | {report.info_count} |",
+            f"| Trigger Collisions | {len(report.collisions)} |",
+        ]
+    )
     total_tok = int((report.token_budget or {}).get("total_catalog_tokens", 0))
     if total_tok > 0:
         lines.append(f"| Context Footprint | ~{total_tok:,} tokens |")
@@ -239,18 +261,31 @@ def format_pr_comment(report: Report, *, fail_on: str = "error") -> str:
         lines.append(f"| Suppressed (Baseline) | {report.suppressed_count} |")
     lines.append(f"| Duration | {report.duration_ms:.1f} ms |")
     if report.findings:
-        lines.extend(["", "### Findings", "", "| Severity | Rule | Location | Message |", "| --- | --- | --- | --- |"])
+        lines.extend(
+            [
+                "",
+                "### Findings",
+                "",
+                "| Severity | Rule | Confidence | Location | Message |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
         ordered = _sort_findings(report.findings)
         for f in ordered[:25]:
             loc = f"{f.path}:{f.line}" if f.line else f.path
+            conf = _effective_confidence(f)
             safe_msg = _escape_md_cell(f.message)
             if f.suggestion:
                 msg = f"{safe_msg}<br><sub>Fix: {_escape_md_cell(f.suggestion)}</sub>"
             else:
                 msg = safe_msg
-            lines.append(f"| `{f.severity.value.upper()}` | `{f.rule_id}` | `{loc}` | {msg} |")
+            lines.append(
+                f"| `{f.severity.value.upper()}` | `{f.rule_id}` | `{conf}` | `{loc}` | {msg} |"
+            )
         if len(ordered) > 25:
-            lines.append(f"| ... | | | {len(ordered) - 25} more finding(s) omitted |")
+            lines.append(f"| ... | | | | {len(ordered) - 25} more finding(s) omitted |")
+    elif report.is_empty_scan:
+        lines.extend(["", "No SKILL.md skills, MCP tools, or MCP configs were found, so nothing was checked."])
     else:
         lines.extend(["", "No static issues detected."])
     return "\n".join(lines)
@@ -364,10 +399,15 @@ def format_junit(report: Report) -> str:
     return ET.tostring(suite, encoding="unicode", xml_declaration=True)
 
 
-def format_html(report: Report, *, fail_on: str = "error") -> str:
+def format_html(
+    report: Report,
+    *,
+    fail_on: str = "error",
+    fail_on_confidence: str = "heuristic",
+) -> str:
     """Render a zero-dependency single-file HTML report with inline SVG summary bars."""
     esc = html.escape
-    is_fail = report.should_fail(fail_on)
+    is_fail = report.should_fail(fail_on, min_confidence=fail_on_confidence)
     status_label = "FAIL" if is_fail else "PASS"
     status_cls = "fail" if is_fail else "pass"
     max_bar = max(1, report.error_count, report.warning_count, report.info_count, len(report.collisions))
@@ -375,13 +415,14 @@ def format_html(report: Report, *, fail_on: str = "error") -> str:
     finding_rows = []
     for finding in _sort_findings(report.findings):
         loc = f"{finding.path}:{finding.line}" if finding.line else finding.path
+        conf = _effective_confidence(finding)
         suggestion_html = (
             f'<div class="hint">{esc(finding.suggestion)}</div>' if finding.suggestion else ""
         )
         finding_rows.append(
             "<tr>"
             f'<td><span class="badge {esc(finding.severity.value)}">{esc(finding.severity.value.upper())}</span></td>'
-            f"<td><code>{esc(finding.rule_id)}</code></td>"
+            f'<td><code>{esc(finding.rule_id)}</code><div class="hint">{esc(conf)}</div></td>'
             f"<td><code>{esc(loc)}</code></td>"
             f"<td>{esc(finding.message)}{suggestion_html}</td>"
             "</tr>"
@@ -414,7 +455,11 @@ def format_html(report: Report, *, fail_on: str = "error") -> str:
         "<table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Details</th></tr></thead>"
         f"<tbody>{''.join(finding_rows)}</tbody></table>"
         if finding_rows
-        else '<p class="clean">No static issues detected.</p>'
+        else (
+            '<p class="hint">No SKILL.md skills, MCP tools, or MCP configs were found, so nothing was checked.</p>'
+            if report.is_empty_scan
+            else '<p class="clean">No static issues detected.</p>'
+        )
     )
 
     budget = report.token_budget or {}
@@ -422,6 +467,11 @@ def format_html(report: Report, *, fail_on: str = "error") -> str:
     context_kpi = (
         f'<div class="kpi"><div class="label">Context Tokens</div><div class="val">~{total_tok:,}</div></div>'
         if total_tok > 0
+        else ""
+    )
+    configs_kpi = (
+        f'<div class="kpi"><div class="label">MCP Configs</div><div class="val">{report.configs_scanned}</div></div>'
+        if report.configs_scanned > 0
         else ""
     )
     top_heaviest = budget.get("top_heaviest") or []
@@ -460,6 +510,7 @@ def format_html(report: Report, *, fail_on: str = "error") -> str:
     <div class="grid">
       <div class="kpi"><div class="label">Skills Scanned</div><div class="val">{len(report.skills)}</div></div>
       <div class="kpi"><div class="label">MCP Tools Scanned</div><div class="val">{len(report.tools)}</div></div>
+      {configs_kpi}
       <div class="kpi"><div class="label">Errors</div><div class="val">{report.error_count}</div></div>
       <div class="kpi"><div class="label">Warnings</div><div class="val">{report.warning_count}</div></div>
       <div class="kpi"><div class="label">Collisions</div><div class="val">{len(report.collisions)}</div></div>
@@ -507,10 +558,19 @@ def format_eval_terminal(report: EvalReport, *, color: bool = True) -> str:
             f"Steps: {report.total_steps}  Tokens: {report.total_tokens}  "
             f"Cost: ${report.total_cost_usd:.6f}"
         ),
-        "",
-        f"{'CASE':<{case_col}} {'STATUS':<8} {'CLS':<4} {'SKILL':<20} {'TOOLS':<28} {'COST':>10}",
-        f"{'-' * case_col} {'-' * 8} {'-' * 4} {'-' * 20} {'-' * 28} {'-' * 10}",
     ]
+    if report.runs > 1:
+        lines.append(
+            f"Reliability ({report.runs} runs/case): "
+            f"pass@k: {report.pass_at_k:.2f}  pass^k: {report.pass_all_k:.2f}"
+        )
+    lines.extend(
+        [
+            "",
+            f"{'CASE':<{case_col}} {'STATUS':<8} {'CLS':<4} {'SKILL':<20} {'TOOLS':<28} {'COST':>10}",
+            f"{'-' * case_col} {'-' * 8} {'-' * 4} {'-' * 20} {'-' * 28} {'-' * 10}",
+        ]
+    )
     for r in report.results:
         badge = _paint("PASS", _GREEN, color) if r.passed else _paint("FAIL", _RED, color)
         pad_badge = f"{badge}    "
@@ -548,10 +608,22 @@ def format_eval_pr_comment(report: EvalReport) -> str:
         f"| Total Steps | {report.total_steps} |",
         f"| Total Tokens | {report.total_tokens} |",
         f"| Total Cost | ${report.total_cost_usd:.6f} |",
-        "",
-        "| Case | Result | Skill | Tools | Failures |",
-        "| --- | --- | --- | --- | --- |",
     ]
+    if report.runs > 1:
+        lines.extend(
+            [
+                f"| Runs / Case | {report.runs} |",
+                f"| pass@k | {report.pass_at_k:.2f} |",
+                f"| pass^k | {report.pass_all_k:.2f} |",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "| Case | Result | Skill | Tools | Failures |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+    )
     for r in report.results:
         res = "PASS" if r.passed else "FAIL"
         skill = r.trace.selected_skill or "—"
@@ -639,6 +711,12 @@ def format_eval_html(report: EvalReport) -> str:
     esc = html.escape
     status_label = "FAIL" if report.failed_cases > 0 else "PASS"
     status_cls = "fail" if report.failed_cases > 0 else "pass"
+    reliability_kpis = ""
+    if report.runs > 1:
+        reliability_kpis = (
+            f'<div class="kpi"><div class="label">pass@{report.runs}</div><div class="val">{report.pass_at_k:.2f}</div></div>'
+            f'<div class="kpi"><div class="label">pass^{report.runs}</div><div class="val">{report.pass_all_k:.2f}</div></div>'
+        )
     rows = []
     for r in report.results:
         badge_cls = "pass" if r.passed else "fail"
@@ -672,6 +750,7 @@ def format_eval_html(report: EvalReport) -> str:
       <div class="kpi"><div class="label">Tool Accuracy</div><div class="val">{report.tool_accuracy:.2f}</div></div>
       <div class="kpi"><div class="label">False Pos Rate</div><div class="val">{report.false_positive_rate:.2f}</div></div>
       <div class="kpi"><div class="label">Total Cost</div><div class="val">${report.total_cost_usd:.5f}</div></div>
+      {reliability_kpis}
     </div>
   </div>
   <div class="card">
@@ -704,6 +783,12 @@ def _format_cost_delta(deltas: dict[str, Any]) -> str:
     return f"${cost['baseline']:.6f} -> ${cost['candidate']:.6f} ({cost['delta']:+.6f}{pct_str})"
 
 
+def _format_finding_loc(item: dict[str, Any]) -> str:
+    path = str(item.get("path") or "")
+    line = item.get("line")
+    return f"{path}:{line}" if line else path
+
+
 def format_diff_terminal(report: DiffReport, *, color: bool = True) -> str:
     verdict_badge = (
         _paint("REGRESSION", f"{_BOLD}{_RED}", color)
@@ -713,14 +798,14 @@ def format_diff_terminal(report: DiffReport, *, color: bool = True) -> str:
     lines = [
         f"{_paint('mcp-skill-gate', _BOLD, color)} Regression Diff ({report.kind})  [{verdict_badge}]",
         f"Baseline: {report.baseline_label}  ->  Candidate: {report.candidate_label}",
-        (
+    ]
+    if report.kind == "eval":
+        lines.append(
             f"New failures: {len(report.new_failures)}  |  "
             f"New passes: {len(report.new_passes)}  |  "
             f"Routing changes: {len(report.routing_changes)}  |  "
             f"Arg mutations: {len(report.arg_mutations)}"
-        ),
-    ]
-    if report.kind == "eval":
+        )
         steps = report.deltas.get("steps", {})
         tokens = report.deltas.get("tokens", {})
         lines.append(
@@ -729,15 +814,51 @@ def format_diff_terminal(report: DiffReport, *, color: bool = True) -> str:
         )
         lines.append(f"Cost:  {_format_cost_delta(report.deltas)}")
     else:
+        lines.append(
+            f"New regressions: {len(report.new_failures)}  |  "
+            f"Fixed findings: {len(report.new_passes)}"
+        )
         for key in ("errors", "warnings", "collisions"):
             d = report.deltas.get(key, {})
-            lines.append(f"{key.title()}: {d.get('baseline', 0)} -> {d.get('candidate', 0)} ({d.get('delta', 0):+d})")
+            lines.append(
+                f"{key.title()}: {d.get('baseline', 0)} -> {d.get('candidate', 0)} ({d.get('delta', 0):+d})"
+            )
+        cat_tok = report.deltas.get("catalog_tokens")
+        if isinstance(cat_tok, dict):
+            lines.append(
+                f"Catalog Tokens: ~{cat_tok.get('baseline', 0):,} -> "
+                f"~{cat_tok.get('candidate', 0):,} ({cat_tok.get('delta', 0):+,d})"
+            )
 
     if report.reasons:
         lines.append("")
         lines.append(_paint("Gate Verdict Reasons:", _BOLD, color))
         for reason in report.reasons:
             lines.append(_paint(f"  - {reason}", _RED, color))
+    if report.kind == "lint":
+        new_details = report.deltas.get("new_findings") or []
+        if new_details:
+            lines.append("")
+            lines.append(_paint("New Lint Findings:", _BOLD, color))
+            for item in new_details[:20]:
+                sev = str(item.get("severity") or "").upper().ljust(7)
+                rid = str(item.get("rule_id") or "")
+                loc = _format_finding_loc(item)
+                msg = str(item.get("message") or "")
+                lines.append(f"  + {sev} {rid}  {loc} - {msg}")
+            if len(new_details) > 20:
+                lines.append(f"  ... {len(new_details) - 20} more new finding(s) omitted")
+        fixed_details = report.deltas.get("fixed_findings") or []
+        if fixed_details:
+            lines.append("")
+            lines.append(_paint("Fixed Lint Findings:", _BOLD, color))
+            for item in fixed_details[:10]:
+                sev = str(item.get("severity") or "").upper().ljust(7)
+                rid = str(item.get("rule_id") or "")
+                loc = _format_finding_loc(item)
+                lines.append(f"  - {sev} {rid}  {loc}")
+            if len(fixed_details) > 10:
+                lines.append(f"  ... {len(fixed_details) - 10} more fixed finding(s) omitted")
     if report.routing_changes:
         lines.append("")
         lines.append(_paint("Routing Changes:", _BOLD, color))
@@ -763,10 +884,6 @@ def format_diff_pr_comment(report: DiffReport) -> str:
         "",
         "| Signal | Count |",
         "| --- | ---: |",
-        f"| New Failures | {len(report.new_failures)} |",
-        f"| New Passes | {len(report.new_passes)} |",
-        f"| Routing Changes | {len(report.routing_changes)} |",
-        f"| Argument Mutations | {len(report.arg_mutations)} |",
     ]
     if report.kind == "eval":
         cost = report.deltas.get("cost_usd", {})
@@ -774,15 +891,52 @@ def format_diff_pr_comment(report: DiffReport) -> str:
         pct_str = f" ({pct:+.1f}%)" if pct is not None else ""
         lines.extend(
             [
+                f"| New Failures | {len(report.new_failures)} |",
+                f"| New Passes | {len(report.new_passes)} |",
+                f"| Routing Changes | {len(report.routing_changes)} |",
+                f"| Argument Mutations | {len(report.arg_mutations)} |",
                 f"| Cost Delta | ${cost.get('delta', 0):+.6f}{pct_str} |",
                 f"| Step Delta | {report.deltas.get('steps', {}).get('delta', 0):+d} |",
                 f"| Token Delta | {report.deltas.get('tokens', {}).get('delta', 0):+d} |",
             ]
         )
+    else:
+        lines.extend(
+            [
+                f"| New Regressions | {len(report.new_failures)} |",
+                f"| Fixed Findings | {len(report.new_passes)} |",
+                f"| Error Delta | {report.deltas.get('errors', {}).get('delta', 0):+d} |",
+                f"| Warning Delta | {report.deltas.get('warnings', {}).get('delta', 0):+d} |",
+                f"| Collision Delta | {report.deltas.get('collisions', {}).get('delta', 0):+d} |",
+            ]
+        )
+        cat_tok = report.deltas.get("catalog_tokens")
+        if isinstance(cat_tok, dict):
+            lines.append(f"| Catalog Token Delta | {cat_tok.get('delta', 0):+,d} |")
     if report.reasons:
         lines.extend(["", "### Verdict Reasons", ""])
         for reason in report.reasons:
             lines.append(f"- {reason}")
+    if report.kind == "lint":
+        new_details = report.deltas.get("new_findings") or []
+        if new_details:
+            lines.extend(
+                [
+                    "",
+                    "### New Lint Findings",
+                    "",
+                    "| Severity | Rule | Location | Message |",
+                    "| --- | --- | --- | --- |",
+                ]
+            )
+            for item in new_details[:20]:
+                sev = str(item.get("severity") or "").upper()
+                rid = str(item.get("rule_id") or "")
+                loc = _format_finding_loc(item)
+                msg = _escape_md_cell(str(item.get("message") or ""))
+                lines.append(f"| `{sev}` | `{rid}` | `{loc}` | {msg} |")
+            if len(new_details) > 20:
+                lines.append(f"| ... | | | {len(new_details) - 20} more finding(s) omitted |")
     if report.routing_changes:
         lines.extend(["", "### Routing Changes", "", "| Case | Field | Baseline | Candidate |", "| --- | --- | --- | --- |"])
         for rc in report.routing_changes:
@@ -863,24 +1017,71 @@ def format_diff_sarif(report: DiffReport) -> str:
 def format_diff_html(report: DiffReport) -> str:
     esc = html.escape
     status_cls = "fail" if report.verdict == "REGRESSION" else "pass"
-    max_bar = max(1, len(report.new_failures), len(report.new_passes), len(report.routing_changes), len(report.arg_mutations))
     reasons_html = (
         "<ul>" + "".join(f"<li>{esc(r)}</li>" for r in report.reasons) + "</ul>"
         if report.reasons
         else '<p class="clean">No regressions detected.</p>'
     )
-    routing_rows = "".join(
-        f"<tr><td><code>{esc(rc.case_id)}</code></td><td><code>{esc(rc.field)}</code></td>"
-        f"<td><code>{esc(str(rc.baseline))}</code></td><td><code>{esc(str(rc.candidate))}</code></td></tr>"
-        for rc in report.routing_changes
-    )
-    routing_card = (
-        '<div class="card"><h2>Routing Changes</h2>'
-        "<table><thead><tr><th>Case</th><th>Field</th><th>Baseline</th><th>Candidate</th></tr></thead>"
-        f"<tbody>{routing_rows}</tbody></table></div>"
-        if routing_rows
-        else ""
-    )
+    extra_cards = ""
+    if report.kind == "lint":
+        err_d = int(report.deltas.get("errors", {}).get("delta", 0))
+        warn_d = int(report.deltas.get("warnings", {}).get("delta", 0))
+        max_bar = max(1, len(report.new_failures), len(report.new_passes), abs(err_d), abs(warn_d))
+        kpis = (
+            f'<div class="kpi"><div class="label">New Regressions</div><div class="val">{len(report.new_failures)}</div></div>'
+            f'<div class="kpi"><div class="label">Fixed Findings</div><div class="val">{len(report.new_passes)}</div></div>'
+            f'<div class="kpi"><div class="label">Error Delta</div><div class="val">{err_d:+d}</div></div>'
+            f'<div class="kpi"><div class="label">Warning Delta</div><div class="val">{warn_d:+d}</div></div>'
+        )
+        cat_tok = report.deltas.get("catalog_tokens")
+        if isinstance(cat_tok, dict):
+            kpis += f'<div class="kpi"><div class="label">Token Delta</div><div class="val">{cat_tok.get("delta", 0):+,d}</div></div>'
+        bars = (
+            _svg_bar_row("New Regressions", str(len(report.new_failures)), len(report.new_failures) / max_bar, "var(--fail)")
+            + _svg_bar_row("Fixed Findings", str(len(report.new_passes)), len(report.new_passes) / max_bar, "var(--pass)")
+            + _svg_bar_row("Error Delta", f"{err_d:+d}", abs(err_d) / max_bar, "var(--warn)")
+            + _svg_bar_row("Warning Delta", f"{warn_d:+d}", abs(warn_d) / max_bar, "var(--accent)")
+        )
+        new_details = report.deltas.get("new_findings") or []
+        if new_details:
+            new_rows = "".join(
+                f'<tr><td><span class="badge {esc(str(it.get("severity") or "info"))}">'
+                f'{esc(str(it.get("severity") or "").upper())}</span></td>'
+                f'<td><code>{esc(str(it.get("rule_id") or ""))}</code></td>'
+                f'<td><code>{esc(_format_finding_loc(it))}</code></td>'
+                f'<td>{esc(str(it.get("message") or ""))}</td></tr>'
+                for it in new_details[:25]
+            )
+            extra_cards = (
+                '<div class="card"><h2>New Lint Findings</h2>'
+                "<table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Message</th></tr></thead>"
+                f"<tbody>{new_rows}</tbody></table></div>"
+            )
+    else:
+        max_bar = max(1, len(report.new_failures), len(report.new_passes), len(report.routing_changes), len(report.arg_mutations))
+        kpis = (
+            f'<div class="kpi"><div class="label">New Failures</div><div class="val">{len(report.new_failures)}</div></div>'
+            f'<div class="kpi"><div class="label">New Passes</div><div class="val">{len(report.new_passes)}</div></div>'
+            f'<div class="kpi"><div class="label">Routing Changes</div><div class="val">{len(report.routing_changes)}</div></div>'
+            f'<div class="kpi"><div class="label">Arg Mutations</div><div class="val">{len(report.arg_mutations)}</div></div>'
+        )
+        bars = (
+            _svg_bar_row("New Failures", str(len(report.new_failures)), len(report.new_failures) / max_bar, "var(--fail)")
+            + _svg_bar_row("New Passes", str(len(report.new_passes)), len(report.new_passes) / max_bar, "var(--pass)")
+            + _svg_bar_row("Routing Drift", str(len(report.routing_changes)), len(report.routing_changes) / max_bar, "var(--warn)")
+            + _svg_bar_row("Arg Mutations", str(len(report.arg_mutations)), len(report.arg_mutations) / max_bar, "var(--accent)")
+        )
+        routing_rows = "".join(
+            f"<tr><td><code>{esc(rc.case_id)}</code></td><td><code>{esc(rc.field)}</code></td>"
+            f"<td><code>{esc(str(rc.baseline))}</code></td><td><code>{esc(str(rc.candidate))}</code></td></tr>"
+            for rc in report.routing_changes
+        )
+        if routing_rows:
+            extra_cards = (
+                '<div class="card"><h2>Routing Changes</h2>'
+                "<table><thead><tr><th>Case</th><th>Field</th><th>Baseline</th><th>Candidate</th></tr></thead>"
+                f"<tbody>{routing_rows}</tbody></table></div>"
+            )
     body = f"""
   <div class="card">
     <header>
@@ -891,20 +1092,14 @@ def format_diff_html(report: DiffReport) -> str:
       <span class="status {status_cls}">{esc(report.verdict)}</span>
     </header>
     <div class="grid">
-      <div class="kpi"><div class="label">New Failures</div><div class="val">{len(report.new_failures)}</div></div>
-      <div class="kpi"><div class="label">New Passes</div><div class="val">{len(report.new_passes)}</div></div>
-      <div class="kpi"><div class="label">Routing Changes</div><div class="val">{len(report.routing_changes)}</div></div>
-      <div class="kpi"><div class="label">Arg Mutations</div><div class="val">{len(report.arg_mutations)}</div></div>
+      {kpis}
     </div>
   </div>
   <div class="card">
     <h2>Diff Signals</h2>
-    {_svg_bar_row("New Failures", str(len(report.new_failures)), len(report.new_failures) / max_bar, "var(--fail)")}
-    {_svg_bar_row("New Passes", str(len(report.new_passes)), len(report.new_passes) / max_bar, "var(--pass)")}
-    {_svg_bar_row("Routing Drift", str(len(report.routing_changes)), len(report.routing_changes) / max_bar, "var(--warn)")}
-    {_svg_bar_row("Arg Mutations", str(len(report.arg_mutations)), len(report.arg_mutations) / max_bar, "var(--accent)")}
+    {bars}
   </div>
   <div class="card"><h2>Verdict Details</h2>{reasons_html}</div>
-  {routing_card}
+  {extra_cards}
 """
     return _html_shell("mcp-skill-gate Regression Diff", body)

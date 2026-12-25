@@ -280,14 +280,35 @@ def _finding_key(item: dict[str, Any]) -> str:
     return base
 
 
+def _compact_finding_detail(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "severity": str(item.get("severity") or ""),
+        "rule_id": str(item.get("rule_id") or ""),
+        "path": str(item.get("path") or ""),
+        "line": item.get("line"),
+        "target": item.get("target"),
+        "message": str(item.get("message") or ""),
+    }
+
+
+def _summary_catalog_tokens(summary: dict[str, Any], payload: dict[str, Any]) -> int | None:
+    if "estimated_catalog_tokens" in summary and summary["estimated_catalog_tokens"] is not None:
+        return int(summary["estimated_catalog_tokens"])
+    tb = payload.get("token_budget")
+    if isinstance(tb, dict) and tb.get("total_catalog_tokens") is not None:
+        return int(tb["total_catalog_tokens"])
+    return None
+
+
 def diff_lint_reports(
     baseline: dict[str, Any],
     candidate: dict[str, Any],
     *,
     baseline_label: str = "baseline",
     candidate_label: str = "candidate",
+    fail_on: str = "error",
 ) -> DiffReport:
-    """Compare two Layer 0 lint report dicts and detect new errors/collisions."""
+    """Compare two Layer 0 lint report dicts and detect new errors/warnings/collisions."""
     base_findings = {
         _finding_key(f): f for f in baseline.get("findings", []) if isinstance(f, dict)
     }
@@ -297,11 +318,15 @@ def diff_lint_reports(
 
     new_keys = sorted(set(cand_findings) - set(base_findings))
     fixed_keys = sorted(set(base_findings) - set(cand_findings))
-    new_errors = [k for k in new_keys if cand_findings[k].get("severity") == "error"]
+    mode = fail_on.strip().lower()
+    failing_sevs = {"error", "warning"} if mode == "warning" else {"error"}
+    new_regressions = [
+        k for k in new_keys if str(cand_findings[k].get("severity") or "").lower() in failing_sevs
+    ]
 
     b_sum = baseline.get("summary", {})
     c_sum = candidate.get("summary", {})
-    deltas = {
+    deltas: dict[str, Any] = {
         "errors": {
             "baseline": int(b_sum.get("errors", 0)),
             "candidate": int(c_sum.get("errors", 0)),
@@ -317,11 +342,25 @@ def diff_lint_reports(
             "candidate": int(c_sum.get("collisions", 0)),
             "delta": int(c_sum.get("collisions", 0)) - int(b_sum.get("collisions", 0)),
         },
+        "new_findings": [_compact_finding_detail(cand_findings[k]) for k in new_keys],
+        "fixed_findings": [_compact_finding_detail(base_findings[k]) for k in fixed_keys],
     }
 
+    b_tok = _summary_catalog_tokens(b_sum, baseline)
+    c_tok = _summary_catalog_tokens(c_sum, candidate)
+    if b_tok is not None or c_tok is not None:
+        b_val = b_tok or 0
+        c_val = c_tok or 0
+        deltas["catalog_tokens"] = {
+            "baseline": b_val,
+            "candidate": c_val,
+            "delta": c_val - b_val,
+        }
+
     reasons: list[str] = []
-    if new_errors:
-        reasons.append(f"{len(new_errors)} newly introduced lint error(s)")
+    if new_regressions:
+        label = "error/warning(s)" if mode == "warning" else "error(s)"
+        reasons.append(f"{len(new_regressions)} newly introduced lint {label}")
 
     verdict = "REGRESSION" if reasons else "PASS"
     return DiffReport(
@@ -330,7 +369,7 @@ def diff_lint_reports(
         candidate_label=candidate_label,
         verdict=verdict,
         reasons=reasons,
-        new_failures=new_errors,
+        new_failures=new_regressions,
         new_passes=fixed_keys,
         deltas=deltas,
     )
@@ -343,6 +382,7 @@ def diff_reports(
     baseline_label: str = "baseline",
     candidate_label: str = "candidate",
     max_cost_delta_pct: float | None = None,
+    fail_on: str = "error",
 ) -> DiffReport:
     """Auto-detect eval vs lint report JSON and compute regression diff."""
     b_kind = _detect_report_kind(baseline)
@@ -364,6 +404,7 @@ def diff_reports(
         candidate,
         baseline_label=baseline_label,
         candidate_label=candidate_label,
+        fail_on=fail_on,
     )
 
 
@@ -372,6 +413,7 @@ def diff_report_files(
     candidate_path: str | Path,
     *,
     max_cost_delta_pct: float | None = None,
+    fail_on: str = "error",
 ) -> DiffReport:
     """Load two JSON report files from disk and compute their regression diff."""
     b_path = Path(baseline_path)
@@ -396,4 +438,5 @@ def diff_report_files(
         baseline_label=b_path.name,
         candidate_label=c_path.name,
         max_cost_delta_pct=max_cost_delta_pct,
+        fail_on=fail_on,
     )

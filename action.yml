@@ -28,7 +28,7 @@ inputs:
     required: false
     default: ""
   mode:
-    description: "Cassette mode for eval: record, replay, or strict."
+    description: "Cassette mode for eval: record, update, replay, or strict."
     required: false
     default: "replay"
   format:
@@ -43,6 +43,34 @@ inputs:
     description: "Severity threshold for lint: error, warning, or none."
     required: false
     default: "error"
+  category:
+    description: "Optional lint category filter (skill, mcp, conflict, security, budget)."
+    required: false
+    default: ""
+  min-severity:
+    description: "Optional minimum severity to display for lint (error, warning, info)."
+    required: false
+    default: ""
+  fail-on-empty:
+    description: "Set to 'true' to fail lint when no skills, tools, or configs are found."
+    required: false
+    default: "false"
+  min-confidence:
+    description: "Minimum confidence tier to display for lint: high, medium, or heuristic."
+    required: false
+    default: ""
+  fail-on-confidence:
+    description: "Minimum confidence tier that can fail lint CI: high, medium, or heuristic."
+    required: false
+    default: ""
+  max-catalog-tokens:
+    description: "Fail lint with ERROR when estimated total catalog tokens exceed this budget."
+    required: false
+    default: ""
+  html:
+    description: "Optional file path to also write a standalone HTML report."
+    required: false
+    default: ""
   max-cost-delta-pct:
     description: "Maximum allowed candidate cost increase (%) for diff command."
     required: false
@@ -63,6 +91,18 @@ inputs:
     description: "Optional model name when provider is openai or anthropic."
     required: false
     default: ""
+  two-stage:
+    description: "Set to 'true' for two-stage skill body loading in live eval."
+    required: false
+    default: "false"
+  tag:
+    description: "Optional eval case tag filter."
+    required: false
+    default: ""
+  runs:
+    description: "Number of runs per eval case for pass@k / pass^k reliability."
+    required: false
+    default: "1"
   step-summary:
     description: "Append a summary to GITHUB_STEP_SUMMARY when running in GitHub Actions."
     required: false
@@ -108,11 +148,21 @@ runs:
         INPUT_FORMAT: ${{ inputs.format }}
         INPUT_OUTPUT: ${{ inputs.output }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_CATEGORY: ${{ inputs.category }}
+        INPUT_MIN_SEVERITY: ${{ inputs.min-severity }}
+        INPUT_FAIL_ON_EMPTY: ${{ inputs.fail-on-empty }}
+        INPUT_MIN_CONFIDENCE: ${{ inputs.min-confidence }}
+        INPUT_FAIL_ON_CONFIDENCE: ${{ inputs.fail-on-confidence }}
+        INPUT_MAX_CATALOG_TOKENS: ${{ inputs.max-catalog-tokens }}
+        INPUT_HTML: ${{ inputs.html }}
         INPUT_MAX_COST_DELTA_PCT: ${{ inputs.max-cost-delta-pct }}
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_CROSS_SERVER: ${{ inputs.cross-server-collisions }}
         INPUT_PROVIDER: ${{ inputs.provider }}
         INPUT_MODEL: ${{ inputs.model }}
+        INPUT_TWO_STAGE: ${{ inputs.two-stage }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_RUNS: ${{ inputs.runs }}
         INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
       run: |
         set -euo pipefail
@@ -126,8 +176,29 @@ runs:
             if [ -n "$INPUT_BASELINE" ]; then
               ARGS+=("--baseline" "$INPUT_BASELINE")
             fi
+            if [ -n "$INPUT_CATEGORY" ]; then
+              ARGS+=("--category" "$INPUT_CATEGORY")
+            fi
+            if [ -n "$INPUT_MIN_SEVERITY" ]; then
+              ARGS+=("--min-severity" "$INPUT_MIN_SEVERITY")
+            fi
+            if [ "$INPUT_FAIL_ON_EMPTY" = "true" ]; then
+              ARGS+=("--fail-on-empty")
+            fi
+            if [ -n "$INPUT_MIN_CONFIDENCE" ]; then
+              ARGS+=("--min-confidence" "$INPUT_MIN_CONFIDENCE")
+            fi
+            if [ -n "$INPUT_FAIL_ON_CONFIDENCE" ]; then
+              ARGS+=("--fail-on-confidence" "$INPUT_FAIL_ON_CONFIDENCE")
+            fi
+            if [ -n "$INPUT_MAX_CATALOG_TOKENS" ]; then
+              ARGS+=("--max-catalog-tokens" "$INPUT_MAX_CATALOG_TOKENS")
+            fi
             if [ "$INPUT_CROSS_SERVER" = "true" ]; then
               ARGS+=("--cross-server-collisions")
+            fi
+            if [ -n "$INPUT_HTML" ]; then
+              ARGS+=("--html" "$INPUT_HTML")
             fi
             if [ -n "$INPUT_OUTPUT" ]; then
               ARGS+=("--output" "$INPUT_OUTPUT")
@@ -141,6 +212,18 @@ runs:
             if [ -n "$INPUT_CASSETTE" ]; then
               ARGS+=("--cassette" "$INPUT_CASSETTE")
             fi
+            if [ "$INPUT_TWO_STAGE" = "true" ]; then
+              ARGS+=("--two-stage")
+            fi
+            if [ -n "$INPUT_TAG" ]; then
+              ARGS+=("--tag" "$INPUT_TAG")
+            fi
+            if [ -n "$INPUT_RUNS" ] && [ "$INPUT_RUNS" != "1" ]; then
+              ARGS+=("--runs" "$INPUT_RUNS")
+            fi
+            if [ -n "$INPUT_HTML" ]; then
+              ARGS+=("--html" "$INPUT_HTML")
+            fi
             if [ -n "$INPUT_OUTPUT" ]; then
               ARGS+=("--output" "$INPUT_OUTPUT")
             fi
@@ -149,6 +232,9 @@ runs:
             ARGS=("diff" "$INPUT_BASELINE" "$INPUT_CANDIDATE" "--format" "$INPUT_FORMAT" "--fail-on-regression" "--no-color")
             if [ -n "$INPUT_MAX_COST_DELTA_PCT" ]; then
               ARGS+=("--max-cost-delta-pct" "$INPUT_MAX_COST_DELTA_PCT")
+            fi
+            if [ -n "$INPUT_HTML" ]; then
+              ARGS+=("--html" "$INPUT_HTML")
             fi
             if [ -n "$INPUT_OUTPUT" ]; then
               ARGS+=("--output" "$INPUT_OUTPUT")
@@ -164,7 +250,14 @@ runs:
         esac
 
         CAPTURED_OUT="$(mktemp)"
-        trap 'rm -f "$CAPTURED_OUT"' EXIT
+        CAPTURED_MD="$(mktemp)"
+        trap 'rm -f "$CAPTURED_OUT" "$CAPTURED_MD"' EXIT
+
+        USE_SIDE_MD=0
+        if [ -n "$INPUT_OUTPUT" ] && [ "$INPUT_FORMAT" != "pr-comment" ] && [ "$INPUT_COMMAND" != "demo" ]; then
+          ARGS+=("--markdown" "$CAPTURED_MD")
+          USE_SIDE_MD=1
+        fi
 
         set +e
         if [ -n "$INPUT_OUTPUT" ]; then
@@ -176,6 +269,14 @@ runs:
         fi
         set -e
 
+        if [ -n "$INPUT_OUTPUT" ]; then
+          if [ "$INPUT_FORMAT" = "pr-comment" ] && [ -s "$INPUT_OUTPUT" ]; then
+            cat "$INPUT_OUTPUT"
+          elif [ "$USE_SIDE_MD" = "1" ] && [ -s "$CAPTURED_MD" ]; then
+            cat "$CAPTURED_MD"
+          fi
+        fi
+
         if [ -n "${GITHUB_OUTPUT:-}" ]; then
           {
             echo "exit-code=${EXIT_CODE}"
@@ -185,11 +286,20 @@ runs:
 
         if [ "$INPUT_STEP_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
           if [ -n "$INPUT_OUTPUT" ] && [ -f "$INPUT_OUTPUT" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
-            cat "$INPUT_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
+            {
+              cat "$INPUT_OUTPUT"
+              echo ""
+              echo "- Report path: \`${INPUT_OUTPUT}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
           elif [ -z "$INPUT_OUTPUT" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
             cat "$CAPTURED_OUT" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$USE_SIDE_MD" = "1" ] && [ -s "$CAPTURED_MD" ]; then
+            {
+              cat "$CAPTURED_MD"
+              echo ""
+              echo "- Report path: \`${INPUT_OUTPUT}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
           else
             {
               echo "### mcp-skill-gate (\`${INPUT_COMMAND}\`)"

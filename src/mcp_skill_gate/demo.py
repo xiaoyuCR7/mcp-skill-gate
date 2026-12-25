@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from mcp_skill_gate.config import GateConfig
 from mcp_skill_gate.diff import DiffReport, diff_report_files
 from mcp_skill_gate.evaluator import EvalReport, evaluate_suite
 from mcp_skill_gate.models import Report
@@ -56,7 +57,7 @@ def get_demo_eval_suite_dir() -> Path:
 
 def run_demo() -> Report:
     """Execute the built-in Layer 0 static audit demo."""
-    return run_layer0_audit(get_demo_fixtures_dir())
+    return run_layer0_audit(get_demo_fixtures_dir(), config=GateConfig())
 
 
 def run_full_demo() -> DemoBundle:

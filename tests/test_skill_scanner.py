@@ -75,10 +75,11 @@ def test_scan_oversized_and_broken_link_and_duplicate_name(tmp_path: Path) -> No
 
 
 def test_clean_skill_passes_with_zero_findings(tmp_path: Path) -> None:
-    ref_dir = tmp_path / "references"
-    ref_dir.mkdir()
+    skill_dir = tmp_path / "clean-csv-parser"
+    ref_dir = skill_dir / "references"
+    ref_dir.mkdir(parents=True)
     (ref_dir / "guide.md").write_text("# Guide\n", encoding="utf-8")
-    (tmp_path / "SKILL.md").write_text(
+    (skill_dir / "SKILL.md").write_text(
         "---\nname: clean-csv-parser\n"
         "description: Parse delimited CSV files into validated JSON rows. "
         "Do not use for Excel workbooks or PDFs.\n---\n"
@@ -86,6 +87,6 @@ def test_clean_skill_passes_with_zero_findings(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    skills, findings = scan_skills(tmp_path)
+    skills, findings = scan_skills(skill_dir)
     assert len(skills) == 1
     assert findings == []

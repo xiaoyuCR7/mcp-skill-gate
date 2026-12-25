@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+ARG_MATCHER_OPS = frozenset({"eq", "contains", "regex", "in", "exists", "subset"})
 
 
 class SpecValidationError(ValueError):
@@ -87,6 +90,40 @@ def _expect_str_list(value: Any, field_name: str, case_id: str) -> list[str]:
     return [item.strip() for item in value if item.strip()]
 
 
+def _validate_arg_matcher(case_id: str, tool_name: str, key: str, value: Any) -> None:
+    if not isinstance(value, dict) or not value:
+        return
+    if not set(value).issubset(ARG_MATCHER_OPS):
+        return
+    if "regex" in value:
+        pattern = value["regex"]
+        if not isinstance(pattern, str):
+            raise SpecValidationError(
+                f"Case '{case_id}': arg_checks.{tool_name}.{key}.regex must be a string."
+            )
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise SpecValidationError(
+                f"Case '{case_id}': invalid regex in arg_checks.{tool_name}.{key}: {exc}"
+            ) from exc
+    if "in" in value and not isinstance(value["in"], list):
+        raise SpecValidationError(
+            f"Case '{case_id}': arg_checks.{tool_name}.{key}.in must be a list."
+        )
+    if "exists" in value and not isinstance(value["exists"], bool):
+        raise SpecValidationError(
+            f"Case '{case_id}': arg_checks.{tool_name}.{key}.exists must be a boolean."
+        )
+    if "subset" in value:
+        if not isinstance(value["subset"], dict):
+            raise SpecValidationError(
+                f"Case '{case_id}': arg_checks.{tool_name}.{key}.subset must be a mapping."
+            )
+        for sub_key, sub_val in value["subset"].items():
+            _validate_arg_matcher(case_id, tool_name, f"{key}.{sub_key}", sub_val)
+
+
 def _validate_case(raw: Any, index: int) -> EvalCase:
     if not isinstance(raw, dict):
         raise SpecValidationError(f"Case at index {index} must be a mapping.")
@@ -126,6 +163,8 @@ def _validate_case(raw: Any, index: int) -> EvalCase:
                 raise SpecValidationError(
                     f"Case '{case_id}': 'arg_checks' entries must map tool names to mappings."
                 )
+            for arg_key, arg_val in checks.items():
+                _validate_arg_matcher(case_id, tool_name, str(arg_key), arg_val)
             arg_checks[tool_name] = dict(checks)
 
     negative = raw.get("negative", False)
@@ -221,3 +260,31 @@ def load_eval_suite(path: str | Path) -> EvalSuite:
     except yaml.YAMLError as exc:
         raise SpecValidationError(f"Invalid YAML in {suite_path}: {exc}") from exc
     return parse_eval_suite(data, source_path=suite_path.as_posix())
+
+
+STARTER_EVAL_SUITE_TEMPLATE = """# Starter evaluation suite for mcp-skill-gate
+# Docs: https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/docs/EVAL.md
+version: "1"
+name: my-agent-suite
+# Uncomment and point these at your project's skills directory and/or MCP server/manifest.
+# skills_dir: ./skills
+# tools_file: ./tools.json
+
+cases:
+  - id: happy-path-lookup
+    prompt: "Look up invoice INV-1042"
+    expected_skill: null
+    expected_tools: []
+    # arg_checks:
+    #   lookup_invoice:
+    #     invoice_id:
+    #       regex: "^INV-\\\\d+$"
+    tags: [smoke]
+    max_steps: 4
+
+  - id: distractor-small-talk
+    prompt: "What is the weather in Tokyo right now?"
+    negative: true
+    forbidden_tools: []
+    tags: [negative]
+"""

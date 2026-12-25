@@ -1,0 +1,357 @@
+"""Inline suppression comment parser for SKILL.md, Python, and TS/JS files."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from mcp_skill_gate.models import Finding
+
+_TS_JS_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"})
+_MD_SUFFIXES = frozenset({".md", ".markdown"})
+
+_RULE_LIST_SPLIT_RE = re.compile(r"[\s,]+")
+
+# Markdown HTML comment directives
+_MD_COMMENT_RE = re.compile(r"<!--\s*(.*?)\s*-->")
+_MD_ONLY_COMMENT_RE = re.compile(r"^\s*<!--\s*(.*?)\s*-->\s*$")
+
+# Python comment directives (line comment portion)
+_PY_DIRECTIVE_RE = re.compile(
+    r"#\s*(mcp-skill-gate(?:-disable-next-line|-disable|-enable|-ignore|\s*:\s*ignore)(?:.*))$"
+)
+
+# TS/JS comment directives
+_JS_LINE_DIRECTIVE_RE = re.compile(
+    r"//\s*(mcp-skill-gate(?:-disable-next-line|-disable|-enable|-ignore|\s*:\s*ignore)(?:.*))$"
+)
+_JS_BLOCK_COMMENT_RE = re.compile(r"/\*\s*(.*?)\s*\*/")
+
+# Generic directive body parser (after stripping comment delimiters)
+_IGNORE_BRACKET_RE = re.compile(
+    r"^mcp-skill-gate\s*:\s*ignore(?:\s*\[\s*([^\]]*)\s*\])?",
+    re.IGNORECASE,
+)
+_IGNORE_COLON_RE = re.compile(
+    r"^mcp-skill-gate-ignore(?:\s*:\s*([A-Za-z0-9_*,\s-]+))?",
+    re.IGNORECASE,
+)
+_DISABLE_NEXT_RE = re.compile(
+    r"^mcp-skill-gate-disable-next-line(?:\s+([A-Za-z0-9_*,\s-]+))?",
+    re.IGNORECASE,
+)
+_DISABLE_RE = re.compile(
+    r"^mcp-skill-gate-disable(?:\s+([A-Za-z0-9_*,\s-]+))?\s*$",
+    re.IGNORECASE,
+)
+_ENABLE_RE = re.compile(
+    r"^mcp-skill-gate-enable(?:\s+([A-Za-z0-9_*,\s-]+))?\s*$",
+    re.IGNORECASE,
+)
+_FRONTMATTER_DELIM_RE = re.compile(r"^---[ \t]*$")
+
+
+def _parse_rules(raw: str | None) -> frozenset[str]:
+    if raw is None:
+        return frozenset({"*"})
+    tokens = [t.strip().upper() for t in _RULE_LIST_SPLIT_RE.split(raw.strip()) if t.strip()]
+    if not tokens or "*" in tokens:
+        return frozenset({"*"})
+    return frozenset(tokens)
+
+
+def _parse_directive(text: str) -> tuple[str, frozenset[str]] | None:
+    s = text.strip()
+    if not s.lower().startswith("mcp-skill-gate"):
+        return None
+    m = _IGNORE_BRACKET_RE.match(s)
+    if m:
+        return "ignore", _parse_rules(m.group(1))
+    m = _IGNORE_COLON_RE.match(s)
+    if m:
+        return "ignore", _parse_rules(m.group(1))
+    m = _DISABLE_NEXT_RE.match(s)
+    if m:
+        return "disable-next-line", _parse_rules(m.group(1))
+    m = _DISABLE_RE.match(s)
+    if m:
+        return "disable", _parse_rules(m.group(1))
+    m = _ENABLE_RE.match(s)
+    if m:
+        return "enable", _parse_rules(m.group(1))
+    return None
+
+
+@dataclass(slots=True)
+class _FileDirectives:
+    suffix: str
+    lines: list[str] = field(default_factory=list)
+    line_ignores: dict[int, set[str]] = field(default_factory=dict)
+    # List of (start_line, end_line_inclusive, rules_set)
+    ranges: list[tuple[int, int, frozenset[str]]] = field(default_factory=list)
+    # Unclosed disables cover the whole file including file-level findings
+    file_rules: set[str] = field(default_factory=set)
+    # Closed disable placed immediately after frontmatter covers line 1 / line None only
+    frontmatter_rules: set[str] = field(default_factory=set)
+
+    def _matches_set(self, rules: set[str] | frozenset[str], rule_id: str) -> bool:
+        return "*" in rules or rule_id in rules
+
+    def _line_matches(self, line_no: int, rule_id: str) -> bool:
+        direct = self.line_ignores.get(line_no)
+        if direct and self._matches_set(direct, rule_id):
+            return True
+        for start_l, end_l, rules in self.ranges:
+            if start_l <= line_no <= end_l and self._matches_set(rules, rule_id):
+                return True
+        return False
+
+    def is_ignored(self, rule_id: str, line: int | None) -> bool:
+        rid = rule_id.upper()
+        if self._matches_set(self.file_rules, rid):
+            return True
+        if (line is None or line == 1) and self._matches_set(self.frontmatter_rules, rid):
+            return True
+        if line is None:
+            return False
+        if self._line_matches(line, rid):
+            return True
+        # For Python, walk upward across contiguous decorator lines and comments above them
+        if self.suffix == ".py" and 1 <= line <= len(self.lines):
+            idx = line - 1  # 0-based index of target line
+            scan = idx - 1
+            while scan >= 0:
+                stripped = self.lines[scan].strip()
+                if not stripped:
+                    break
+                if stripped.startswith("@"):
+                    if self._line_matches(scan + 1, rid):
+                        return True
+                    scan -= 1
+                    continue
+                if stripped.startswith("#"):
+                    direct = self.line_ignores.get(scan + 1)
+                    if direct and self._matches_set(direct, rid):
+                        return True
+                    scan -= 1
+                    continue
+                found_dec = _find_enclosing_decorator_start(self.lines, scan)
+                if found_dec is not None:
+                    for dec_idx in range(found_dec, scan + 1):
+                        if self._line_matches(dec_idx + 1, rid):
+                            return True
+                    scan = found_dec - 1
+                    continue
+                break
+        return False
+
+
+def _find_enclosing_decorator_start(lines: list[str], idx: int) -> int | None:
+    """If lines[idx] is inside a multi-line decorator call, return the `@` line's 0-based index."""
+    # Walk backward looking for an `@` line whose paren balance covers idx.
+    for start in range(idx - 1, max(-1, idx - 40), -1):
+        stripped = lines[start].strip()
+        if not stripped.startswith("@"):
+            if stripped.startswith(("def ", "async def ", "class ")):
+                return None
+            continue
+        depth = 0
+        for pos in range(start, idx + 1):
+            text = lines[pos]
+            in_str: str | None = None
+            i = 0
+            while i < len(text):
+                ch = text[i]
+                if in_str:
+                    if ch == "\\" and i + 1 < len(text):
+                        i += 2
+                        continue
+                    if ch == in_str:
+                        in_str = None
+                else:
+                    if ch == "#":
+                        break
+                    if ch in ("'", '"'):
+                        in_str = ch
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                i += 1
+        if depth >= 0 and "(" in lines[start]:
+            # Check that paren didn't already close strictly before idx
+            before_depth = 0
+            closed_before = False
+            saw_open = False
+            for pos in range(start, idx):
+                text = lines[pos]
+                in_str = None
+                i = 0
+                while i < len(text):
+                    ch = text[i]
+                    if in_str:
+                        if ch == "\\" and i + 1 < len(text):
+                            i += 2
+                            continue
+                        if ch == in_str:
+                            in_str = None
+                    else:
+                        if ch == "#":
+                            break
+                        if ch in ("'", '"'):
+                            in_str = ch
+                        elif ch == "(":
+                            saw_open = True
+                            before_depth += 1
+                        elif ch == ")":
+                            before_depth -= 1
+                            if saw_open and before_depth == 0:
+                                closed_before = True
+                    i += 1
+            if saw_open and not closed_before:
+                return start
+        return None
+    return None
+
+
+def _next_non_empty_line(lines: list[str], start_line_1based: int) -> int | None:
+    for idx in range(start_line_1based, len(lines)):
+        if lines[idx].strip():
+            return idx + 1
+    return None
+
+
+def _parse_file_directives(path: Path) -> _FileDirectives:
+    suffix = path.suffix.lower()
+    if suffix not in _MD_SUFFIXES and suffix != ".py" and suffix not in _TS_JS_SUFFIXES:
+        return _FileDirectives(suffix=suffix)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return _FileDirectives(suffix=suffix)
+
+    lines = raw.replace("\r\n", "\n").splitlines()
+    parsed = _FileDirectives(suffix=suffix, lines=lines)
+    # Track open disable blocks: list of (start_line, rules_set)
+    open_disables: list[tuple[int, frozenset[str]]] = []
+
+    # Track whether we are right after YAML frontmatter in markdown
+    frontmatter_end_line = 0
+    if suffix in _MD_SUFFIXES and lines and _FRONTMATTER_DELIM_RE.match(lines[0]):
+        for idx in range(1, len(lines)):
+            if _FRONTMATTER_DELIM_RE.match(lines[idx]):
+                frontmatter_end_line = idx + 1
+                break
+
+    def _apply_directive(
+        line_no: int,
+        kind: str,
+        rules: frozenset[str],
+        *,
+        comment_only: bool,
+    ) -> None:
+        if kind == "ignore":
+            parsed.line_ignores.setdefault(line_no, set()).update(rules)
+            if comment_only:
+                nxt = _next_non_empty_line(lines, line_no)
+                if nxt is not None:
+                    parsed.line_ignores.setdefault(nxt, set()).update(rules)
+        elif kind == "disable-next-line":
+            nxt = _next_non_empty_line(lines, line_no)
+            if nxt is not None:
+                parsed.line_ignores.setdefault(nxt, set()).update(rules)
+        elif kind == "disable":
+            open_disables.append((line_no, rules))
+        elif kind == "enable":
+            remaining: list[tuple[int, frozenset[str]]] = []
+            for start_l, active_rules in open_disables:
+                if "*" in rules or rules == active_rules:
+                    parsed.ranges.append((start_l, line_no, active_rules))
+                elif "*" in active_rules:
+                    # Enabling specific rule out of wildcard stays simplified: close if exact match
+                    remaining.append((start_l, active_rules))
+                else:
+                    leftover = active_rules - rules
+                    if leftover != active_rules:
+                        parsed.ranges.append((start_l, line_no, active_rules & rules))
+                    if leftover:
+                        remaining.append((start_l, leftover))
+            open_disables[:] = remaining
+
+    for idx, line in enumerate(lines):
+        line_no = idx + 1
+        if suffix in _MD_SUFFIXES:
+            only_m = _MD_ONLY_COMMENT_RE.match(line)
+            if only_m:
+                directive = _parse_directive(only_m.group(1))
+                if directive:
+                    _apply_directive(line_no, directive[0], directive[1], comment_only=True)
+                    continue
+            for m in _MD_COMMENT_RE.finditer(line):
+                directive = _parse_directive(m.group(1))
+                if directive:
+                    _apply_directive(line_no, directive[0], directive[1], comment_only=False)
+        elif suffix == ".py":
+            m = _PY_DIRECTIVE_RE.search(line)
+            if m:
+                directive = _parse_directive(m.group(1))
+                if directive:
+                    comment_only = line.lstrip().startswith("#")
+                    _apply_directive(line_no, directive[0], directive[1], comment_only=comment_only)
+        elif suffix in _TS_JS_SUFFIXES:
+            m = _JS_LINE_DIRECTIVE_RE.search(line)
+            if m:
+                directive = _parse_directive(m.group(1))
+                if directive:
+                    comment_only = line.lstrip().startswith("//")
+                    _apply_directive(line_no, directive[0], directive[1], comment_only=comment_only)
+                    continue
+            stripped = line.strip()
+            for bm in _JS_BLOCK_COMMENT_RE.finditer(line):
+                directive = _parse_directive(bm.group(1))
+                if directive:
+                    comment_only = stripped == bm.group(0)
+                    _apply_directive(line_no, directive[0], directive[1], comment_only=comment_only)
+
+    total_lines = len(lines)
+    for start_l, active_rules in open_disables:
+        parsed.ranges.append((start_l, total_lines, active_rules))
+        if suffix in _MD_SUFFIXES:
+            # Unclosed disable in Markdown covers file-level/frontmatter findings too
+            parsed.file_rules.update(active_rules)
+
+    # Also treat a disable placed immediately after frontmatter as covering frontmatter (line 1)
+    if suffix in _MD_SUFFIXES and frontmatter_end_line > 0:
+        first_body_line = _next_non_empty_line(lines, frontmatter_end_line)
+        if first_body_line is not None:
+            for start_l, _end_l, active_rules in parsed.ranges:
+                if start_l == first_body_line:
+                    parsed.frontmatter_rules.update(active_rules)
+
+    return parsed
+
+
+class InlineIgnoreResolver:
+    """Lazily parses and caches inline ignore comments for files with findings."""
+
+    def __init__(self, path_resolver: Callable[[str], Path | None]) -> None:
+        self._path_resolver = path_resolver
+        self._cache: dict[Path, _FileDirectives] = {}
+
+    def is_ignored(self, finding: Finding) -> bool:
+        resolved = self._path_resolver(finding.path)
+        if resolved is None:
+            return False
+        try:
+            key = resolved.resolve()
+        except OSError:
+            return False
+        if not key.is_file():
+            return False
+        directives = self._cache.get(key)
+        if directives is None:
+            directives = _parse_file_directives(key)
+            self._cache[key] = directives
+        return directives.is_ignored(finding.rule_id, finding.line)

@@ -10,7 +10,7 @@ from urllib.parse import unquote
 
 import yaml
 
-from mcp_skill_gate.config import path_is_ignored
+from mcp_skill_gate.config import path_is_ignored, resolve_server_scope
 from mcp_skill_gate.models import Finding, Severity, SkillSpec
 
 IGNORED_DIRS = {
@@ -27,6 +27,7 @@ IGNORED_DIRS = {
     ".pytest_cache",
     ".ruff_cache",
 }
+TEST_FIXTURE_DIRS = frozenset({"tests", "test", "__tests__", "snapshots", "__snapshots__"})
 MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
 VALID_NAME_RE = re.compile(r"^[a-z0-9]+(?:[-_][a-z0-9]+)*$")
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -85,15 +86,91 @@ BOUNDARY_CUES = (
 )
 
 
-def _iter_skill_files(root: Path) -> list[Path]:
+def _iter_skill_files(root: Path, *, follow_skill_symlinks: bool = False) -> list[Path]:
     if root.is_file():
         return [root] if root.name.lower() == "skill.md" else []
     files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
-        for fname in sorted(filenames):
-            if fname.lower() == "skill.md":
-                files.append(Path(dirpath) / fname)
+    seen_real_files: set[Path] = set()
+    visited_dirs: set[Path] = set()
+
+    def _walk_dir(start_dir: Path) -> None:
+        for dirpath, dirnames, filenames in os.walk(start_dir, followlinks=False):
+            dp = Path(dirpath)
+            try:
+                dp_real = dp.resolve()
+            except OSError:
+                continue
+            if dp_real in visited_dirs:
+                dirnames[:] = []
+                continue
+            visited_dirs.add(dp_real)
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in IGNORED_DIRS and d not in TEST_FIXTURE_DIRS
+            )
+            for fname in sorted(filenames):
+                if fname.lower() == "skill.md":
+                    candidate = dp / fname
+                    try:
+                        real_file = candidate.resolve()
+                    except OSError:
+                        real_file = candidate
+                    if real_file not in seen_real_files:
+                        seen_real_files.add(real_file)
+                        files.append(candidate)
+
+    _walk_dir(root)
+
+    if follow_skill_symlinks and root.is_dir():
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.is_symlink() or not entry.is_dir():
+                continue
+            if entry.name in IGNORED_DIRS or entry.name in TEST_FIXTURE_DIRS:
+                continue
+            try:
+                target_real = entry.resolve()
+            except OSError:
+                continue
+            if target_real in visited_dirs:
+                continue
+            # Also skip symlink pointing back to root or an ancestor of root
+            try:
+                root_real = root.resolve()
+            except OSError:
+                root_real = root
+            if target_real == root_real or target_real in root_real.parents:
+                continue
+            # Preserve entry path prefix for readable relative paths while scanning real dir
+            for fname in ("SKILL.md", "skill.md"):
+                cand = entry / fname
+                if cand.is_file():
+                    try:
+                        real_file = cand.resolve()
+                    except OSError:
+                        real_file = cand
+                    if real_file not in seen_real_files:
+                        seen_real_files.add(real_file)
+                        files.append(cand)
+                    break
+            else:
+                try:
+                    sub_entries = sorted(entry.iterdir(), key=lambda p: p.name)
+                except OSError:
+                    sub_entries = []
+                for sub in sub_entries:
+                    if sub.is_file() and sub.name.lower() == "skill.md":
+                        try:
+                            real_file = sub.resolve()
+                        except OSError:
+                            real_file = sub
+                        if real_file not in seen_real_files:
+                            seen_real_files.add(real_file)
+                            files.append(sub)
+            visited_dirs.add(target_real)
+
     return files
 
 
@@ -130,10 +207,17 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str | None
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 
 
-def _extract_relative_links(body: str) -> list[str]:
-    links: list[str] = []
+def _body_start_line(text: str) -> int:
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return 1
+    return text[: match.end()].count("\n") + 1
+
+
+def _extract_relative_links_with_lines(body: str) -> list[tuple[str, int]]:
+    links: list[tuple[str, int]] = []
     fence_marker: str | None = None
-    for line in body.splitlines():
+    for line_no, line in enumerate(body.splitlines(), start=1):
         stripped = line.strip()
         if stripped.startswith(("```", "~~~")):
             marker = stripped[:3]
@@ -182,24 +266,31 @@ def _extract_relative_links(body: str) -> list[str]:
                 or "}" in target_no_anchor
             ):
                 continue
-            links.append(target_no_anchor)
+            links.append((target_no_anchor, line_no))
     return links
+
+
+def _extract_relative_links(body: str) -> list[str]:
+    return [link for link, _ in _extract_relative_links_with_lines(body)]
 
 
 def scan_skills(
     target: Path,
     *,
     ignore_paths: list[str] | None = None,
+    follow_skill_symlinks: bool = False,
+    cross_server: bool = False,
 ) -> tuple[list[SkillSpec], list[Finding]]:
     """Scan a file or directory for SKILL.md files and return specs + findings."""
     skills: list[SkillSpec] = []
     findings: list[Finding] = []
-    seen_names: dict[str, str] = {}
+    seen_names: dict[tuple[str, str], str] = {}
 
-    for skill_path in _iter_skill_files(target):
+    for skill_path in _iter_skill_files(target, follow_skill_symlinks=follow_skill_symlinks):
         rel_path = _display_path(skill_path, target)
         if path_is_ignored(rel_path, ignore_paths):
             continue
+        skill_scope = resolve_server_scope(rel_path, target, kind="skill")
         if skill_path.name != "SKILL.md":
             findings.append(
                 Finding(
@@ -350,13 +441,12 @@ def scan_skills(
                         target=name,
                     )
                 )
-            parent_dir = skill_path.parent.name
+            parent_dir = skill_path.resolve().parent.name
             if (
                 skill_path.name.lower() == "skill.md"
                 and parent_dir
                 and parent_dir not in {".", ""}
                 and parent_dir != name
-                and skill_path.parent != target
             ):
                 findings.append(
                     Finding(
@@ -373,7 +463,8 @@ def scan_skills(
                         suggestion=f"Rename directory to `{name}` or set `name: {parent_dir}`.",
                     )
                 )
-            if name in seen_names:
+            dup_key = ("." if cross_server else skill_scope, name)
+            if dup_key in seen_names:
                 findings.append(
                     Finding(
                         rule_id="SKILL_DUPLICATE_NAME",
@@ -381,7 +472,7 @@ def scan_skills(
                         category="skill",
                         message=(
                             f"Duplicate skill name `{name}` "
-                            f"(already declared in {seen_names[name]})."
+                            f"(already declared in {seen_names[dup_key]})."
                         ),
                         path=rel_path,
                         line=1,
@@ -390,7 +481,7 @@ def scan_skills(
                     )
                 )
             else:
-                seen_names[name] = rel_path
+                seen_names[dup_key] = rel_path
 
         if "description" not in frontmatter or raw_desc is None:
             findings.append(
@@ -549,8 +640,10 @@ def scan_skills(
                 )
             )
 
-        links = _extract_relative_links(body)
-        for link in links:
+        body_start = _body_start_line(text)
+        links_with_lines = _extract_relative_links_with_lines(body)
+        links = [link for link, _ in links_with_lines]
+        for link, rel_line in links_with_lines:
             resolved = (skill_path.parent / unquote(link)).resolve()
             if not resolved.exists():
                 findings.append(
@@ -560,6 +653,7 @@ def scan_skills(
                         category="skill",
                         message=f"Broken relative link `{link}` (target does not exist).",
                         path=rel_path,
+                        line=body_start + rel_line - 1,
                         target=name or None,
                         suggestion="Fix the relative path or commit the referenced asset.",
                         metadata={"detail_key": link},
@@ -576,6 +670,8 @@ def scan_skills(
                 line_count=line_count,
                 char_count=char_count,
                 relative_links=links,
+                body_start_line=body_start,
+                scope=skill_scope,
             )
         )
 

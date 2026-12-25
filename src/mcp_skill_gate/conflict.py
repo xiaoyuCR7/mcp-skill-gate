@@ -173,6 +173,101 @@ def _scopes_compatible(
     return scope_a == scope_b or scope_a == "." or scope_b == "."
 
 
+_CRUD_VERB_FAMILIES: dict[str, str] = {
+    **{
+        v: "read"
+        for v in (
+            "get", "list", "read", "fetch", "find", "search", "query",
+            "show", "describe", "inspect", "view", "check", "count", "head", "stat",
+        )
+    },
+    **{
+        v: "create"
+        for v in (
+            "create", "add", "insert", "new", "post", "register",
+            "open", "start", "init", "mkdir", "make", "generate",
+        )
+    },
+    **{
+        v: "update"
+        for v in (
+            "update", "edit", "modify", "patch", "set", "put",
+            "rename", "move", "append", "replace", "upsert", "save", "write",
+        )
+    },
+    **{
+        v: "delete"
+        for v in (
+            "delete", "remove", "drop", "destroy", "purge", "wipe",
+            "clear", "close", "cancel", "archive", "revoke", "stop", "kill", "unlink",
+        )
+    },
+}
+
+
+_OPPOSING_VERB_PAIRS: tuple[frozenset[str], ...] = tuple(
+    frozenset(pair)
+    for pair in (
+        ("approve", "reject"),
+        ("accept", "decline"),
+        ("accept", "reject"),
+        ("allow", "deny"),
+        ("allow", "block"),
+        ("grant", "revoke"),
+        ("lock", "unlock"),
+        ("open", "close"),
+        ("connect", "disconnect"),
+        ("subscribe", "unsubscribe"),
+        ("publish", "unpublish"),
+        ("show", "hide"),
+        ("pause", "resume"),
+        ("archive", "unarchive"),
+        ("archive", "restore"),
+        ("install", "uninstall"),
+        ("import", "export"),
+        ("encrypt", "decrypt"),
+        ("encode", "decode"),
+        ("like", "unlike"),
+        ("follow", "unfollow"),
+        ("pin", "unpin"),
+        ("mute", "unmute"),
+        ("enable", "disable"),
+        ("activate", "deactivate"),
+        ("mount", "unmount"),
+        ("login", "logout"),
+        ("attach", "detach"),
+        ("bind", "unbind"),
+        ("push", "pull"),
+        ("upload", "download"),
+        ("compress", "decompress"),
+    )
+)
+
+
+def _leading_verb(name: str) -> str | None:
+    spaced = CAMEL_SPLIT_RE.sub(r"\1 \2", name)
+    parts = [p for p in TOKEN_SPLIT_RE.split(spaced.lower()) if p]
+    return parts[0] if parts else None
+
+
+def _leading_crud_family(name: str) -> str | None:
+    verb = _leading_verb(name)
+    return _CRUD_VERB_FAMILIES.get(verb) if verb else None
+
+
+def _are_opposing_tool_verbs(name_a: str, name_b: str) -> bool:
+    verb_a = _leading_verb(name_a)
+    verb_b = _leading_verb(name_b)
+    if not verb_a or not verb_b or verb_a == verb_b:
+        return False
+    fam_a = _CRUD_VERB_FAMILIES.get(verb_a)
+    fam_b = _CRUD_VERB_FAMILIES.get(verb_b)
+    if fam_a is not None and fam_b is not None and fam_a != fam_b:
+        return True
+    pair = frozenset((verb_a, verb_b))
+    return pair in _OPPOSING_VERB_PAIRS
+
+
 def detect_collisions(
     skills: list[SkillSpec],
     tools: list[ToolSpec],
@@ -193,18 +288,21 @@ def detect_collisions(
     packages or example scripts) are not compared against each other. Pass
     `cross_server=True` to opt into monorepo-wide cross-server collision checks.
     """
-    entries: list[tuple[str, str, str, str, list[str]]] = []
+    entries: list[tuple[str, str, str, str, list[str], set[str]]] = []
     for skill in skills:
         tokens = tokenize(f"{skill.name} {skill.description}")
-        entries.append(("skill", skill.name, skill.path, ".", tokens))
+        desc_tokens = set(tokenize(skill.description))
+        entries.append(("skill", skill.name, skill.path, skill.scope or ".", tokens, desc_tokens))
     for tool in tools:
         tokens = tokenize(f"{tool.name} {tool.description}")
-        entries.append(("tool", tool.name, tool.path, tool.scope or ".", tokens))
+        desc_tokens = set(tokenize(tool.description))
+        entries.append(("tool", tool.name, tool.path, tool.scope or ".", tokens, desc_tokens))
 
     if len(entries) < 2:
         return [], []
 
     token_sets = [set(entry[4]) for entry in entries]
+    desc_token_sets = [entry[5] for entry in entries]
     tfidf_vecs = _compute_tfidf_vectors([entry[4] for entry in entries])
     norms = [math.sqrt(sum(v * v for v in vec.values())) for vec in tfidf_vecs]
 
@@ -221,10 +319,10 @@ def detect_collisions(
             continue
         for pos_a in range(len(postings)):
             i = postings[pos_a]
-            kind_a, name_a, path_a, scope_a, _ = entries[i]
+            kind_a, name_a, path_a, scope_a, _, _ = entries[i]
             for pos_b in range(pos_a + 1, len(postings)):
                 j = postings[pos_b]
-                kind_b, name_b, path_b, scope_b, _ = entries[j]
+                kind_b, name_b, path_b, scope_b, _, _ = entries[j]
                 if kind_a == kind_b and name_a == name_b and path_a == path_b:
                     continue
                 if not _scopes_compatible(
@@ -240,8 +338,12 @@ def detect_collisions(
     for i, j in sorted(shared_counts):
         if shared_counts[(i, j)] < 2:
             continue
-        kind_a, name_a, path_a, _, _ = entries[i]
-        kind_b, name_b, path_b, _, _ = entries[j]
+        kind_a, name_a, path_a, _, _, _ = entries[i]
+        kind_b, name_b, path_b, _, _, _ = entries[j]
+        if kind_a == "tool" and kind_b == "tool":
+            if _are_opposing_tool_verbs(name_a, name_b):
+                if jaccard_similarity(desc_token_sets[i], desc_token_sets[j]) < 0.85:
+                    continue
         set_a = token_sets[i]
         set_b = token_sets[j]
         shared = sorted(set_a & set_b)
@@ -259,10 +361,10 @@ def detect_collisions(
             cosine = dot / (norm_a * norm_b)
 
             if jacc >= high_jaccard or cosine >= high_cosine:
-                severity = Severity.ERROR
+                severity = Severity.WARNING
                 rule_id = "COLLISION_HIGH"
             elif jacc >= moderate_jaccard or cosine >= moderate_cosine:
-                severity = Severity.WARNING
+                severity = Severity.INFO
                 rule_id = "COLLISION_MODERATE"
             else:
                 continue

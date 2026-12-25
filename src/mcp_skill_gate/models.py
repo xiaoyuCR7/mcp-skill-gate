@@ -25,6 +25,14 @@ class Severity(StrEnum):
         }[self]
 
 
+def _effective_confidence(finding: Finding) -> str:
+    if finding.confidence:
+        return finding.confidence
+    from mcp_skill_gate.rules import confidence_for_rule
+
+    return confidence_for_rule(finding.rule_id)
+
+
 @dataclass(slots=True)
 class Finding:
     """Single lint or conflict finding produced by a scanner."""
@@ -38,11 +46,13 @@ class Finding:
     target: str | None = None
     suggestion: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    confidence: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "rule_id": self.rule_id,
             "severity": self.severity.value,
+            "confidence": _effective_confidence(self),
             "category": self.category,
             "message": self.message,
             "path": self.path,
@@ -70,6 +80,8 @@ class SkillSpec:
     line_count: int = 0
     char_count: int = 0
     relative_links: list[str] = field(default_factory=list)
+    body_start_line: int = 1
+    scope: str = "."
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -157,6 +169,17 @@ class Report:
     duration_ms: float = 0.0
     suppressed_count: int = 0
     token_budget: dict[str, Any] = field(default_factory=dict)
+    configs_scanned: int = 0
+    default_fail_on_confidence: str = "heuristic"
+
+    @property
+    def is_empty_scan(self) -> bool:
+        return (
+            not self.skills
+            and not self.tools
+            and self.configs_scanned == 0
+            and not self.findings
+        )
 
     @property
     def error_count(self) -> int:
@@ -170,13 +193,21 @@ class Report:
     def info_count(self) -> int:
         return sum(1 for item in self.findings if item.severity == Severity.INFO)
 
-    def should_fail(self, fail_on: str = "error") -> bool:
+    def should_fail(self, fail_on: str = "error", *, min_confidence: str = "heuristic") -> bool:
         mode = fail_on.lower()
         if mode == "none":
             return False
+        from mcp_skill_gate.rules import CONFIDENCE_RANK
+
+        min_rank = CONFIDENCE_RANK.get(min_confidence.lower(), 1)
+        eligible = [
+            item
+            for item in self.findings
+            if CONFIDENCE_RANK.get(_effective_confidence(item), 2) >= min_rank
+        ]
         if mode == "warning":
-            return self.error_count > 0 or self.warning_count > 0
-        return self.error_count > 0
+            return any(item.severity in (Severity.ERROR, Severity.WARNING) for item in eligible)
+        return any(item.severity == Severity.ERROR for item in eligible)
 
     def summary(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -189,6 +220,8 @@ class Report:
             "collisions": len(self.collisions),
             "duration_ms": round(self.duration_ms, 2),
         }
+        if self.configs_scanned > 0:
+            payload["configs_scanned"] = self.configs_scanned
         if self.suppressed_count > 0:
             payload["suppressed"] = self.suppressed_count
         if self.token_budget:

@@ -248,7 +248,7 @@ def test_installed_audit_and_empty_home(tmp_path: Path, monkeypatch, capsys) -> 
         "---\nBody\n",
         encoding="utf-8",
     )
-    h_skill = home / ".codex" / "skills" / "pdf-editor"
+    h_skill = home / ".claude" / "skills" / "pdf-editor"
     h_skill.mkdir(parents=True)
     (h_skill / "SKILL.md").write_text(
         "---\nname: pdf-editor\n"

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
+import tomllib
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -84,6 +86,20 @@ GUARDRAIL_CUES = (
     "warning",
     "irreversible",
     "only when explicitly",
+    "确认",
+    "二次确认",
+    "用户确认",
+    "人工确认",
+    "不可逆",
+    "试运行",
+    "预演",
+    "预览",
+    "审批",
+    "批准",
+    "安全提示",
+    "危险操作",
+    "谨慎",
+    "仅在明确",
 )
 
 
@@ -101,12 +117,87 @@ def _iter_files(root: Path, suffix: str) -> list[Path]:
         return [root] if root.suffix == suffix else []
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in IGNORED_DIRS and d not in TEST_FIXTURE_DIRS
+        )
         base = Path(dirpath)
         for fname in sorted(filenames):
             if fname.endswith(suffix):
                 files.append(base / fname)
     return files
+
+
+def _strip_jsonc(raw: str) -> str:
+    """Strip // and /* */ comments and trailing commas from JSONC text."""
+    out: list[str] = []
+    n = len(raw)
+    i = 0
+    in_str = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                if raw[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    cleaned = "".join(out)
+    # Remove trailing commas before } or ] outside strings
+    res: list[str] = []
+    in_str = False
+    i = 0
+    m = len(cleaned)
+    while i < m:
+        ch = cleaned[i]
+        if in_str:
+            res.append(ch)
+            if ch == "\\" and i + 1 < m:
+                res.append(cleaned[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            res.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < m and cleaned[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+            if j < m and cleaned[j] in ("}", "]"):
+                i += 1
+                continue
+        res.append(ch)
+        i += 1
+    return "".join(res)
 
 
 def _read_text_safe(path: Path) -> tuple[str | None, str | None]:
@@ -125,20 +216,89 @@ def _read_text_safe(path: Path) -> tuple[str | None, str | None]:
         return None, f"encoding: {exc}"
 
 
-def _looks_like_tool_dict(obj: Any) -> bool:
+def _looks_like_mcp_tool_dict(obj: Any) -> bool:
     if not isinstance(obj, dict):
         return False
-    return "name" in obj and (
-        "inputSchema" in obj or "input_schema" in obj or "description" in obj
+    return "name" in obj and any(
+        k in obj
+        for k in ("inputSchema", "input_schema", "outputSchema", "output_schema", "annotations")
     )
 
 
-def _extract_json_tools(data: Any) -> list[dict[str, Any]]:
+_looks_like_tool_dict = _looks_like_mcp_tool_dict
+
+
+def _extract_json_tools(data: Any, filename: str = "") -> list[dict[str, Any]]:
+    fname_lower = filename.lower()
+    is_tool_filename = "tool" in fname_lower or "mcp" in fname_lower
     if isinstance(data, dict) and isinstance(data.get("tools"), list):
-        return [item for item in data["tools"] if isinstance(item, dict)]
-    if isinstance(data, list) and data and all(_looks_like_tool_dict(item) for item in data):
-        return data
+        items = [item for item in data["tools"] if isinstance(item, dict)]
+        if not items:
+            return []
+        if is_tool_filename or any(_looks_like_mcp_tool_dict(item) for item in items):
+            return items
+        return []
+    if isinstance(data, list) and data:
+        if all(_looks_like_mcp_tool_dict(item) for item in data) or (
+            is_tool_filename and all(isinstance(item, dict) and "name" in item for item in data)
+        ):
+            return data
     return []
+
+
+def _eval_str_expr(expr: ast.expr | None, str_consts: dict[str, str]) -> str | None:
+    """Resolve simple string literals, module-level constants, concatenation, and str.join."""
+    if expr is None:
+        return None
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.Name):
+        return str_consts.get(expr.id)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left = _eval_str_expr(expr.left, str_consts)
+        right = _eval_str_expr(expr.right, str_consts)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "join"
+        and len(expr.args) == 1
+        and isinstance(expr.args[0], (ast.List, ast.Tuple))
+    ):
+        sep = _eval_str_expr(expr.func.value, str_consts)
+        if sep is None:
+            return None
+        parts: list[str] = []
+        for elt in expr.args[0].elts:
+            val = _eval_str_expr(elt, str_consts)
+            if val is None:
+                return None
+            parts.append(val)
+        return sep.join(parts)
+    return None
+
+
+def _collect_const_strings(tree: ast.AST) -> dict[str, str]:
+    """Collect module-level string constant assignments."""
+    consts: dict[str, str] = {}
+    for stmt in getattr(tree, "body", []):
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target = stmt.targets[0]
+            if isinstance(target, ast.Name):
+                val = _eval_str_expr(stmt.value, consts)
+                if val is not None:
+                    consts[target.id] = val
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            val = _eval_str_expr(stmt.value, consts)
+            if val is not None:
+                consts[stmt.target.id] = val
+    return consts
 
 
 def _is_mcp_tool_decorator(decorator: ast.expr) -> bool:
@@ -150,12 +310,15 @@ def _is_mcp_tool_decorator(decorator: ast.expr) -> bool:
     return False
 
 
-def _decorator_kwarg_str(decorator: ast.expr, key: str) -> str | None:
+def _decorator_kwarg_str(
+    decorator: ast.expr, key: str, str_consts: dict[str, str] | None = None
+) -> str | None:
     if not isinstance(decorator, ast.Call):
         return None
+    consts = str_consts or {}
     for kw in decorator.keywords:
-        if kw.arg == key and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-            return kw.value.value
+        if kw.arg == key:
+            return _eval_str_expr(kw.value, consts)
     return None
 
 
@@ -369,9 +532,154 @@ def _collect_const_dicts(tree: ast.AST) -> dict[str, dict[str, Any]]:
     return const_dicts
 
 
-def _python_tools_from_ast(tree: ast.AST, rel_path: str) -> list[ToolSpec]:
+_NON_MCP_TOOL_PACKAGES = frozenset({"langchain", "langchain_core", "crewai", "pydantic_ai"})
+
+
+def _is_non_mcp_framework_module(tree: ast.AST, raw_lower: str) -> bool:
+    if "mcp" in raw_lower or "fastmcp" in raw_lower:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in _NON_MCP_TOOL_PACKAGES:
+                    return True
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".", 1)[0]
+            if root in _NON_MCP_TOOL_PACKAGES:
+                return True
+    return False
+
+
+def _is_bare_tool_decorator(decorator: ast.expr) -> bool:
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    return isinstance(target, ast.Name) and target.id == "tool"
+
+
+def _extract_annotated_description(annotation: ast.expr | None) -> str | None:
+    """Extract parameter description from Annotated[T, Field(description=...)] or string meta."""
+    if annotation is None:
+        return None
+    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        try:
+            annotation = ast.parse(annotation.value, mode="eval").body
+        except SyntaxError:
+            return None
+    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+        return _extract_annotated_description(annotation.left) or _extract_annotated_description(
+            annotation.right
+        )
+    if not isinstance(annotation, ast.Subscript):
+        return None
+    outer = _outer_type_name(annotation.value)
+    if outer == "Optional":
+        return _extract_annotated_description(annotation.slice)
+    if outer != "Annotated":
+        return None
+    if not isinstance(annotation.slice, ast.Tuple) or len(annotation.slice.elts) < 2:
+        return None
+    for meta in annotation.slice.elts[1:]:
+        if isinstance(meta, ast.Constant) and isinstance(meta.value, str) and meta.value.strip():
+            return meta.value.strip()
+        if isinstance(meta, ast.Call):
+            for kw in meta.keywords:
+                if (
+                    kw.arg == "description"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                    and kw.value.value.strip()
+                ):
+                    return kw.value.value.strip()
+    return None
+
+
+def _extract_field_description(
+    expr: ast.expr | None, str_consts: dict[str, str] | None = None
+) -> str | None:
+    """Extract description keyword from a Field(description=...) call expression."""
+    if not isinstance(expr, ast.Call):
+        return None
+    consts = str_consts or {}
+    for kw in expr.keywords:
+        if kw.arg == "description":
+            val = _eval_str_expr(kw.value, consts)
+            if val is not None and val.strip():
+                return val.strip()
+    return None
+
+
+def _build_python_func_tool(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    rel_path: str,
+    *,
+    tool_name: str,
+    tool_title: str | None = None,
+    tool_version: str | None = None,
+    description: str = "",
+    tool_annotations: dict[str, Any] | None = None,
+    str_consts: dict[str, str] | None = None,
+) -> ToolSpec:
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+
+    positional = list(node.args.posonlyargs) + list(node.args.args)
+    defaults_offset = len(positional) - len(node.args.defaults)
+    param_specs: list[tuple[ast.arg, bool, ast.expr | None]] = []
+    for idx, arg in enumerate(positional):
+        if idx < defaults_offset:
+            param_specs.append((arg, True, None))
+        else:
+            param_specs.append((arg, False, node.args.defaults[idx - defaults_offset]))
+    for kw_arg, kw_default in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=False):
+        param_specs.append((kw_arg, kw_default is None, kw_default))
+
+    for arg, is_required, arg_default in param_specs:
+        if arg.arg in {"self", "cls", "ctx", "context"} or _is_context_annotation(arg.annotation):
+            continue
+        prop: dict[str, Any] = {}
+        if arg.annotation is not None:
+            prop["pythonType"] = ast.unparse(arg.annotation)
+            mapped = _annotation_to_json_type(arg.annotation)
+            if mapped is not None:
+                prop["type"] = mapped
+            param_desc = _extract_annotated_description(arg.annotation)
+            if param_desc:
+                prop["description"] = param_desc
+        if "description" not in prop and arg_default is not None:
+            default_desc = _extract_field_description(arg_default, str_consts)
+            if default_desc:
+                prop["description"] = default_desc
+        properties[arg.arg] = prop
+        if is_required:
+            required.append(arg.arg)
+
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": properties,
+        "required": required,
+    }
+    return ToolSpec(
+        name=tool_name.strip(),
+        description=description.strip(),
+        input_schema=schema,
+        path=rel_path,
+        line=node.lineno,
+        source="python",
+        annotations=dict(tool_annotations or {}),
+        title=tool_title.strip() if tool_title else None,
+        version=tool_version.strip() if tool_version else None,
+    )
+
+
+def _python_tools_from_ast(
+    tree: ast.AST, rel_path: str, *, raw_lower: str = ""
+) -> list[ToolSpec]:
     tools: list[ToolSpec] = []
     const_dicts = _collect_const_dicts(tree)
+    str_consts = _collect_const_strings(tree)
+    skip_bare_tool = _is_non_mcp_framework_module(tree, raw_lower)
+    funcs_by_name: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    seen_tool_lines: set[tuple[str, int]] = set()
 
     def _resolve_dict(expr: ast.expr | None) -> dict[str, Any] | None:
         if expr is None:
@@ -382,14 +690,20 @@ def _python_tools_from_ast(tree: ast.AST, rel_path: str) -> list[ToolSpec]:
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            funcs_by_name.setdefault(node.name, node)
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             matched_dec = next((d for d in node.decorator_list if _is_mcp_tool_decorator(d)), None)
             if matched_dec is None:
                 continue
+            if skip_bare_tool and _is_bare_tool_decorator(matched_dec):
+                continue
 
-            tool_name = _decorator_kwarg_str(matched_dec, "name") or node.name
-            tool_title = _decorator_kwarg_str(matched_dec, "title")
-            tool_version = _decorator_kwarg_str(matched_dec, "version")
-            description = _decorator_kwarg_str(matched_dec, "description") or (
+            tool_name = _decorator_kwarg_str(matched_dec, "name", str_consts) or node.name
+            tool_title = _decorator_kwarg_str(matched_dec, "title", str_consts)
+            tool_version = _decorator_kwarg_str(matched_dec, "version", str_consts)
+            description = _decorator_kwarg_str(matched_dec, "description", str_consts) or (
                 ast.get_docstring(node) or ""
             )
 
@@ -400,63 +714,61 @@ def _python_tools_from_ast(tree: ast.AST, rel_path: str) -> list[ToolSpec]:
                         tool_annotations = _extract_annotations_from_expr(kw.value)
                         break
 
-            properties: dict[str, Any] = {}
-            required: list[str] = []
-
-            positional = list(node.args.posonlyargs) + list(node.args.args)
-            defaults_offset = len(positional) - len(node.args.defaults)
-            param_specs: list[tuple[ast.arg, bool]] = [
-                (arg, idx < defaults_offset) for idx, arg in enumerate(positional)
-            ]
-            for kw_arg, kw_default in zip(
-                node.args.kwonlyargs, node.args.kw_defaults, strict=False
-            ):
-                param_specs.append((kw_arg, kw_default is None))
-
-            for arg, is_required in param_specs:
-                if arg.arg in {"self", "cls", "ctx", "context"} or _is_context_annotation(
-                    arg.annotation
-                ):
-                    continue
-                prop: dict[str, Any] = {}
-                if arg.annotation is not None:
-                    prop["pythonType"] = ast.unparse(arg.annotation)
-                    mapped = _annotation_to_json_type(arg.annotation)
-                    if mapped is not None:
-                        prop["type"] = mapped
-                properties[arg.arg] = prop
-                if is_required:
-                    required.append(arg.arg)
-
-            schema: dict[str, Any] = {
-                "type": "object",
-                "properties": properties,
-                "required": required,
-            }
-            tools.append(
-                ToolSpec(
-                    name=tool_name.strip(),
-                    description=description.strip(),
-                    input_schema=schema,
-                    path=rel_path,
-                    line=node.lineno,
-                    source="python",
-                    annotations=tool_annotations,
-                    title=tool_title.strip() if tool_title else None,
-                    version=tool_version.strip() if tool_version else None,
-                )
+            spec = _build_python_func_tool(
+                node,
+                rel_path,
+                tool_name=tool_name,
+                tool_title=tool_title,
+                tool_version=tool_version,
+                description=description,
+                tool_annotations=tool_annotations,
+                str_consts=str_consts,
             )
+            seen_tool_lines.add((spec.name, node.lineno))
+            tools.append(spec)
         elif isinstance(node, ast.Call):
-            # Support low-level official SDK types.Tool(name=..., description=..., inputSchema=...)
             func = node.func
+            # Support mcp.add_tool(fn, name=..., description=...) registrations
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "add_tool"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in funcs_by_name
+            ):
+                fn_node = funcs_by_name[node.args[0].id]
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                name_val = _eval_str_expr(kw_map.get("name"), str_consts) or fn_node.name
+                desc_val = _eval_str_expr(kw_map.get("description"), str_consts) or (
+                    ast.get_docstring(fn_node) or ""
+                )
+                title_val = _eval_str_expr(kw_map.get("title"), str_consts)
+                ann_dict = _extract_annotations_from_expr(kw_map.get("annotations"))
+                key = (name_val.strip(), fn_node.lineno)
+                if key not in seen_tool_lines:
+                    seen_tool_lines.add(key)
+                    tools.append(
+                        _build_python_func_tool(
+                            fn_node,
+                            rel_path,
+                            tool_name=name_val,
+                            tool_title=title_val,
+                            description=desc_val,
+                            tool_annotations=ann_dict,
+                            str_consts=str_consts,
+                        )
+                    )
+                continue
+
+            # Support low-level official SDK types.Tool(name=..., description=..., inputSchema=...)
             is_tool_ctor = (isinstance(func, ast.Name) and func.id == "Tool") or (
                 isinstance(func, ast.Attribute) and func.attr == "Tool"
             )
             if not is_tool_ctor:
                 continue
             kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
-            name_node = kw_map.get("name")
-            if not (isinstance(name_node, ast.Constant) and isinstance(name_node.value, str)):
+            name_val = _eval_str_expr(kw_map.get("name"), str_consts)
+            if not name_val:
                 continue
             if (
                 "description" not in kw_map
@@ -464,18 +776,8 @@ def _python_tools_from_ast(tree: ast.AST, rel_path: str) -> list[ToolSpec]:
                 and "input_schema" not in kw_map
             ):
                 continue
-            desc_node = kw_map.get("description")
-            desc_val = (
-                desc_node.value
-                if isinstance(desc_node, ast.Constant) and isinstance(desc_node.value, str)
-                else ""
-            )
-            title_node = kw_map.get("title")
-            title_val = (
-                title_node.value
-                if isinstance(title_node, ast.Constant) and isinstance(title_node.value, str)
-                else None
-            )
+            desc_val = _eval_str_expr(kw_map.get("description"), str_consts) or ""
+            title_val = _eval_str_expr(kw_map.get("title"), str_consts)
             schema_node = kw_map.get("inputSchema", kw_map.get("input_schema"))
             schema_dict = _resolve_dict(schema_node)
             ann_dict = _extract_annotations_from_expr(kw_map.get("annotations"))
@@ -488,7 +790,7 @@ def _python_tools_from_ast(tree: ast.AST, rel_path: str) -> list[ToolSpec]:
                     output_schema = _resolve_dict(out_node)
             tools.append(
                 ToolSpec(
-                    name=name_node.value.strip(),
+                    name=name_val.strip(),
                     description=desc_val.strip(),
                     input_schema=schema_dict,
                     path=rel_path,
@@ -715,16 +1017,30 @@ def _audit_single_tool(tool: ToolSpec, findings: list[Finding]) -> None:
         )
 
     desc_lower = tool.description.lower()
-    is_risky = _is_risky_tool_name(tool.name) or bool(
-        tool.annotations.get("destructiveHint") is True
-    )
+    read_only_hint = tool.annotations.get("readOnlyHint")
+    destructive_hint = tool.annotations.get("destructiveHint")
+    if destructive_hint is True:
+        is_risky = True
+    elif destructive_hint is False or read_only_hint is True:
+        is_risky = False
+    else:
+        is_risky = _is_risky_tool_name(tool.name)
     if is_risky:
         has_guardrail = any(cue in desc_lower for cue in GUARDRAIL_CUES)
         has_confirm_param = False
         if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
             prop_keys = {k.lower() for k in schema["properties"]}
             has_confirm_param = any(
-                key in prop_keys for key in ("confirm", "dry_run", "dryrun", "force_confirm")
+                key in prop_keys
+                for key in (
+                    "confirm",
+                    "confirmed",
+                    "dry_run",
+                    "dryrun",
+                    "force_confirm",
+                    "require_confirmation",
+                    "approval",
+                )
             )
         if not has_guardrail and not has_confirm_param:
             findings.append(
@@ -817,150 +1133,250 @@ def _is_pinned_package(command: str, pkg: str) -> bool:
     return bool(ver and ver.lower() not in ("latest", "next", "canary"))
 
 
-def _audit_mcp_servers_config(
-    data: dict[str, Any], rel_path: str, findings: list[Finding]
+_JSONC_CONFIG_NAMES = frozenset({".mcp.json", "mcp.json", "settings.json", "mcp_config.json"})
+
+
+def _audit_server_entry(
+    srv: str,
+    cfg: Any,
+    rel_path: str,
+    findings: list[Finding],
+    *,
+    detail_scope: str = "",
 ) -> None:
-    """Audit client MCP config files containing a top-level `mcpServers` mapping."""
-    servers = data.get("mcpServers")
-    if not isinstance(servers, dict):
+    key_prefix = f"{detail_scope}:" if detail_scope else ""
+    if not isinstance(cfg, dict):
+        findings.append(
+            Finding(
+                rule_id="MCP_CONFIG_INVALID_SERVER",
+                severity=Severity.ERROR,
+                category="mcp",
+                message=f"MCP server entry `{srv}` must be a JSON object.",
+                path=rel_path,
+                target=srv,
+                suggestion="Configure `command` (stdio) or `url` (remote HTTP).",
+                metadata={"detail_key": f"invalid:{key_prefix}{srv}"},
+            )
+        )
         return
 
-    for server_name, cfg in sorted(servers.items(), key=lambda kv: str(kv[0])):
-        srv = str(server_name)
-        if not isinstance(cfg, dict):
-            findings.append(
-                Finding(
-                    rule_id="MCP_CONFIG_INVALID_SERVER",
-                    severity=Severity.ERROR,
-                    category="mcp",
-                    message=f"MCP server entry `{srv}` must be a JSON object.",
-                    path=rel_path,
-                    target=srv,
-                    suggestion="Configure `command` (stdio) or `url` (remote HTTP).",
-                    metadata={"detail_key": f"invalid:{srv}"},
-                )
+    cmd = cfg.get("command")
+    url = cfg.get("url")
+    args = cfg.get("args")
+    env = cfg.get("env")
+    has_cmd = isinstance(cmd, str) and bool(cmd.strip())
+    has_url = isinstance(url, str) and bool(url.strip())
+    bad_args = args is not None and (
+        not isinstance(args, list) or not all(isinstance(a, str) for a in args)
+    )
+    bad_env = env is not None and (
+        not isinstance(env, dict)
+        or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
+    )
+    if (not has_cmd and not has_url) or bad_args or bad_env:
+        reasons: list[str] = []
+        if not has_cmd and not has_url:
+            reasons.append("missing non-empty `command` or `url`")
+        if bad_args:
+            reasons.append("`args` must be a list of strings")
+        if bad_env:
+            reasons.append("`env` must be a mapping of string keys to string values")
+        findings.append(
+            Finding(
+                rule_id="MCP_CONFIG_INVALID_SERVER",
+                severity=Severity.ERROR,
+                category="mcp",
+                message=f"MCP server entry `{srv}` is invalid ({'; '.join(reasons)}).",
+                path=rel_path,
+                target=srv,
+                suggestion="Fix `command`/`url`, `args`, and `env` types in MCP server config.",
+                metadata={"detail_key": f"invalid:{key_prefix}{srv}"},
             )
-            continue
-
-        cmd = cfg.get("command")
-        url = cfg.get("url")
-        args = cfg.get("args")
-        env = cfg.get("env")
-        has_cmd = isinstance(cmd, str) and bool(cmd.strip())
-        has_url = isinstance(url, str) and bool(url.strip())
-        bad_args = args is not None and (
-            not isinstance(args, list) or not all(isinstance(a, str) for a in args)
         )
-        bad_env = env is not None and (
-            not isinstance(env, dict)
-            or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
-        )
-        if (not has_cmd and not has_url) or bad_args or bad_env:
-            reasons: list[str] = []
-            if not has_cmd and not has_url:
-                reasons.append("missing non-empty `command` or `url`")
-            if bad_args:
-                reasons.append("`args` must be a list of strings")
-            if bad_env:
-                reasons.append("`env` must be a mapping of string keys to string values")
-            findings.append(
-                Finding(
-                    rule_id="MCP_CONFIG_INVALID_SERVER",
-                    severity=Severity.ERROR,
-                    category="mcp",
-                    message=f"MCP server entry `{srv}` is invalid ({'; '.join(reasons)}).",
-                    path=rel_path,
-                    target=srv,
-                    suggestion="Fix `command`/`url`, `args`, and `env` types in `mcpServers`.",
-                    metadata={"detail_key": f"invalid:{srv}"},
-                )
-            )
 
-        if isinstance(env, dict):
-            for env_key, env_val in sorted(env.items()):
-                if (
-                    isinstance(env_key, str)
-                    and isinstance(env_val, str)
-                    and _is_hardcoded_secret(env_key, env_val)
-                ):
-                    findings.append(
-                        Finding(
-                            rule_id="MCP_CONFIG_HARDCODED_SECRET",
-                            severity=Severity.ERROR,
-                            category="security",
-                            message=(
-                                f"MCP server `{srv}` appears to hardcode a plaintext secret "
-                                f"in env var `{env_key}`."
-                            ),
-                            path=rel_path,
-                            target=srv,
-                            suggestion=(
-                                f"Replace the literal value with `${{{env_key}}}` or load "
-                                "it from your secret manager."
-                            ),
-                            metadata={"detail_key": f"secret:{srv}:{env_key}"},
-                        )
-                    )
-
-        is_sse_type = str(cfg.get("type", "")).lower() == "sse"
-        is_sse_url = has_url and str(url).rstrip("/").lower().endswith("/sse")
-        if is_sse_type or is_sse_url:
-            findings.append(
-                Finding(
-                    rule_id="MCP_CONFIG_DEPRECATED_SSE_URL",
-                    severity=Severity.WARNING,
-                    category="mcp",
-                    message=(
-                        f"MCP server `{srv}` uses deprecated HTTP+SSE configuration; "
-                        "prefer Streamable HTTP."
-                    ),
-                    path=rel_path,
-                    target=srv,
-                    suggestion="Migrate endpoint configuration to Streamable HTTP (`/mcp`).",
-                    metadata={"detail_key": f"sse:{srv}"},
-                )
-            )
-
-        if has_cmd and isinstance(args, list) and all(isinstance(a, str) for a in args):
-            pkg = _extract_runner_package(str(cmd), args)
-            if pkg and not _is_pinned_package(str(cmd), pkg):
+    if isinstance(env, dict):
+        for env_key, env_val in sorted(env.items()):
+            if (
+                isinstance(env_key, str)
+                and isinstance(env_val, str)
+                and _is_hardcoded_secret(env_key, env_val)
+            ):
                 findings.append(
                     Finding(
-                        rule_id="MCP_CONFIG_UNPINNED_NPX",
-                        severity=Severity.INFO,
+                        rule_id="MCP_CONFIG_HARDCODED_SECRET",
+                        severity=Severity.ERROR,
                         category="security",
                         message=(
-                            f"MCP server `{srv}` invokes `{Path(str(cmd)).name}` with "
-                            f"unpinned package `{pkg}`."
+                            f"MCP server `{srv}` appears to hardcode a plaintext secret "
+                            f"in env var `{env_key}`."
                         ),
                         path=rel_path,
                         target=srv,
                         suggestion=(
-                            "Pin an explicit version (e.g. `@scope/pkg@1.2.3` or `pkg==1.2.3`)."
+                            f"Replace the literal value with `${{{env_key}}}` or load "
+                            "it from your secret manager."
                         ),
-                        metadata={"detail_key": f"unpinned:{srv}:{pkg}"},
+                        metadata={"detail_key": f"secret:{key_prefix}{srv}:{env_key}"},
                     )
                 )
 
+    is_sse_type = str(cfg.get("type", "")).lower() == "sse"
+    is_sse_url = has_url and str(url).rstrip("/").lower().endswith("/sse")
+    if is_sse_type or is_sse_url:
+        findings.append(
+            Finding(
+                rule_id="MCP_CONFIG_DEPRECATED_SSE_URL",
+                severity=Severity.WARNING,
+                category="mcp",
+                message=(
+                    f"MCP server `{srv}` uses deprecated HTTP+SSE configuration; "
+                    "prefer Streamable HTTP."
+                ),
+                path=rel_path,
+                target=srv,
+                suggestion="Migrate endpoint configuration to Streamable HTTP (`/mcp`).",
+                metadata={"detail_key": f"sse:{key_prefix}{srv}"},
+            )
+        )
 
-def scan_mcp_tools(
+    if has_cmd and isinstance(args, list) and all(isinstance(a, str) for a in args):
+        pkg = _extract_runner_package(str(cmd), args)
+        if pkg and not _is_pinned_package(str(cmd), pkg):
+            findings.append(
+                Finding(
+                    rule_id="MCP_CONFIG_UNPINNED_NPX",
+                    severity=Severity.INFO,
+                    category="security",
+                    message=(
+                        f"MCP server `{srv}` invokes `{Path(str(cmd)).name}` with "
+                        f"unpinned package `{pkg}`."
+                    ),
+                    path=rel_path,
+                    target=srv,
+                    suggestion=(
+                        "Pin an explicit version (e.g. `@scope/pkg@1.2.3` or `pkg==1.2.3`)."
+                    ),
+                    metadata={"detail_key": f"unpinned:{key_prefix}{srv}:{pkg}"},
+                )
+            )
+
+
+def _looks_like_server_mapping(servers: dict[str, Any]) -> bool:
+    if not servers:
+        return False
+    for val in servers.values():
+        if isinstance(val, dict) and any(k in val for k in ("command", "url", "type")):
+            return True
+    return False
+
+
+def _audit_mcp_servers_config(
+    data: dict[str, Any], rel_path: str, findings: list[Finding]
+) -> int:
+    """Audit MCP client configs (`mcpServers`, VS Code `servers`, Claude `projects.*.mcpServers`).
+
+    Returns the number of config blocks audited.
+    """
+    audited_blocks = 0
+
+    servers = data.get("mcpServers")
+    if isinstance(servers, dict):
+        audited_blocks += 1
+        for server_name, cfg in sorted(servers.items(), key=lambda kv: str(kv[0])):
+            _audit_server_entry(str(server_name), cfg, rel_path, findings)
+
+    vscode_servers = data.get("servers")
+    norm_rel = rel_path.replace("\\", "/").lower()
+    is_vscode_path = norm_rel.endswith((".vscode/mcp.json", "mcp.json", "mcp_config.json"))
+    if isinstance(vscode_servers, dict) and (
+        is_vscode_path or _looks_like_server_mapping(vscode_servers)
+    ):
+        audited_blocks += 1
+        for server_name, cfg in sorted(vscode_servers.items(), key=lambda kv: str(kv[0])):
+            _audit_server_entry(
+                str(server_name),
+                cfg,
+                rel_path,
+                findings,
+                detail_scope="servers",
+            )
+
+    projects = data.get("projects")
+    if isinstance(projects, dict):
+        for proj_path, proj_cfg in sorted(projects.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(proj_cfg, dict):
+                continue
+            proj_servers = proj_cfg.get("mcpServers")
+            if not isinstance(proj_servers, dict):
+                continue
+            audited_blocks += 1
+            proj_hash = hashlib.sha256(str(proj_path).encode("utf-8")).hexdigest()[:8]
+            for server_name, cfg in sorted(proj_servers.items(), key=lambda kv: str(kv[0])):
+                _audit_server_entry(
+                    str(server_name),
+                    cfg,
+                    rel_path,
+                    findings,
+                    detail_scope=f"proj:{proj_hash}",
+                )
+
+    return audited_blocks
+
+
+def audit_toml_mcp_config(toml_path: Path, rel_path: str) -> tuple[list[Finding], int]:
+    """Audit a Codex-style TOML MCP config file (`[mcp_servers.<name>]`)."""
+    findings: list[Finding] = []
+    try:
+        if toml_path.stat().st_size > MAX_SOURCE_BYTES:
+            return findings, 0
+        raw_bytes = toml_path.read_bytes()
+    except OSError:
+        return findings, 0
+    try:
+        data = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return findings, 0
+
+    servers = data.get("mcp_servers")
+    if not isinstance(servers, dict):
+        return findings, 0
+    for server_name, cfg in sorted(servers.items(), key=lambda kv: str(kv[0])):
+        _audit_server_entry(str(server_name), cfg, rel_path, findings)
+    return findings, 1
+
+
+def _is_jsonc_candidate(path: Path) -> bool:
+    name_lower = path.name.lower()
+    return (
+        name_lower in _JSONC_CONFIG_NAMES
+        or "mcp" in name_lower
+        or "claude" in name_lower
+    )
+
+
+def scan_mcp_tools_with_stats(
     target: Path,
     *,
     cross_server: bool = False,
     ignore_paths: list[str] | None = None,
-) -> tuple[list[ToolSpec], list[Finding]]:
-    """Scan JSON tool manifests, mcpServers configs, and Python/TS/JS MCP definitions."""
+) -> tuple[list[ToolSpec], list[Finding], int]:
+    """Scan JSON tool manifests, mcpServers configs, and Python/TS/JS MCP definitions.
+
+    Returns (tools, findings, configs_scanned).
+    """
     tools: list[ToolSpec] = []
     findings: list[Finding] = []
+    configs_scanned = 0
 
     for json_path in _iter_files(target, ".json"):
+        rel_path = _display_path(json_path, target)
+        rel_dirs = Path(rel_path).parts[:-1] if target.is_dir() else ()
         if target.is_dir() and (
-            any(part in TEST_FIXTURE_DIRS for part in json_path.parts)
+            any(part in TEST_FIXTURE_DIRS for part in rel_dirs)
             or json_path.name.startswith("test_")
             or json_path.name.endswith((".test.json", ".snapshot.json"))
         ):
             continue
-        rel_path = _display_path(json_path, target)
         if path_is_ignored(rel_path, ignore_paths):
             continue
         raw, read_err = _read_text_safe(json_path)
@@ -979,22 +1395,34 @@ def scan_mcp_tools(
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
-            if "tool" in json_path.name.lower() or "mcp" in json_path.name.lower():
-                findings.append(
-                    Finding(
-                        rule_id="MCP_INVALID_JSON",
-                        severity=Severity.ERROR,
-                        category="mcp",
-                        message="Failed to parse MCP JSON file.",
-                        path=rel_path,
+            parsed_jsonc = None
+            if _is_jsonc_candidate(json_path):
+                try:
+                    parsed_jsonc = json.loads(_strip_jsonc(raw))
+                except json.JSONDecodeError:
+                    parsed_jsonc = None
+            if parsed_jsonc is not None:
+                data = parsed_jsonc
+            else:
+                if "tool" in json_path.name.lower() or "mcp" in json_path.name.lower():
+                    findings.append(
+                        Finding(
+                            rule_id="MCP_INVALID_JSON",
+                            severity=Severity.ERROR,
+                            category="mcp",
+                            message="Failed to parse MCP JSON file.",
+                            path=rel_path,
+                        )
                     )
-                )
-            continue
+                continue
 
-        if isinstance(data, dict) and isinstance(data.get("mcpServers"), dict):
-            _audit_mcp_servers_config(data, rel_path, findings)
+        if isinstance(data, dict):
+            audited_blocks = _audit_mcp_servers_config(data, rel_path, findings)
+            if audited_blocks > 0:
+                configs_scanned += 1
 
         if json_path.name == "server.json" and isinstance(data, dict):
+            configs_scanned += 1
             srv_name = data.get("name")
             srv_ver = data.get("version")
             if not isinstance(srv_name, str) or not REVERSE_DNS_SERVER_RE.match(srv_name.strip()):
@@ -1032,7 +1460,7 @@ def scan_mcp_tools(
                     )
                 )
 
-        for raw_tool in _extract_json_tools(data):
+        for raw_tool in _extract_json_tools(data, json_path.name):
             name = raw_tool.get("name")
             title = raw_tool.get("title")
             desc = raw_tool.get("description")
@@ -1068,12 +1496,13 @@ def scan_mcp_tools(
             )
 
     for py_path in _iter_files(target, ".py"):
+        rel_path = _display_path(py_path, target)
+        rel_dirs = Path(rel_path).parts[:-1] if target.is_dir() else ()
         if target.is_dir() and (
-            any(part in TEST_FIXTURE_DIRS for part in py_path.parts)
+            any(part in TEST_FIXTURE_DIRS for part in rel_dirs)
             or py_path.name.startswith("test_")
         ):
             continue
-        rel_path = _display_path(py_path, target)
         if path_is_ignored(rel_path, ignore_paths):
             continue
         raw, read_err = _read_text_safe(py_path)
@@ -1113,7 +1542,7 @@ def scan_mcp_tools(
                 )
             )
         if "tool" in raw_lower:
-            tools.extend(_python_tools_from_ast(tree, rel_path))
+            tools.extend(_python_tools_from_ast(tree, rel_path, raw_lower=raw_lower))
 
     ts_tools, ts_findings = scan_ts_js_mcp_files(target, ignore_paths=ignore_paths)
     tools.extend(ts_tools)
@@ -1169,4 +1598,19 @@ def scan_mcp_tools(
                 )
             )
 
+    return tools, findings, configs_scanned
+
+
+def scan_mcp_tools(
+    target: Path,
+    *,
+    cross_server: bool = False,
+    ignore_paths: list[str] | None = None,
+) -> tuple[list[ToolSpec], list[Finding]]:
+    """Scan JSON tool manifests, mcpServers configs, and Python/TS/JS MCP definitions."""
+    tools, findings, _ = scan_mcp_tools_with_stats(
+        target,
+        cross_server=cross_server,
+        ignore_paths=ignore_paths,
+    )
     return tools, findings

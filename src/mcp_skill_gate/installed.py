@@ -15,7 +15,8 @@ from mcp_skill_gate.config import (
     path_is_ignored,
 )
 from mcp_skill_gate.conflict import detect_collisions
-from mcp_skill_gate.mcp_scanner import scan_mcp_tools
+from mcp_skill_gate.inline_ignore import InlineIgnoreResolver
+from mcp_skill_gate.mcp_scanner import audit_toml_mcp_config, scan_mcp_tools_with_stats
 from mcp_skill_gate.models import Finding, Report, Severity, SkillSpec, ToolSpec
 from mcp_skill_gate.security_scanner import scan_security
 from mcp_skill_gate.skill_scanner import scan_skills
@@ -26,24 +27,46 @@ _PROJECT_SKILL_DIRS = (
     ".agents/skills",
     ".codex/skills",
     ".cursor/skills",
+    ".github/skills",
+    ".gemini/skills",
 )
 _HOME_SKILL_DIRS = (
     ".claude/skills",
     ".agents/skills",
     ".codex/skills",
     ".cursor/skills",
+    ".gemini/skills",
 )
 _PROJECT_MCP_CONFIGS = (
     ".mcp.json",
     "mcp.json",
     ".cursor/mcp.json",
+    ".vscode/mcp.json",
 )
 _HOME_MCP_CONFIGS = (
     ".claude.json",
     ".cursor/mcp.json",
     ".config/Claude/claude_desktop_config.json",
     "Library/Application Support/Claude/claude_desktop_config.json",
+    "AppData/Roaming/Claude/claude_desktop_config.json",
+    ".codeium/windsurf/mcp_config.json",
+    ".gemini/settings.json",
+    ".codex/config.toml",
 )
+
+_CLIENT_SCOPE_BY_DIR = {
+    ".claude/skills": "claude",
+    ".codex/skills": "codex",
+    ".cursor/skills": "cursor",
+    ".github/skills": "github",
+    ".gemini/skills": "gemini",
+    ".agents/skills": ".",
+}
+
+
+def _client_scope_for_label(base_label: str) -> str:
+    cleaned = base_label.removeprefix("~/").removeprefix("./").rstrip("/")
+    return _CLIENT_SCOPE_BY_DIR.get(cleaned, ".")
 
 
 def _label_path(target: Path, cwd: Path, home: Path) -> str:
@@ -122,6 +145,9 @@ def run_installed_audit(
     baseline_path: str | Path | None = None,
     cross_server_collisions: bool | None = None,
     max_catalog_tokens: int | None = None,
+    min_confidence: str | None = None,
+    categories: set[str] | None = None,
+    min_severity: str | None = None,
 ) -> Report:
     """Audit all discovered local Agent Skills directories and MCP client config files."""
     start = time.perf_counter()
@@ -130,7 +156,7 @@ def run_installed_audit(
 
     active_config = config
     if active_config is None:
-        resolved_cfg = Path(config_path) if config_path else discover_config_path(active_cwd)
+        resolved_cfg = Path(config_path) if config_path else discover_config_path(active_home)
         active_config = load_config(resolved_cfg) if resolved_cfg is not None else GateConfig()
 
     use_cross_server = (
@@ -146,17 +172,31 @@ def run_installed_audit(
     skills: list[SkillSpec] = []
     tools: list[ToolSpec] = []
     raw_findings: list[Finding] = []
-    seen_skill_names: dict[str, str] = {}
+    seen_skill_names: dict[tuple[str, str], str] = {}
+    seen_real_skill_paths: set[Path] = set()
+    configs_scanned = 0
 
     for target in targets:
         base_label = _label_path(target, active_cwd, active_home)
         if target.is_dir():
-            sub_skills, sub_findings = scan_skills(target)
+            client_scope = _client_scope_for_label(base_label)
+            dedup_scope = "." if use_cross_server else client_scope
+            sub_skills, sub_findings = scan_skills(target, follow_skill_symlinks=True)
+            skipped_rel_paths: set[str] = set()
             for s in sub_skills:
-                s.path = _join_label(base_label, s.path, True)
-                if path_is_ignored(s.path, active_config.ignore_paths):
+                real_skill = (target / s.path).resolve()
+                full_label = _join_label(base_label, s.path, True)
+                if real_skill in seen_real_skill_paths:
+                    skipped_rel_paths.add(s.path)
                     continue
-                if s.name in seen_skill_names:
+                seen_real_skill_paths.add(real_skill)
+                s.path = full_label
+                s.scope = client_scope
+                if path_is_ignored(s.path, active_config.ignore_paths):
+                    skipped_rel_paths.add(s.path)
+                    continue
+                key = (dedup_scope, s.name)
+                if key in seen_skill_names:
                     raw_findings.append(
                         Finding(
                             rule_id="SKILL_DUPLICATE_NAME",
@@ -164,7 +204,7 @@ def run_installed_audit(
                             category="skill",
                             message=(
                                 f"Duplicate skill name `{s.name}` "
-                                f"(already declared in {seen_skill_names[s.name]})."
+                                f"(already declared in {seen_skill_names[key]})."
                             ),
                             path=s.path,
                             line=1,
@@ -173,16 +213,28 @@ def run_installed_audit(
                         )
                     )
                 else:
-                    seen_skill_names[s.name] = s.path
+                    seen_skill_names[key] = s.path
                 skills.append(s)
             for f in sub_findings:
-                # Per-directory duplicates are re-checked globally above.
+                # Per-directory duplicates are re-checked per client scope above.
                 if f.rule_id == "SKILL_DUPLICATE_NAME":
                     continue
-                f.path = _join_label(base_label, f.path, True)
+                if f.path in skipped_rel_paths:
+                    continue
+                joined = _join_label(base_label, f.path, True)
+                if joined in skipped_rel_paths:
+                    continue
+                f.path = joined
                 raw_findings.append(f)
+        elif target.suffix.lower() == ".toml":
+            toml_findings, toml_configs = audit_toml_mcp_config(target, base_label)
+            configs_scanned += toml_configs
+            raw_findings.extend(toml_findings)
         else:
-            sub_tools, sub_findings = scan_mcp_tools(target, cross_server=use_cross_server)
+            sub_tools, sub_findings, sub_configs = scan_mcp_tools_with_stats(
+                target, cross_server=use_cross_server
+            )
+            configs_scanned += sub_configs
             for t in sub_tools:
                 t.path = _join_label(base_label, t.path, False)
                 t.scope = base_label
@@ -209,12 +261,30 @@ def run_installed_audit(
         max_catalog_tokens=effective_max_tokens,
     )
 
+    def _resolve_installed_path(label: str) -> Path | None:
+        if label.startswith("~/"):
+            candidate = active_home / label[2:]
+            return candidate if candidate.is_file() else None
+        if label.startswith("./"):
+            candidate = active_cwd / label[2:]
+            return candidate if candidate.is_file() else None
+        candidate = active_cwd / label
+        if candidate.is_file():
+            return candidate
+        direct = Path(label)
+        return direct if direct.is_file() else None
+
+    inline_resolver = InlineIgnoreResolver(_resolve_installed_path)
     baseline_fps = load_baseline(baseline_path) if baseline_path else None
     all_findings, filtered_collisions, suppressed = apply_config_and_baseline(
         [*raw_findings, *collision_findings, *security_findings, *budget_findings],
         collisions,
         active_config,
         baseline_fps=baseline_fps,
+        min_confidence=min_confidence,
+        inline_ignores=inline_resolver,
+        categories=categories,
+        min_severity=min_severity,
     )
 
     skills.sort(key=lambda s: (s.path, s.name))
@@ -237,4 +307,6 @@ def run_installed_audit(
         duration_ms=elapsed_ms,
         suppressed_count=suppressed,
         token_budget=token_budget,
+        configs_scanned=configs_scanned,
+        default_fail_on_confidence=active_config.fail_on_confidence,
     )

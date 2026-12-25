@@ -61,8 +61,8 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 | [`SKILL_READ_ERROR`](#skill_read_error) | `WARNING` | `high` | `skill` | agentskills.io | Failed to read `SKILL.md` |
 | [`SKILL_TOO_LARGE`](#skill_too_large) | `WARNING` | `high` | `skill` | agentskills.io | `SKILL.md` exceeds size cap |
 | [`SKILL_VAGUE_DESCRIPTION`](#skill_vague_description) | `WARNING` | `heuristic` | `skill` | agentskills.io | Vague or overly short skill description |
-| [`COLLISION_HIGH`](#collision_high) | `ERROR` | `heuristic` | `conflict` | Trigger Routing | High trigger description overlap |
-| [`COLLISION_MODERATE`](#collision_moderate) | `WARNING` | `heuristic` | `conflict` | Trigger Routing | Moderate trigger description overlap |
+| [`COLLISION_HIGH`](#collision_high) | `WARNING` | `heuristic` | `conflict` | Trigger Routing | High trigger description overlap |
+| [`COLLISION_MODERATE`](#collision_moderate) | `INFO` | `heuristic` | `conflict` | Trigger Routing | Moderate trigger description overlap |
 | [`MCP_BLOATED_TOOL_SCHEMA`](#mcp_bloated_tool_schema) | `WARNING` | `medium` | `budget` | Context Budget | Single MCP tool schema exceeds token threshold |
 | [`MCP_SERVER_TOKEN_BLOAT`](#mcp_server_token_bloat) | `WARNING` | `medium` | `budget` | Context Budget | Server or catalog context token bloat |
 
@@ -101,7 +101,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `heuristic`
 - **Category:** `security`
 - **Spec / source:** MCP Security
-- **Description:** Flags instructions or tool descriptions referencing sensitive credential paths (such as `~/.ssh`, `id_rsa`, `~/.aws/credentials`, `.npmrc`, or `.env`) together with network or encoding/exfiltration actions on the same line.
+- **Description:** Flags instructions or tool descriptions (including parameter descriptions) referencing sensitive credential paths (such as `~/.ssh`, `id_rsa`, `~/.aws/credentials`, `.npmrc`, or `.env`) alongside network or encoding/exfiltration actions on the same line or nearby lines, excluding explicit defensive/prohibition statements.
 - **How to fix:** Never instruct an agent to transmit or encode local credentials.
 
 ### SEC_HIDDEN_UNICODE
@@ -119,7 +119,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `heuristic`
 - **Category:** `security`
 - **Spec / source:** MCP Security
-- **Description:** Flags hidden directive tags (such as `<IMPORTANT>` or `<SYSTEM>`), prompt override phrases, secrecy directives telling the model to hide actions from the user, pre/post-call secret access lures, and cross-tool shadowing.
+- **Description:** Flags hidden directive tags (such as `<IMPORTANT>` or `<SYSTEM>`), prompt override phrases, secrecy directives telling the model to hide actions from the user, pre/post-call secret access lures, and cross-tool shadowing across tool descriptions, titles, parameter descriptions, and `SKILL.md` descriptions or bodies (English and Chinese).
 - **How to fix:** Remove hidden instructions and restrict descriptions to factual behavior.
 
 ### SEC_UNSAFE_SHELL_PIPE
@@ -283,7 +283,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `heuristic`
 - **Category:** `mcp`
 - **Spec / source:** MCP Security
-- **Description:** Tool name or `destructiveHint: true` suggests irreversible side effects without confirmation/dry-run documentation or parameters.
+- **Description:** Tool name or `destructiveHint: true` suggests irreversible side effects without confirmation/dry-run documentation or parameters (English or Chinese). Explicit `destructiveHint: false` or `readOnlyHint: true` annotations (without a conflicting `destructiveHint: true`) suppress name-only hits.
 - **How to fix:** Document confirmation requirements and/or add `dry_run` / `confirm` parameters.
 
 ### MCP_SHORT_DESCRIPTION
@@ -499,20 +499,20 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 
 ### COLLISION_HIGH
 
-- **Default severity:** `ERROR`
-- **Confidence:** `heuristic`
-- **Category:** `conflict`
-- **Spec / source:** Trigger Routing
-- **Description:** Pairwise Jaccard or TF-IDF cosine similarity exceeds the high threshold.
-- **How to fix:** Differentiate trigger descriptions and add explicit negative boundaries.
-
-### COLLISION_MODERATE
-
 - **Default severity:** `WARNING`
 - **Confidence:** `heuristic`
 - **Category:** `conflict`
 - **Spec / source:** Trigger Routing
-- **Description:** Pairwise Jaccard or TF-IDF cosine similarity exceeds the moderate threshold.
+- **Description:** Pairwise Jaccard or TF-IDF cosine similarity exceeds the high threshold (heuristic; tool-tool pairs with opposing CRUD verbs are skipped unless descriptions are nearly identical).
+- **How to fix:** Differentiate trigger descriptions and add explicit negative boundaries.
+
+### COLLISION_MODERATE
+
+- **Default severity:** `INFO`
+- **Confidence:** `heuristic`
+- **Category:** `conflict`
+- **Spec / source:** Trigger Routing
+- **Description:** Pairwise Jaccard or TF-IDF cosine similarity exceeds the moderate threshold (heuristic; tool-tool pairs with opposing CRUD verbs are skipped unless descriptions are nearly identical).
 - **How to fix:** Clarify distinct trigger keywords and add negative scope boundaries.
 
 ## Budget Rules

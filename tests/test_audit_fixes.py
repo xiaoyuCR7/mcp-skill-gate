@@ -74,14 +74,14 @@ def _naive_detect_collisions(
             jacc = jaccard_similarity(set_a, set_b)
             cos = _cosine_similarity(vecs[i], vecs[j])
             if jacc >= high_jaccard or cos >= high_cosine:
-                sev = "error"
-            elif jacc >= moderate_jaccard or cos >= moderate_cosine:
                 sev = "warning"
+            elif jacc >= moderate_jaccard or cos >= moderate_cosine:
+                sev = "info"
             else:
                 continue
             out.append((sev, f"{ka}-{kb}", na, nb, round(jacc, 8), round(cos, 8)))
     out.sort(
-        key=lambda item: (0 if item[0] == "error" else 1, -item[5], -item[4], item[2], item[3])
+        key=lambda item: (0 if item[0] == "warning" else 1, -item[5], -item[4], item[2], item[3])
     )
     return out
 

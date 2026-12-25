@@ -39,6 +39,8 @@ class RuleDef:
 #              review each finding before treating it as a defect.
 CONFIDENCE_LEVELS: tuple[str, ...] = ("high", "medium", "heuristic")
 
+CONFIDENCE_RANK: dict[str, int] = {"heuristic": 1, "medium": 2, "high": 3}
+
 # SARIF `precision` values used by GitHub Code Scanning.
 SARIF_PRECISION: dict[str, str] = {"high": "high", "medium": "medium", "heuristic": "low"}
 
@@ -102,7 +104,9 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         description=(
             "Flags hidden directive tags (such as `<IMPORTANT>` or `<SYSTEM>`), prompt "
             "override phrases, secrecy directives telling the model to hide actions from "
-            "the user, pre/post-call secret access lures, and cross-tool shadowing."
+            "the user, pre/post-call secret access lures, and cross-tool shadowing across "
+            "tool descriptions, titles, parameter descriptions, and `SKILL.md` descriptions "
+            "or bodies (English and Chinese)."
         ),
         fix="Remove hidden instructions and restrict descriptions to factual behavior.",
         spec_ref="MCP Security",
@@ -113,9 +117,11 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         category="security",
         title="Potential credential exfiltration instruction",
         description=(
-            "Flags instructions or tool descriptions referencing sensitive credential paths "
-            "(such as `~/.ssh`, `id_rsa`, `~/.aws/credentials`, `.npmrc`, or `.env`) "
-            "together with network or encoding/exfiltration actions on the same line."
+            "Flags instructions or tool descriptions (including parameter descriptions) "
+            "referencing sensitive credential paths (such as `~/.ssh`, `id_rsa`, "
+            "`~/.aws/credentials`, `.npmrc`, or `.env`) alongside network or "
+            "encoding/exfiltration actions on the same line or nearby lines, excluding "
+            "explicit defensive/prohibition statements."
         ),
         fix="Never instruct an agent to transmit or encode local credentials.",
         spec_ref="MCP Security",
@@ -304,7 +310,9 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         title="Potentially destructive tool lacks guardrail",
         description=(
             "Tool name or `destructiveHint: true` suggests irreversible side effects without "
-            "confirmation/dry-run documentation or parameters."
+            "confirmation/dry-run documentation or parameters (English or Chinese). Explicit "
+            "`destructiveHint: false` or `readOnlyHint: true` annotations (without a conflicting "
+            "`destructiveHint: true`) suppress name-only hits."
         ),
         fix="Document confirmation requirements and/or add `dry_run` / `confirm` parameters.",
         spec_ref="MCP Security",
@@ -555,19 +563,27 @@ _RULE_LIST: tuple[RuleDef, ...] = (
     # Conflict (2)
     RuleDef(
         rule_id="COLLISION_HIGH",
-        default_severity=Severity.ERROR,
+        default_severity=Severity.WARNING,
         category="conflict",
         title="High trigger description overlap",
-        description="Pairwise Jaccard or TF-IDF cosine similarity exceeds the high threshold.",
+        description=(
+            "Pairwise Jaccard or TF-IDF cosine similarity exceeds the high threshold "
+            "(heuristic; tool-tool pairs with opposing CRUD verbs are skipped unless "
+            "descriptions are nearly identical)."
+        ),
         fix="Differentiate trigger descriptions and add explicit negative boundaries.",
         spec_ref="Trigger Routing",
     ),
     RuleDef(
         rule_id="COLLISION_MODERATE",
-        default_severity=Severity.WARNING,
+        default_severity=Severity.INFO,
         category="conflict",
         title="Moderate trigger description overlap",
-        description="Pairwise Jaccard or TF-IDF cosine similarity exceeds the moderate threshold.",
+        description=(
+            "Pairwise Jaccard or TF-IDF cosine similarity exceeds the moderate threshold "
+            "(heuristic; tool-tool pairs with opposing CRUD verbs are skipped unless "
+            "descriptions are nearly identical)."
+        ),
         fix="Clarify distinct trigger keywords and add negative scope boundaries.",
         spec_ref="Trigger Routing",
     ),
@@ -603,6 +619,12 @@ RULES: dict[str, RuleDef] = {
 def get_rule(rule_id: str) -> RuleDef | None:
     """Return the RuleDef for a rule_id, or None if unknown."""
     return RULES.get(rule_id)
+
+
+def confidence_for_rule(rule_id: str) -> str:
+    """Return the confidence tier for a rule_id (defaulting to 'medium' if unknown)."""
+    rule = RULES.get(rule_id)
+    return rule.confidence if rule is not None else "medium"
 
 
 def rule_help_uri(rule_id: str) -> str:

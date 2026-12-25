@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-CassetteMode = Literal["record", "replay", "strict"]
+CassetteMode = Literal["record", "replay", "strict", "update"]
 
 
 class CassetteError(RuntimeError):
@@ -102,10 +102,10 @@ class CassetteEntry:
 
 
 class Cassette:
-    """Append-only JSONL cassette supporting record, replay, and strict modes."""
+    """JSONL cassette supporting record, update, replay, and strict modes."""
 
     def __init__(self, path: str | Path, mode: CassetteMode = "replay") -> None:
-        if mode not in ("record", "replay", "strict"):
+        if mode not in ("record", "replay", "strict", "update"):
             raise ValueError(f"Unsupported cassette mode: {mode!r}")
         self.path = Path(path)
         self.mode: CassetteMode = mode
@@ -137,6 +137,13 @@ class Cassette:
     def entries(self) -> list[CassetteEntry]:
         return list(self._by_case_id.values())
 
+    def _rewrite(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.path.with_name(f".{self.path.name}.tmp")
+        lines = [canonical_json(e.to_dict()) + "\n" for e in self._by_case_id.values()]
+        tmp_path.write_text("".join(lines), encoding="utf-8")
+        tmp_path.replace(self.path)
+
     def record(
         self,
         case_id: str,
@@ -145,7 +152,7 @@ class Cassette:
         *,
         meta: dict[str, Any] | None = None,
     ) -> CassetteEntry:
-        """Append a request/response entry to the JSONL cassette file."""
+        """Record a request/response entry, replacing in place if case_id already exists."""
         fp = fingerprint_request(request)
         entry = CassetteEntry(
             case_id=case_id,
@@ -154,6 +161,18 @@ class Cassette:
             response=response,
             meta=dict(meta or {}),
         )
+        prior = self._by_case_id.get(case_id)
+        if prior is not None:
+            old_fp = prior.fingerprint
+            self._by_case_id[case_id] = entry
+            if old_fp != fp and not any(
+                e.fingerprint == old_fp for e in self._by_case_id.values()
+            ):
+                self._by_fingerprint.pop(old_fp, None)
+            self._by_fingerprint[fp] = entry
+            self._rewrite()
+            return entry
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(canonical_json(entry.to_dict()) + "\n")

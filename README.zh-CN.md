@@ -57,13 +57,14 @@ Findings:
 
 ## 安装
 
-`mcp-skill-gate` 尚未发布到 PyPI，请直接从 GitHub 安装：
-
 ```bash
-pip install "git+https://github.com/xiaoyuCR7/mcp-skill-gate.git"
+pip install mcp-skill-gate
 
 # 或者不安装，直接运行一次
-uvx --from "git+https://github.com/xiaoyuCR7/mcp-skill-gate.git" mcp-skill-gate --help
+uvx mcp-skill-gate --help
+
+# 或直接从 GitHub 安装最新代码
+pip install "git+https://github.com/xiaoyuCR7/mcp-skill-gate.git"
 ```
 
 需要 Python 3.11+，唯一的运行时依赖是 `PyYAML`。
@@ -77,17 +78,24 @@ mcp-skill-gate demo
 # 2. 检查你自己的项目（技能、MCP Server、.mcp.json；默认为当前目录）
 mcp-skill-gate lint path/to/your/project
 
-# 3. 审计本机已为 Claude Code / Codex / Cursor 安装的技能和 MCP 配置
+# 3. 预览并应用安全的确定性自动修复
+mcp-skill-gate lint path/to/your/project --fix --dry-run
+mcp-skill-gate lint path/to/your/project --fix
+
+# 4. 审计本机已为 Claude Code、Codex、Cursor、VS Code、Windsurf、
+#    Gemini CLI 与 GitHub Copilot 安装的技能和 MCP 配置
 mcp-skill-gate lint --installed
 
-# 4. 在已有仓库中接入：先记录当前问题作为基线，之后 CI 只拦新增问题
+# 5. 在已有仓库中接入：先记录当前问题作为基线，之后 CI 只拦新增问题
 mcp-skill-gate lint . --write-baseline .mcp-skill-gate-baseline.json
 mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
 ```
 
+常用 `lint` 过滤参数：`--category <skill|mcp|conflict|security|budget>`（可重复）、`--min-severity <error|warning|info>`、`--min-confidence <high|medium|heuristic>`、`--fail-on-confidence <tier>`、`--fail-on-empty` 与 `--markdown <path>`。
+
 然后接入 [GitHub Action](#github-actionactionyml) 或 [`pre-commit` 钩子](#pre-commit)，让每个 PR 自动检查。
 
-> 想对**路由**做回归测试（模型是否仍然选中正确的技能）？请看[评测与回归门禁](#评测与回归门禁)。它离线回放录制好的模型响应，CI 里依然不需要 API Key。
+> 想对**路由**做回归测试（模型是否仍然选中正确的技能）？请看[评测与回归门禁](#评测与回归门禁)与 [`docs/EVAL.md`](docs/EVAL.md)。它离线回放录制好的模型响应，CI 里依然不需要 API Key。
 
 ---
 
@@ -96,9 +104,9 @@ mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
 | 领域 | 示例 | 规则 |
 | :--- | :--- | :--- |
 | **Agent Skills**（`SKILL.md`，agentskills.io） | `name`/`description` 缺失或不合法、名称与目录不一致、相对链接失效、描述过于模糊、缺少"何时不要使用"的边界说明 | `SKILL_*` |
-| **MCP 工具**（Python、TS/JS、JSON、`server.json`） | 缺少描述、Schema 无类型或过于宽松、`outputSchema` 非法、`readOnlyHint`/`destructiveHint` 冲突、破坏性工具缺少防护、使用已废弃的 HTTP+SSE | `MCP_*` |
-| **安全** | 隐藏/双向 Unicode、`<IMPORTANT>` 式工具投毒、密钥外泄诱导、`curl \| sh`、`allowed-tools: *`、`mcpServers` 中的明文密钥和未锁版本的 `npx`/`uvx` | `SEC_*`、`MCP_CONFIG_*` |
-| **触发冲突** | 描述重叠到足以干扰路由的技能/工具（Jaccard + TF-IDF，支持中英文） | `COLLISION_*` |
+| **MCP 工具**（Python、TS/JS、JSON/JSONC、`server.json`） | 缺少描述、Schema 无类型或过于宽松、`outputSchema` 非法、`readOnlyHint`/`destructiveHint` 冲突、破坏性工具缺少防护、使用已废弃的 HTTP+SSE（支持 Zod、Valibot、ArkType、TypeBox、`Annotated`/`Field`） | `MCP_*` |
+| **安全** | 隐藏/双向 Unicode、`<IMPORTANT>` 式工具投毒、密钥外泄诱导、`curl \| sh`、`allowed-tools: *`、`mcpServers` / Codex `config.toml` 中的明文密钥和未锁版本的 `npx`/`uvx` | `SEC_*`、`MCP_CONFIG_*` |
+| **触发冲突** | 描述重叠到足以干扰路由的技能/工具（Jaccard + TF-IDF，支持中英文，自动区分反义动词） | `COLLISION_*` |
 | **上下文预算** | 单个工具和单个 Server 的 Token 占用，可用 `--max-catalog-tokens` 设门禁 | `MCP_*_BLOAT` |
 
 共 51 条规则。运行 `mcp-skill-gate rules` 或查看 [`docs/RULES.md`](docs/RULES.md)；解析器与扫描器的实现细节见 [`docs/CHECKS.md`](docs/CHECKS.md)。
@@ -117,7 +125,12 @@ mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
 mcp-skill-gate rules --confidence heuristic   # 列出最可能产生噪音的规则
 ```
 
-可以在 [`.mcp-skill-gate.yaml`](#mcp-skill-gateyaml扫描根目录自动发现或通过---config-path-指定) 中用 `ignore_rules` 或 `severity_overrides` 屏蔽噪音规则。
+可以在 [`.mcp-skill-gate.yaml`](#mcp-skill-gateyaml扫描根目录及上级目录自动发现或通过---config-path-指定) 中使用 `ignore_rules`、`per_file_ignores`、`severity_overrides`、`min_confidence` / `fail_on_confidence` 屏蔽噪音规则，或在源码中使用行内忽略注释（`<!-- mcp-skill-gate-disable-next-line RULE -->`、`# mcp-skill-gate: ignore[RULE]`、`// mcp-skill-gate: ignore[RULE]`）。`lint` 的终端、JSON、PR 评论、HTML 与 SARIF 报告均会显示每条问题的置信度：
+
+```bash
+mcp-skill-gate lint . --fail-on error --fail-on-confidence medium  # 保留 heuristic 提示但不阻断 CI
+mcp-skill-gate lint . --min-confidence medium                       # 直接隐藏 heuristic 发现
+```
 
 ### 输出格式
 
@@ -133,7 +146,7 @@ mcp-skill-gate rules --confidence heuristic   # 列出最可能产生噪音的�
 
 ## 评测与回归门禁
 
-静态检查无法告诉你模型是否*真的*会把"合并这些 PDF"路由到 `pdf-editor`，评测层可以：
+静态检查无法告诉你模型是否*真的*会把"合并这些 PDF"路由到 `pdf-editor`，评测层可以。使用 `mcp-skill-gate init --eval` 可一键生成模板，完整字段、弹性 `arg_checks` 匹配器（`eq`、`contains`、`regex`、`in`、`exists`、`subset`）、`--tag` 过滤、`--runs K`（`pass@k` / `pass^k`）与 `--two-stage` 两阶段评测详见 [`docs/EVAL.md`](docs/EVAL.md)：
 
 ```text
 skill-eval.yaml ──► eval（回放录制的响应）──► 精确率 / 召回率 / 工具准确率 / 成本
@@ -146,9 +159,10 @@ skill-eval.yaml ──► eval（回放录制的响应）──► 精确率 / �
 mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
   --cassette examples/eval_suite/sample.cassette.jsonl --mode strict --fail-on-failure
 
-# 对比两次运行，在路由回归或成本暴涨时拦截
+# 对比两次运行，在路由回归、成本暴涨或新增 Lint 警告时拦截
 mcp-skill-gate diff examples/eval_suite/baseline.json examples/eval_suite/candidate.json \
   --max-cost-delta-pct 20 --fail-on-regression
+mcp-skill-gate diff lint-base.json lint-cand.json --fail-on warning --fail-on-regression
 ```
 
 ```text
@@ -164,13 +178,13 @@ Routing Changes:
   ~ pdf-merge-positive [skill]: 'pdf-editor' -> 'pdf-toolkit'
 ```
 
-如需针对真实模型录制*你自己的* cassette，请看下方的[实时录制评测](#实时录制评测eval---mode-record)。录制需要 API Key，并会写入新的 cassette 文件，建议在本地进行，不要放在 CI 里。
+如需针对真实或本地模型录制*你自己的* cassette，请看下方的[实时录制评测](#实时录制评测eval---mode-record--update)。录制需要 API Key（或本地 Ollama/vLLM 地址），并会写入 cassette 文件，建议在本地进行，不要放在 CI 里。
 
 ---
 
 ## 配置文件、基线抑制与实时录制
 
-### `.mcp-skill-gate.yaml`（扫描根目录自动发现，或通过 `--config <path>` 指定）
+### `.mcp-skill-gate.yaml`（扫描根目录及上级目录自动发现，或通过 `--config <path>` 指定）
 
 ```yaml
 ignore_rules:
@@ -178,8 +192,13 @@ ignore_rules:
 ignore_paths:
   - "vendor/**"
   - "**/fixtures/**"
+per_file_ignores:
+  "skills/legacy/SKILL.md":
+    - SKILL_MISSING_BOUNDARIES
 severity_overrides:
   MCP_SHORT_DESCRIPTION: info
+min_confidence: heuristic
+fail_on_confidence: medium
 collision_threshold:
   moderate_jaccard: 0.35
   high_jaccard: 0.55
@@ -187,7 +206,7 @@ cross_server_collisions: false
 max_catalog_tokens: 12000
 ```
 
-未知配置字段与非法阈值（`moderate > high`）会立即报错退出。默认按服务端/包根目录限定触发词冲突与重名工具检测范围，避免多服务 monorepo 与 `examples/` 目录产生跨服务误报。如需全局跨服务检测，可显式传入 `--cross-server-collisions`。
+未知配置字段与非法阈值（`moderate > high`）会立即报错退出。自动发现会从目标路径向上查找到 `.git` 目录为止，因此在子目录执行 `lint` 也会继承仓库根目录配置。默认按服务端/包根目录（`--installed` 下按客户端）限定触发词冲突与重名工具/技能检测范围，避免多服务 monorepo 与 `examples/` 目录产生跨服务误报。如需全局跨服务检测，可显式传入 `--cross-server-collisions`。
 
 ### 基线抑制（增量接入 CI）
 
@@ -199,19 +218,19 @@ mcp-skill-gate lint . --write-baseline .mcp-skill-gate-baseline.json
 mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
 ```
 
-### 实时录制评测（`eval --mode record`）
+### 实时录制评测（`eval --mode record | update`）
 
-内置基于 Python 标准库 `urllib.request` 的零依赖 HTTP 后端，支持 OpenAI 与 Anthropic 兼容接口（API Key 仅从环境变量读取，绝不写入磁带）。内置常见模型参考单价自动估算 `cost_usd`（可通过 `--input-cost-per-1m` / `--output-cost-per-1m` 覆盖），磁带同时记录 `catalog_sha` 哈希，修改 `SKILL.md` 或工具 schema 后 `--mode strict` 会准确报告漂移：
+内置基于 Python 标准库 `urllib.request` 的零依赖 HTTP 后端，支持 OpenAI 与 Anthropic 兼容接口（API Key 仅从环境变量读取，绝不写入磁带）。发送给在线接口的工具 Schema 会自动剔除非标准的 `pythonType` 字段并规范化空 `{}` 参数；遇到 HTTP `429`/`5xx` 或瞬时超时自动指数退避重试。本地地址（`localhost`、`127.0.0.1`、`::1`、`0.0.0.0`，如 Ollama/vLLM）免必填 API Key。`--mode update` 仅重录新增或漂移用例并原地去重更新 JSONL：
 
 ```bash
 export OPENAI_API_KEY="sk-..."
 mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
-  --provider openai --model gpt-4o-mini \
-  --cassette eval.cassette.jsonl --mode record
+  --provider openai --model gpt-4o-mini --two-stage \
+  --cassette eval.cassette.jsonl --mode update
 
 # CI 严格离线回放（无需 API Key）
 mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
-  --provider openai --model gpt-4o-mini \
+  --provider openai --model gpt-4o-mini --two-stage \
   --cassette eval.cassette.jsonl --mode strict --fail-on-failure
 ```
 
@@ -247,7 +266,7 @@ jobs:
           sarif_file: mcp-skill-gate.sarif
 ```
 
-同时支持 `config`、`cross-server-collisions`、`provider`、`model`、`cassette`、`mode`、`candidate`、`max-cost-delta-pct` 等输入参数，以及 `exit-code`、`report-path` 输出。所有输入均通过 `env:` 传入，避免 Shell 注入风险。
+同时支持 `config`、`cross-server-collisions`、`category`、`min-severity`、`fail-on-empty`、`min-confidence`、`fail-on-confidence`、`max-catalog-tokens`、`html`、`provider`、`model`、`two-stage`、`tag`、`runs`、`cassette`、`mode`、`candidate`、`max-cost-delta-pct` 等输入参数，以及 `exit-code`、`report-path` 输出。即使设置了 `output`（例如 `sarif` 或 `json`），可读的 Markdown 摘要仍会打印到 Action 日志并写入 `GITHUB_STEP_SUMMARY`。所有输入均通过 `env:` 传入，避免 Shell 注入风险。
 
 ### `pre-commit`
 
@@ -271,29 +290,29 @@ repos:
 
 | 仓库 | 语言 | 工具 / 技能数 | Findings | Collisions | 耗时 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `modelcontextprotocol/typescript-sdk`（全量，`5b47fd0`） | TypeScript + `SKILL.md` | 123 tools / 7 skills | 95 | 20 | 1905.0 ms |
-| `modelcontextprotocol/servers`（`27190e1`） | TypeScript + Python + `SKILL.md` | 73 tools（54 TS, 19 Py）/ 11 skills | 64 | 34 | 871.5 ms |
-| `modelcontextprotocol/python-sdk`（`examples/`，`528341b`） | Python | 159 tools | 100 | 58 | 338.4 ms |
-| `PrefectHQ/fastmcp`（`examples/`，`786a4db`） | Python + `SKILL.md` | 162 tools / 2 skills | 40 | 26 | 291.1 ms |
-| `anthropics/skills`（`719bc4d`） | `SKILL.md` | 20 skills | 16 | 0 | 661.3 ms |
+| `modelcontextprotocol/typescript-sdk`（全量，`09a097d`） | TypeScript + `SKILL.md` | 123 tools / 7 skills | 56 | 13 | 770.0 ms |
+| `modelcontextprotocol/servers`（`27190e1`） | TypeScript + Python + `SKILL.md` | 73 tools / 11 skills | 56 | 30 | 523.2 ms |
+| `modelcontextprotocol/python-sdk`（`examples/`，`528341b`） | Python | 161 tools | 101 | 56 | 217.8 ms |
+| `PrefectHQ/fastmcp`（`examples/`，`51714f3`） | Python + `SKILL.md` | 163 tools / 2 skills | 33 | 19 | 201.2 ms |
+| `anthropics/skills`（`719bc4d`） | `SKILL.md` | 20 skills | 16 | 0 | 526.2 ms |
 
 ---
 
 ## 路线图
 
 ### `v0.1.0` 与 `Unreleased` 已上线
-- Layer 0 静态检查（`SKILL.md`、Python / TS / JS / JSON MCP 工具 schema、`server.json`、`mcpServers` 配置、ASCII + CJK 双字 Jaccard/TF-IDF 触发冲突检测）
-- 静态安全扫描（隐藏 Unicode、工具投毒、跨工具劫持、凭据外泄、`curl | sh`、过宽 `allowed-tools`、明文密钥、未锁定 `npx`/`uvx`）
+- Layer 0 静态检查（`SKILL.md`、Python / TS / JS / JSON / JSONC MCP 工具 schema、Standard Schema Valibot/ArkType/TypeBox、`server.json`、`mcpServers` 与 VS Code/Claude/Codex `config.toml` 配置、ASCII + CJK 双字 Jaccard/TF-IDF 触发冲突检测与反义动词消歧）
+- 静态安全扫描（隐藏 Unicode、工具投毒、跨工具劫持、凭据外泄含代码块/反引号载荷、`curl | sh`、过宽 `allowed-tools`、明文密钥、未锁定 `npx`/`uvx`，支持中英文检测模式）
 - 上下文 Token 占用榜单与 `--max-catalog-tokens` / `max_catalog_tokens` 预算门禁
-- `mcp-skill-gate lint --installed` 本机体检、默认 `.` 路径、`mcp-skill-gate rules` 命令、[`docs/RULES.md`](docs/RULES.md) 与官方技能 [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skill-gate/SKILL.md)
-- `.mcp-skill-gate.yaml` 配置、`mcp-skill-gate init`、基线抑制与 `.pre-commit-hooks.yaml`
-- 无 Pydantic 的 YAML 评测套件加载器（`spec.py`）、带 `catalog_sha` 漂移检测的 JSONL 磁带（`cassette.py`）、OpenAI / Anthropic HTTP 录制后端（含参考定价估算）与回归对比门禁（`diff.py`）
+- 安全的确定性 `mcp-skill-gate lint --fix`（支持 `--dry-run`）：自动规范化 `SKILL.md` 名称、移除 JSON `outputSchema: null`、收紧空对象 `inputSchema`
+- `mcp-skill-gate lint --installed` 本机体检（Claude Code、Codex、Cursor、VS Code、Windsurf、Gemini CLI、GitHub Copilot、`.agents`、符号链接去重与按客户端隔离）、行内忽略、`per_file_ignores`、过滤参数（`--category`、`--min-severity`、`--min-confidence`、`--fail-on-confidence`、`--fail-on-empty`）、`mcp-skill-gate rules`、[`docs/RULES.md`](docs/RULES.md) 与官方技能 [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skill-gate/SKILL.md)
+- `.mcp-skill-gate.yaml` 向上自动发现、`mcp-skill-gate init [--eval]`、基线抑制与 `.pre-commit-hooks.yaml`
+- 无 Pydantic 的 YAML 评测套件加载器（`spec.py`，[`docs/EVAL.md`](docs/EVAL.md)），支持弹性 `arg_checks` 匹配器、`--tag`、`--runs`（`pass@k` / `pass^k`）、带原子去重与 `catalog_sha` 漂移检测的 `record`/`update`/`replay`/`strict` JSONL 磁带、OpenAI/Anthropic/本地 HTTP 后端（Schema 清洗、重试退避、`--two-stage` 两阶段评测）及 lint/eval 回归对比门禁（`diff.py`、`--fail-on warning`）
 - 报告器：`terminal`、`json`、`pr-comment`、`junit`、`sarif`（含 `partialFingerprints` 与 `helpUri`）、`html`（明暗主题、内联 SVG、零 JS / 零 CDN）
-- 加固版复合 `action.yml`、包内嵌演示固件、多系统多 Python 版本 CI 矩阵及 PyPI Trusted Publishing 发版工作流
+- 加固版复合 `action.yml`、包内嵌演示固件、多系统多 Python 版本 CI 矩阵、顶层 Python SDK 导出及 PyPI Trusted Publishing 发版工作流
 
 ### `v0.2.0` 计划中
 - 实时 MCP stdio/HTTP `RunnerBackend` 与 schema 内省适配器（免手写解析器即可覆盖 Go / Rust / Java MCP 服务）
-- `mcp-skill-gate lint --fix` 安全自动修复（名称规范化、移除 `outputSchema: null`、补齐零参数 `additionalProperties: false`）
 - 可选依赖（`[embeddings]`）的向量语义冲突评分
 
 ---

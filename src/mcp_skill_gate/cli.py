@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from mcp_skill_gate import __version__
+from mcp_skill_gate.autofix import apply_safe_fixes
 from mcp_skill_gate.cassette import Cassette, CassetteError
 from mcp_skill_gate.config import STARTER_CONFIG_TEMPLATE, ConfigError, write_baseline
 from mcp_skill_gate.demo import run_full_demo
@@ -58,7 +59,11 @@ from mcp_skill_gate.rules import (
     rule_help_uri,
 )
 from mcp_skill_gate.runner import run_layer0_audit
-from mcp_skill_gate.spec import SpecValidationError, load_eval_suite
+from mcp_skill_gate.spec import (
+    STARTER_EVAL_SUITE_TEMPLATE,
+    SpecValidationError,
+    load_eval_suite,
+)
 
 _FORMAT_CHOICES = ("terminal", "json", "sarif", "html", "junit", "pr-comment")
 _RULE_CATEGORIES = ("skill", "mcp", "conflict", "security", "budget")
@@ -132,10 +137,60 @@ def build_parser() -> argparse.ArgumentParser:
     lint_parser.add_argument("--output", help="Write primary report output to this file path.")
     lint_parser.add_argument("--html", help="Also write a standalone HTML report to this path.")
     lint_parser.add_argument(
+        "--markdown",
+        help="Also write a Markdown PR-comment/summary report to this path.",
+    )
+    lint_parser.add_argument(
+        "--category",
+        choices=_RULE_CATEGORIES,
+        action="append",
+        default=None,
+        help=(
+            "Only report findings in this category "
+            "(repeatable: skill, mcp, conflict, security, budget)."
+        ),
+    )
+    lint_parser.add_argument(
+        "--min-severity",
+        choices=("error", "warning", "info"),
+        default=None,
+        help="Hide findings below this severity level.",
+    )
+    lint_parser.add_argument(
+        "--min-confidence",
+        choices=CONFIDENCE_LEVELS,
+        default=None,
+        help="Hide findings below this confidence tier (high, medium, heuristic).",
+    )
+    lint_parser.add_argument(
+        "--fail-on-confidence",
+        choices=CONFIDENCE_LEVELS,
+        default=None,
+        help="Only fail CI on findings at or above this confidence tier.",
+    )
+    lint_parser.add_argument(
         "--fail-on",
         choices=("error", "warning", "none"),
         default="error",
         help="Exit non-zero when findings reach this severity (default: error).",
+    )
+    lint_parser.add_argument(
+        "--fail-on-empty",
+        action="store_true",
+        help="Exit non-zero if no skills, MCP tools, or MCP configs were found.",
+    )
+    lint_parser.add_argument(
+        "--fix",
+        action="store_true",
+        help=(
+            "Apply safe, deterministic auto-fixes "
+            "(SKILL.md name, JSON null outputSchema, loose empty object schema)."
+        ),
+    )
+    lint_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview --fix changes without modifying files.",
     )
     lint_parser.add_argument("--no-color", action="store_true", help="Disable ANSI color output.")
 
@@ -178,7 +233,7 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--cassette", help="Optional path to JSONL cassette file.")
     eval_parser.add_argument(
         "--mode",
-        choices=("record", "replay", "strict"),
+        choices=("record", "update", "replay", "strict"),
         default="replay",
         help="Cassette mode when --cassette is provided (default: replay).",
     )
@@ -199,6 +254,23 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument(
         "--api-key-env",
         help="Env var holding the API key (default: OPENAI_API_KEY / ANTHROPIC_API_KEY).",
+    )
+    eval_parser.add_argument(
+        "--two-stage",
+        action="store_true",
+        help="Two-stage eval: inject selected SKILL.md body before MCP tool calling.",
+    )
+    eval_parser.add_argument(
+        "--tag",
+        action="append",
+        default=None,
+        help="Only run eval cases matching this tag (repeatable).",
+    )
+    eval_parser.add_argument(
+        "--runs",
+        type=int,
+        default=1,
+        help="Number of runs per case to compute pass@k and pass^k reliability (default: 1).",
     )
     eval_parser.add_argument(
         "--timeout",
@@ -223,6 +295,10 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--output", help="Write primary report output to this file path.")
     eval_parser.add_argument("--html", help="Also write a standalone HTML scorecard to this path.")
     eval_parser.add_argument(
+        "--markdown",
+        help="Also write a Markdown PR-comment/summary report to this path.",
+    )
+    eval_parser.add_argument(
         "--fail-on-failure",
         action="store_true",
         help="Exit non-zero when one or more eval cases fail.",
@@ -243,9 +319,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--html", help="Also write a standalone HTML diff report to this path."
     )
     diff_parser.add_argument(
+        "--markdown",
+        help="Also write a Markdown PR-comment/summary report to this path.",
+    )
+    diff_parser.add_argument(
         "--fail-on-regression",
         action="store_true",
         help="Exit non-zero when verdict is REGRESSION.",
+    )
+    diff_parser.add_argument(
+        "--fail-on",
+        choices=("error", "warning"),
+        default="error",
+        help="Severity threshold for lint report diffs (default: error).",
     )
     diff_parser.add_argument(
         "--max-cost-delta-pct",
@@ -267,12 +353,17 @@ def build_parser() -> argparse.ArgumentParser:
     # init
     init_parser = subparsers.add_parser(
         "init",
-        help="Scaffold a starter .mcp-skill-gate.yaml configuration file.",
+        help="Scaffold a starter .mcp-skill-gate.yaml config or skill-eval.yaml suite.",
+    )
+    init_parser.add_argument(
+        "--eval",
+        action="store_true",
+        help="Scaffold a starter skill-eval.yaml evaluation suite instead of config.",
     )
     init_parser.add_argument(
         "--output",
-        default=".mcp-skill-gate.yaml",
-        help="Destination path for the starter config (default: .mcp-skill-gate.yaml).",
+        default=None,
+        help="Destination path (default: .mcp-skill-gate.yaml, or skill-eval.yaml with --eval).",
     )
     init_parser.add_argument(
         "--force",
@@ -295,6 +386,7 @@ def _build_eval_backend(args: argparse.Namespace) -> RunnerBackend:
             timeout=args.timeout,
             input_cost_per_1m=args.input_cost_per_1m,
             output_cost_per_1m=args.output_cost_per_1m,
+            two_stage=args.two_stage,
         )
     if args.provider == "anthropic":
         return AnthropicCompatibleBackend(
@@ -304,22 +396,35 @@ def _build_eval_backend(args: argparse.Namespace) -> RunnerBackend:
             timeout=args.timeout,
             input_cost_per_1m=args.input_cost_per_1m,
             output_cost_per_1m=args.output_cost_per_1m,
+            two_stage=args.two_stage,
         )
     return OfflineHeuristicBackend()
 
 
-def _render_lint(report, fmt: str, *, no_color: bool, fail_on: str = "error") -> str:
+def _render_lint(
+    report,
+    fmt: str,
+    *,
+    no_color: bool,
+    fail_on: str = "error",
+    fail_on_confidence: str = "heuristic",
+) -> str:
     if fmt == "json":
         return format_json(report)
     if fmt == "sarif":
         return format_sarif(report)
     if fmt == "html":
-        return format_html(report, fail_on=fail_on)
+        return format_html(report, fail_on=fail_on, fail_on_confidence=fail_on_confidence)
     if fmt == "junit":
         return format_junit(report)
     if fmt == "pr-comment":
-        return format_pr_comment(report, fail_on=fail_on)
-    return format_terminal(report, color=(not no_color) and sys.stdout.isatty(), fail_on=fail_on)
+        return format_pr_comment(report, fail_on=fail_on, fail_on_confidence=fail_on_confidence)
+    return format_terminal(
+        report,
+        color=(not no_color) and sys.stdout.isatty(),
+        fail_on=fail_on,
+        fail_on_confidence=fail_on_confidence,
+    )
 
 
 def _render_eval(report, fmt: str, *, no_color: bool) -> str:
@@ -427,20 +532,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "init":
-        out_path = Path(args.output)
+        default_name = "skill-eval.yaml" if args.eval else ".mcp-skill-gate.yaml"
+        out_path = Path(args.output or default_name)
         if out_path.exists() and not args.force:
             print(
                 f"Error: {out_path} already exists. Pass --force to overwrite.",
                 file=sys.stderr,
             )
             return 2
+        template = STARTER_EVAL_SUITE_TEMPLATE if args.eval else STARTER_CONFIG_TEMPLATE
+        label = "eval suite" if args.eval else "config"
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(STARTER_CONFIG_TEMPLATE, encoding="utf-8")
+            out_path.write_text(template, encoding="utf-8")
         except OSError as exc:
-            print(f"Error: Failed to write config {out_path}: {exc}", file=sys.stderr)
+            print(f"Error: Failed to write {label} {out_path}: {exc}", file=sys.stderr)
             return 2
-        print(f"Created starter config: {out_path}")
+        print(f"Created starter {label}: {out_path}")
         return 0
 
     if args.command == "demo":
@@ -477,6 +585,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "lint":
+        if args.dry_run and not args.fix:
+            print("Error: --dry-run can only be used with --fix.", file=sys.stderr)
+            return 2
+        if args.fix and args.installed:
+            print("Error: --fix cannot be combined with --installed.", file=sys.stderr)
+            return 2
+        categories = set(args.category) if args.category else None
         try:
             if args.installed:
                 home_path = Path(args.home) if args.home else None
@@ -486,6 +601,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     baseline_path=args.baseline,
                     cross_server_collisions=args.cross_server_collisions,
                     max_catalog_tokens=args.max_catalog_tokens,
+                    min_confidence=args.min_confidence,
+                    categories=categories,
+                    min_severity=args.min_severity,
                 )
             else:
                 report = run_layer0_audit(
@@ -494,43 +612,107 @@ def main(argv: Sequence[str] | None = None) -> int:
                     baseline_path=args.baseline,
                     cross_server_collisions=args.cross_server_collisions,
                     max_catalog_tokens=args.max_catalog_tokens,
+                    min_confidence=args.min_confidence,
+                    categories=categories,
+                    min_severity=args.min_severity,
                 )
+                if args.fix:
+                    fix_res = apply_safe_fixes(
+                        Path(args.path), report.findings, dry_run=args.dry_run
+                    )
+                    if fix_res.applied:
+                        verb = "Would fix" if args.dry_run else "Fixed"
+                        print(
+                            f"{verb} {len(fix_res.applied)} issue(s) "
+                            f"in {len(fix_res.files_modified)} file(s):",
+                            file=sys.stderr,
+                        )
+                        for act in fix_res.applied:
+                            print(
+                                f"  - [{act.rule_id}] {act.path}: {act.description}",
+                                file=sys.stderr,
+                            )
+                        if not args.dry_run:
+                            report = run_layer0_audit(
+                                args.path,
+                                config_path=args.config,
+                                baseline_path=args.baseline,
+                                cross_server_collisions=args.cross_server_collisions,
+                                max_catalog_tokens=args.max_catalog_tokens,
+                                min_confidence=args.min_confidence,
+                                categories=categories,
+                                min_severity=args.min_severity,
+                            )
+                    else:
+                        print("No auto-fixable findings.", file=sys.stderr)
             if args.write_baseline:
-                write_baseline(args.write_baseline, report)
+                bl_path = write_baseline(args.write_baseline, report)
+                bl_count = len(json.loads(bl_path.read_text(encoding="utf-8"))["fingerprints"])
+                print(
+                    f"Wrote baseline ({bl_count} finding(s)) to {bl_path}.",
+                    file=sys.stderr,
+                )
         except (FileNotFoundError, ConfigError, ValueError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
+        eff_fail_conf = args.fail_on_confidence or report.default_fail_on_confidence
         fmt = "json" if args.json else ("sarif" if args.sarif else args.format)
         try:
             _emit(
-                _render_lint(report, fmt, no_color=args.no_color, fail_on=args.fail_on),
+                _render_lint(
+                    report,
+                    fmt,
+                    no_color=args.no_color,
+                    fail_on=args.fail_on,
+                    fail_on_confidence=eff_fail_conf,
+                ),
                 args.output,
             )
             if args.html:
-                _write_output_file(args.html, format_html(report, fail_on=args.fail_on))
+                _write_output_file(
+                    args.html,
+                    format_html(
+                        report,
+                        fail_on=args.fail_on,
+                        fail_on_confidence=eff_fail_conf,
+                    ),
+                )
+            if args.markdown:
+                _write_output_file(
+                    args.markdown,
+                    format_pr_comment(
+                        report,
+                        fail_on=args.fail_on,
+                        fail_on_confidence=eff_fail_conf,
+                    ),
+                )
         except OSError as exc:
             print(f"Error: Failed to write report output: {exc}", file=sys.stderr)
             return 2
-        if not report.skills and not report.tools:
+        if report.is_empty_scan:
             _print_empty_scan_hint(installed=bool(args.installed), target=args.path)
+            if args.fail_on_empty:
+                return 1
         if args.write_baseline and not args.baseline:
             return 0
-        return 1 if report.should_fail(args.fail_on) else 0
+        return 1 if report.should_fail(args.fail_on, min_confidence=eff_fail_conf) else 0
 
     if args.command == "eval":
+        tags = set(args.tag) if args.tag else None
         try:
             suite = load_eval_suite(args.suite)
             backend = _build_eval_backend(args)
             if args.cassette:
                 cassette = Cassette(args.cassette, mode=args.mode)
                 backend = CassetteBackend(cassette, fallback=backend)
-            report = evaluate_suite(suite, backend=backend)
+            report = evaluate_suite(suite, backend=backend, tags=tags, runs=args.runs)
         except (
             FileNotFoundError,
             SpecValidationError,
             CassetteError,
             LiveBackendError,
+            ValueError,
             OSError,
         ) as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -541,6 +723,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit(_render_eval(report, fmt, no_color=args.no_color), args.output)
             if args.html:
                 _write_output_file(args.html, format_eval_html(report))
+            if args.markdown:
+                _write_output_file(args.markdown, format_eval_pr_comment(report))
         except OSError as exc:
             print(f"Error: Failed to write report output: {exc}", file=sys.stderr)
             return 2
@@ -552,6 +736,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.baseline,
                 args.candidate,
                 max_cost_delta_pct=args.max_cost_delta_pct,
+                fail_on=args.fail_on,
             )
         except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -562,6 +747,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit(_render_diff(report, fmt, no_color=args.no_color), args.output)
             if args.html:
                 _write_output_file(args.html, format_diff_html(report))
+            if args.markdown:
+                _write_output_file(args.markdown, format_diff_pr_comment(report))
         except OSError as exc:
             print(f"Error: Failed to write report output: {exc}", file=sys.stderr)
             return 2
