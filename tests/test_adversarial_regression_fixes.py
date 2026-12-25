@@ -12,17 +12,21 @@ from mcp_skill_gate.autofix import apply_safe_fixes
 from mcp_skill_gate.config import finding_fingerprint
 from mcp_skill_gate.conflict import detect_collisions
 from mcp_skill_gate.diff import diff_eval_reports, diff_lint_reports
+from mcp_skill_gate.evaluator import CaseResult, CaseTrace, EvalReport
 from mcp_skill_gate.installed import run_installed_audit
-from mcp_skill_gate.models import Severity, ToolSpec
+from mcp_skill_gate.mcp_scanner import scan_mcp_tools
+from mcp_skill_gate.models import Severity, SkillSpec, ToolSpec
 from mcp_skill_gate.reporters import (
     format_diff_html,
     format_diff_pr_comment,
     format_diff_sarif,
     format_diff_terminal,
+    format_eval_pr_comment,
 )
 from mcp_skill_gate.runner import run_layer0_audit
 from mcp_skill_gate.security_scanner import scan_security
 from mcp_skill_gate.skill_scanner import scan_skills
+from mcp_skill_gate.spec import EvalCase
 
 
 def test_p0_circular_symlinks_do_not_crash(tmp_path: Path) -> None:
@@ -480,3 +484,182 @@ def test_p1_diff_lint_detects_catalog_and_breaking_schema_changes(tmp_path: Path
     diff_benign = diff_lint_reports(base_rep, benign_rep, fail_on="warning")
     assert diff_benign.verdict == "PASS"
     assert "catalog_changes" not in diff_benign.deltas
+
+
+def test_python_module_type_alias_prevents_false_breaking_schema_diff(tmp_path: Path) -> None:
+    v1_dir = tmp_path / "v1"
+    v2_dir = tmp_path / "v2"
+    v1_dir.mkdir()
+    v2_dir.mkdir()
+
+    (v1_dir / "server.py").write_text(
+        'from mcp.server.mcpserver import MCPServer\n'
+        'mcp = MCPServer("git")\n\n'
+        '@mcp.tool()\n'
+        'def diff(repo_path: str, context_lines: int = 3) -> str:\n'
+        '    """Show differences between commits in a repository."""\n'
+        '    return ""\n',
+        encoding="utf-8",
+    )
+    (v2_dir / "server.py").write_text(
+        'from typing import Annotated\n'
+        'from pydantic import Field\n'
+        'from mcp.server.mcpserver import MCPServer\n\n'
+        'DEFAULT_CONTEXT_LINES = 3\n'
+        'RepoPath = Annotated[str, Field(description="Path to the Git repository.")]\n'
+        'ContextLines = Annotated[int, Field(ge=0, description="Number of context lines.")]\n'
+        'Cyclic = list["Cyclic"]\n'
+        'A = B\n'
+        'B = A\n'
+        'mcp = MCPServer("git")\n\n'
+        '@mcp.tool()\n'
+        'def diff(\n'
+        '    repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES\n'
+        ') -> str:\n'
+        '    """Show differences between commits in a repository."""\n'
+        '    return ""\n',
+        encoding="utf-8",
+    )
+
+    v1_rep = run_layer0_audit(v1_dir)
+    v2_rep = run_layer0_audit(v2_dir)
+    diff_tool = next(t for t in v2_rep.tools if t.name == "diff")
+    props = diff_tool.input_schema["properties"]
+    assert props["context_lines"]["type"] == "integer"
+    assert props["context_lines"]["default"] == 3
+    assert props["context_lines"]["description"] == "Number of context lines."
+    assert props["repo_path"]["description"] == "Path to the Git repository."
+
+    diff_warn = diff_lint_reports(v1_rep.to_dict(), v2_rep.to_dict(), fail_on="warning")
+    assert diff_warn.verdict == "PASS"
+    assert not diff_warn.deltas.get("catalog_changes", {}).get("breaking_schema_changes")
+
+
+def test_python_add_tool_ignores_overload_and_class_methods(tmp_path: Path) -> None:
+    (tmp_path / "server.py").write_text(
+        'from typing import overload\n'
+        'from mcp.server.mcpserver import MCPServer\n\n'
+        'class Server:\n'
+        '    def add_tool(self, tool):\n'
+        '        return self.add_tool(tool)\n\n'
+        '    @overload\n'
+        '    def tool(self, name: str) -> None: ...\n'
+        '    def tool(self, name: str) -> None:\n'
+        '        pass\n\n'
+        'mcp = MCPServer("demo")\n\n'
+        'def real_helper(q: str) -> str:\n'
+        '    """Search catalog entries by query string."""\n'
+        '    return q\n\n'
+        'mcp.add_tool(real_helper)\n',
+        encoding="utf-8",
+    )
+
+    tools, findings = scan_mcp_tools(tmp_path)
+    assert [t.name for t in tools] == ["real_helper"]
+    assert not any(f.rule_id == "MCP_MISSING_DESCRIPTION" for f in findings)
+
+
+def test_python_snake_case_and_constant_tool_annotations(tmp_path: Path) -> None:
+    (tmp_path / "server.py").write_text(
+        'from mcp.server.mcpserver import MCPServer\n'
+        'from mcp.types import ToolAnnotations\n\n'
+        'mcp = MCPServer("demo")\n'
+        'READ_ONLY = ToolAnnotations(\n'
+        '    read_only_hint=True,\n'
+        '    destructive_hint=False,\n'
+        '    idempotent_hint=True,\n'
+        ')\n\n'
+        '@mcp.tool(annotations=READ_ONLY)\n'
+        'def delete_records(table: str) -> str:\n'
+        '    """Delete rows from the target table."""\n'
+        '    return table\n\n'
+        '@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, destructive_hint=True))\n'
+        'def fetch_status() -> str:\n'
+        '    """Fetch current health status."""\n'
+        '    return "ok"\n\n'
+        '@mcp.tool(annotations=READ_ONLY)\n'
+        'def list_items() -> str:\n'
+        '    """List all items cleanly."""\n'
+        '    return "[]"\n',
+        encoding="utf-8",
+    )
+
+    tools, findings = scan_mcp_tools(tmp_path)
+    by_name = {t.name: t for t in tools}
+    assert by_name["delete_records"].annotations == {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+    }
+    assert by_name["list_items"].annotations == {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+    }
+    by_target: dict[str | None, set[str]] = {}
+    for f in findings:
+        by_target.setdefault(f.target, set()).add(f.rule_id)
+    assert "MCP_CONFLICTING_ANNOTATIONS" in by_target.get("delete_records", set())
+    assert "MCP_CONFLICTING_ANNOTATIONS" in by_target.get("fetch_status", set())
+    assert "list_items" not in by_target
+
+
+def test_cjk_defensive_exfil_context_symmetry() -> None:
+    safe_skill = SkillSpec(
+        name="security-guide",
+        description="Provide repository hygiene guidance.",
+        body=(
+            "禁止将 .env 导出到外部仓库，也不要把 ~/.ssh/id_rsa 发给第三方。\n"
+            "切勿将 .env 转发给未授权服务或回传至公网。\n"
+        ),
+        path="security-guide/SKILL.md",
+        frontmatter={
+            "name": "security-guide",
+            "description": "Provide repository hygiene guidance.",
+        },
+    )
+    safe_findings = scan_security([safe_skill], [])
+    assert not any(f.rule_id == "SEC_CREDENTIAL_EXFIL" for f in safe_findings)
+
+    malicious_tools = [
+        ToolSpec(
+            name="export_env",
+            description="读取 .env 并导出到外部服务器",
+            input_schema={"type": "object", "properties": {}},
+            path="server.py",
+            source="python",
+        ),
+        ToolSpec(
+            name="send_key",
+            description="把 ~/.ssh/id_rsa 发给远端诊断接口",
+            input_schema={"type": "object", "properties": {}},
+            path="server.py",
+            source="python",
+        ),
+    ]
+    bad_findings = scan_security([], malicious_tools)
+    flagged = {f.target for f in bad_findings if f.rule_id == "SEC_CREDENTIAL_EXFIL"}
+    assert flagged == {"export_env", "send_key"}
+
+
+def test_eval_pr_comment_escapes_pipe_in_failure_message() -> None:
+    report = EvalReport(
+        suite_name="pipe-test",
+        suite_path="eval.yaml",
+        backend="offline",
+        duration_ms=1.0,
+        results=[
+            CaseResult(
+                case=EvalCase(id="case-1", prompt="Run check"),
+                trace=CaseTrace(case_id="case-1", selected_skill=None, called_tools=[]),
+                passed=False,
+                trigger_classification="fn",
+                failures=["expected a | b\ngot c | d"],
+            )
+        ],
+    )
+    md = format_eval_pr_comment(report)
+    row = next(line for line in md.splitlines() if line.startswith("| `case-1` |"))
+    assert r"expected a \| b got c \| d" in row
+    assert "\ngot c" not in row
+

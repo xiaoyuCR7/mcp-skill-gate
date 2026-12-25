@@ -92,7 +92,16 @@ _MUTATING_DESC_RE = re.compile(
     re.IGNORECASE,
 )
 
-_ANNOTATION_HINT_KEYS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+_ANNOTATION_HINT_ALIASES: dict[str, str] = {
+    "readOnlyHint": "readOnlyHint",
+    "read_only_hint": "readOnlyHint",
+    "destructiveHint": "destructiveHint",
+    "destructive_hint": "destructiveHint",
+    "idempotentHint": "idempotentHint",
+    "idempotent_hint": "idempotentHint",
+    "openWorldHint": "openWorldHint",
+    "open_world_hint": "openWorldHint",
+}
 _ARRAY_TYPE_NAMES = frozenset(
     {"list", "List", "Sequence", "Iterable", "set", "Set", "frozenset", "tuple", "Tuple"}
 )
@@ -250,9 +259,6 @@ def _looks_like_mcp_tool_dict(obj: Any) -> bool:
     )
 
 
-_looks_like_tool_dict = _looks_like_mcp_tool_dict
-
-
 def _extract_json_tools(data: Any, filename: str = "") -> list[dict[str, Any]]:
     fname_lower = filename.lower()
     is_tool_filename = "tool" in fname_lower or "mcp" in fname_lower
@@ -347,30 +353,157 @@ def _decorator_kwarg_str(
     return None
 
 
-def _extract_annotations_from_expr(expr: ast.expr | None) -> dict[str, Any]:
-    """Extract boolean MCP annotation hints from a dict literal or ToolAnnotations(...) call."""
+def _extract_annotations_from_expr(
+    expr: ast.expr | None,
+    const_annotations: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Extract boolean MCP annotation hints from dicts, ToolAnnotations(...), or const refs."""
     if expr is None:
         return {}
+    if isinstance(expr, ast.Name) and const_annotations and expr.id in const_annotations:
+        return dict(const_annotations[expr.id])
     out: dict[str, Any] = {}
     if isinstance(expr, ast.Dict):
         for k_node, v_node in zip(expr.keys, expr.values, strict=False):
             if (
                 isinstance(k_node, ast.Constant)
                 and isinstance(k_node.value, str)
-                and k_node.value in _ANNOTATION_HINT_KEYS
+                and k_node.value in _ANNOTATION_HINT_ALIASES
                 and isinstance(v_node, ast.Constant)
                 and isinstance(v_node.value, bool)
             ):
-                out[k_node.value] = v_node.value
+                out[_ANNOTATION_HINT_ALIASES[k_node.value]] = v_node.value
     elif isinstance(expr, ast.Call):
         for kw in expr.keywords:
             if (
-                kw.arg in _ANNOTATION_HINT_KEYS
+                kw.arg in _ANNOTATION_HINT_ALIASES
                 and isinstance(kw.value, ast.Constant)
                 and isinstance(kw.value.value, bool)
             ):
-                out[kw.arg] = kw.value.value
+                out[_ANNOTATION_HINT_ALIASES[kw.arg]] = kw.value.value
     return out
+
+
+def _is_tool_annotations_call(expr: ast.expr) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    func = expr.func
+    return (isinstance(func, ast.Name) and func.id == "ToolAnnotations") or (
+        isinstance(func, ast.Attribute) and func.attr == "ToolAnnotations"
+    )
+
+
+def _collect_const_annotations(tree: ast.AST) -> dict[str, dict[str, Any]]:
+    """Collect module-level ToolAnnotations(...) or annotation dict constants."""
+    consts: dict[str, dict[str, Any]] = {}
+    for stmt in getattr(tree, "body", []):
+        name: str | None = None
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            if isinstance(stmt.targets[0], ast.Name):
+                name = stmt.targets[0].id
+                value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            name = stmt.target.id
+            value = stmt.value
+        if name is None or value is None:
+            continue
+        if _is_tool_annotations_call(value) or isinstance(value, ast.Dict):
+            extracted = _extract_annotations_from_expr(value)
+            if extracted:
+                consts[name] = extracted
+    return consts
+
+
+def _collect_const_scalars(tree: ast.AST) -> dict[str, Any]:
+    """Collect module-level literal scalar constants (int, float, bool, str, None)."""
+    consts: dict[str, Any] = {}
+    for stmt in getattr(tree, "body", []):
+        name: str | None = None
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            if isinstance(stmt.targets[0], ast.Name):
+                name = stmt.targets[0].id
+                value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            name = stmt.target.id
+            value = stmt.value
+        if name is None or value is None:
+            continue
+        try:
+            lit = ast.literal_eval(value)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            continue
+        if lit is None or isinstance(lit, (int, float, bool, str)):
+            consts[name] = lit
+    return consts
+
+
+_TYPE_WRAPPER_NAMES = frozenset({"Annotated", "Optional", "Union", "Literal"})
+_BUILTIN_TYPE_NAMES = (
+    frozenset({"str", "int", "float", "bool", "Any", "object", "Context"})
+    | _ARRAY_TYPE_NAMES
+    | _OBJECT_TYPE_NAMES
+)
+
+
+def _is_type_alias_expr(value: ast.expr, known_aliases: dict[str, ast.expr]) -> bool:
+    if isinstance(value, ast.Subscript):
+        outer = _outer_type_name(value.value)
+        return outer in (_TYPE_WRAPPER_NAMES | _ARRAY_TYPE_NAMES | _OBJECT_TYPE_NAMES)
+    if isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr):
+        return True
+    if isinstance(value, ast.Name):
+        return value.id in _BUILTIN_TYPE_NAMES or value.id in known_aliases
+    return False
+
+
+def _collect_type_aliases(tree: ast.AST) -> dict[str, ast.expr]:
+    """Collect module-level Python type aliases (PEP 695, TypeAlias, and simple assignments)."""
+    aliases: dict[str, ast.expr] = {}
+    for stmt in getattr(tree, "body", []):
+        if hasattr(ast, "TypeAlias") and isinstance(stmt, ast.TypeAlias):
+            if isinstance(stmt.name, ast.Name):
+                aliases[stmt.name.id] = stmt.value
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target = stmt.targets[0]
+            if isinstance(target, ast.Name) and _is_type_alias_expr(stmt.value, aliases):
+                aliases[target.id] = stmt.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            ann_name = _outer_type_name(stmt.annotation)
+            if ann_name == "TypeAlias" or _is_type_alias_expr(stmt.value, aliases):
+                aliases[stmt.target.id] = stmt.value
+    return aliases
+
+
+def _resolve_type_alias(
+    annotation: ast.expr | None,
+    type_aliases: dict[str, ast.expr] | None,
+    *,
+    _depth: int = 0,
+) -> ast.expr | None:
+    if annotation is None or not type_aliases or _depth >= 6:
+        return annotation
+    cur: ast.expr = annotation
+    seen: set[str] = set()
+    for _ in range(6 - _depth):
+        if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+            try:
+                cur = ast.parse(cur.value, mode="eval").body
+            except SyntaxError:
+                return cur
+        if isinstance(cur, ast.Name) and cur.id in type_aliases:
+            if cur.id in seen:
+                return cur
+            seen.add(cur.id)
+            cur = type_aliases[cur.id]
+            continue
+        break
+    return cur
 
 
 def _outer_type_name(node: ast.expr) -> str | None:
@@ -387,9 +520,13 @@ def _is_none_node(node: ast.expr) -> bool:
     )
 
 
-def _annotation_to_json_type(node: ast.expr | None) -> str | None:
+def _annotation_to_json_type(
+    node: ast.expr | None,
+    type_aliases: dict[str, ast.expr] | None = None,
+    _depth: int = 0,
+) -> str | None:
     """Map a Python AST type annotation node to a JSON Schema type name (or None if untyped)."""
-    if node is None:
+    if node is None or _depth >= 8:
         return None
 
     # Forward-reference string annotation (e.g. "list[str]")
@@ -398,7 +535,11 @@ def _annotation_to_json_type(node: ast.expr | None) -> str | None:
             parsed = ast.parse(node.value, mode="eval").body
         except SyntaxError:
             return None
-        return _annotation_to_json_type(parsed)
+        return _annotation_to_json_type(parsed, type_aliases, _depth + 1)
+
+    resolved = _resolve_type_alias(node, type_aliases, _depth=_depth)
+    if resolved is not None and resolved is not node:
+        return _annotation_to_json_type(resolved, type_aliases, _depth + 1)
 
     if _is_none_node(node):
         return None
@@ -408,8 +549,8 @@ def _annotation_to_json_type(node: ast.expr | None) -> str | None:
         left = None if _is_none_node(node.left) else node.left
         right = None if _is_none_node(node.right) else node.right
         if left is not None:
-            return _annotation_to_json_type(left)
-        return _annotation_to_json_type(right)
+            return _annotation_to_json_type(left, type_aliases, _depth + 1)
+        return _annotation_to_json_type(right, type_aliases, _depth + 1)
 
     if isinstance(node, ast.Subscript):
         outer = _outer_type_name(node.value)
@@ -419,12 +560,12 @@ def _annotation_to_json_type(node: ast.expr | None) -> str | None:
                 if isinstance(node.slice, ast.Tuple) and node.slice.elts
                 else node.slice
             )
-            return _annotation_to_json_type(inner)
+            return _annotation_to_json_type(inner, type_aliases, _depth + 1)
         if outer == "Union":
             elts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
             for elt in elts:
                 if not _is_none_node(elt):
-                    return _annotation_to_json_type(elt)
+                    return _annotation_to_json_type(elt, type_aliases, _depth + 1)
             return None
         if outer in _ARRAY_TYPE_NAMES:
             return "array"
@@ -456,17 +597,26 @@ def _annotation_to_json_type(node: ast.expr | None) -> str | None:
     return "string"
 
 
-def _is_context_annotation(annotation: ast.expr | None) -> bool:
+def _is_context_annotation(
+    annotation: ast.expr | None,
+    type_aliases: dict[str, ast.expr] | None = None,
+    _depth: int = 0,
+) -> bool:
     """Return True if annotation represents an injected MCP Context parameter."""
-    if annotation is None:
+    if annotation is None or _depth >= 8:
         return False
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
         try:
             annotation = ast.parse(annotation.value, mode="eval").body
         except SyntaxError:
             return False
+    resolved = _resolve_type_alias(annotation, type_aliases, _depth=_depth)
+    if resolved is not None and resolved is not annotation:
+        return _is_context_annotation(resolved, type_aliases, _depth + 1)
     if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
-        return _is_context_annotation(annotation.left) or _is_context_annotation(annotation.right)
+        return _is_context_annotation(
+            annotation.left, type_aliases, _depth + 1
+        ) or _is_context_annotation(annotation.right, type_aliases, _depth + 1)
     if isinstance(annotation, ast.Subscript):
         outer = _outer_type_name(annotation.value)
         if outer in ("Optional", "Annotated"):
@@ -475,7 +625,7 @@ def _is_context_annotation(annotation: ast.expr | None) -> bool:
                 if isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts
                 else annotation.slice
             )
-            return _is_context_annotation(inner)
+            return _is_context_annotation(inner, type_aliases, _depth + 1)
         return outer == "Context"
     return _outer_type_name(annotation) == "Context"
 
@@ -612,40 +762,50 @@ def _is_bare_tool_decorator(decorator: ast.expr) -> bool:
     return isinstance(target, ast.Name) and target.id == "tool"
 
 
-def _extract_annotated_description(annotation: ast.expr | None) -> str | None:
+def _extract_annotated_description(
+    annotation: ast.expr | None,
+    str_consts: dict[str, str] | None = None,
+    type_aliases: dict[str, ast.expr] | None = None,
+    _depth: int = 0,
+) -> str | None:
     """Extract parameter description from Annotated[T, Field(description=...)] or string meta."""
-    if annotation is None:
+    if annotation is None or _depth >= 8:
         return None
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
         try:
             annotation = ast.parse(annotation.value, mode="eval").body
         except SyntaxError:
             return None
+    resolved = _resolve_type_alias(annotation, type_aliases, _depth=_depth)
+    if resolved is not None and resolved is not annotation:
+        return _extract_annotated_description(resolved, str_consts, type_aliases, _depth + 1)
     if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
-        return _extract_annotated_description(annotation.left) or _extract_annotated_description(
-            annotation.right
+        return _extract_annotated_description(
+            annotation.left, str_consts, type_aliases, _depth + 1
+        ) or _extract_annotated_description(
+            annotation.right, str_consts, type_aliases, _depth + 1
         )
     if not isinstance(annotation, ast.Subscript):
         return None
     outer = _outer_type_name(annotation.value)
     if outer == "Optional":
-        return _extract_annotated_description(annotation.slice)
+        return _extract_annotated_description(
+            annotation.slice, str_consts, type_aliases, _depth + 1
+        )
     if outer != "Annotated":
         return None
     if not isinstance(annotation.slice, ast.Tuple) or len(annotation.slice.elts) < 2:
         return None
+    consts = str_consts or {}
     for meta in annotation.slice.elts[1:]:
         if isinstance(meta, ast.Constant) and isinstance(meta.value, str) and meta.value.strip():
             return meta.value.strip()
         if isinstance(meta, ast.Call):
             for kw in meta.keywords:
-                if (
-                    kw.arg == "description"
-                    and isinstance(kw.value, ast.Constant)
-                    and isinstance(kw.value.value, str)
-                    and kw.value.value.strip()
-                ):
-                    return kw.value.value.strip()
+                if kw.arg == "description":
+                    val = _eval_str_expr(kw.value, consts)
+                    if val is not None and val.strip():
+                        return val.strip()
     return None
 
 
@@ -664,19 +824,30 @@ def _extract_field_description(
     return None
 
 
-def _extract_literal_enum(annotation: ast.expr | None) -> list[Any] | None:
+def _extract_literal_enum(
+    annotation: ast.expr | None,
+    type_aliases: dict[str, ast.expr] | None = None,
+    _depth: int = 0,
+) -> list[Any] | None:
     """Extract constant values from Literal[...] annotations (incl. Optional/Annotated)."""
-    if annotation is None:
+    if annotation is None or _depth >= 8:
         return None
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
         try:
             annotation = ast.parse(annotation.value, mode="eval").body
         except SyntaxError:
             return None
+    resolved = _resolve_type_alias(annotation, type_aliases, _depth=_depth)
+    if resolved is not None and resolved is not annotation:
+        return _extract_literal_enum(resolved, type_aliases, _depth + 1)
     if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
         left = None if _is_none_node(annotation.left) else annotation.left
         right = None if _is_none_node(annotation.right) else annotation.right
-        return _extract_literal_enum(left) if left is not None else _extract_literal_enum(right)
+        return (
+            _extract_literal_enum(left, type_aliases, _depth + 1)
+            if left is not None
+            else _extract_literal_enum(right, type_aliases, _depth + 1)
+        )
     if isinstance(annotation, ast.Subscript):
         outer = _outer_type_name(annotation.value)
         if outer in ("Optional", "Annotated"):
@@ -685,7 +856,7 @@ def _extract_literal_enum(annotation: ast.expr | None) -> list[Any] | None:
                 if isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts
                 else annotation.slice
             )
-            return _extract_literal_enum(inner)
+            return _extract_literal_enum(inner, type_aliases, _depth + 1)
         if outer == "Literal":
             elts = (
                 annotation.slice.elts
@@ -702,7 +873,10 @@ def _extract_literal_enum(annotation: ast.expr | None) -> list[Any] | None:
     return None
 
 
-def _extract_literal_default(expr: ast.expr | None) -> tuple[bool, Any]:
+def _extract_literal_default(
+    expr: ast.expr | None,
+    const_scalars: dict[str, Any] | None = None,
+) -> tuple[bool, Any]:
     """Extract a static literal default from a Python parameter default or Field(default=...)."""
     if expr is None:
         return False, None
@@ -716,6 +890,8 @@ def _extract_literal_default(expr: ast.expr | None) -> tuple[bool, Any]:
         if found is None:
             return False, None
         target = found
+    if isinstance(target, ast.Name) and const_scalars and target.id in const_scalars:
+        return True, const_scalars[target.id]
     try:
         val = ast.literal_eval(target)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
@@ -723,6 +899,21 @@ def _extract_literal_default(expr: ast.expr | None) -> tuple[bool, Any]:
     if isinstance(val, (str, int, float, bool, list, dict)) or val is None:
         return True, val
     return False, None
+
+
+def _is_overload_func(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if isinstance(target, ast.Name) and target.id == "overload":
+            return True
+        if isinstance(target, ast.Attribute) and target.attr == "overload":
+            return True
+    return False
+
+
+def _is_method_func(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    pos = list(node.args.posonlyargs) + list(node.args.args)
+    return bool(pos and pos[0].arg in {"self", "cls"})
 
 
 def _build_python_func_tool(
@@ -735,6 +926,8 @@ def _build_python_func_tool(
     description: str = "",
     tool_annotations: dict[str, Any] | None = None,
     str_consts: dict[str, str] | None = None,
+    type_aliases: dict[str, ast.expr] | None = None,
+    const_scalars: dict[str, Any] | None = None,
 ) -> ToolSpec:
     properties: dict[str, Any] = {}
     required: list[str] = []
@@ -751,18 +944,20 @@ def _build_python_func_tool(
         param_specs.append((kw_arg, kw_default is None, kw_default))
 
     for arg, is_required, arg_default in param_specs:
-        if arg.arg in {"self", "cls", "ctx", "context"} or _is_context_annotation(arg.annotation):
+        if arg.arg in {"self", "cls", "ctx", "context"} or _is_context_annotation(
+            arg.annotation, type_aliases
+        ):
             continue
         prop: dict[str, Any] = {}
         if arg.annotation is not None:
             prop["pythonType"] = ast.unparse(arg.annotation)
-            mapped = _annotation_to_json_type(arg.annotation)
+            mapped = _annotation_to_json_type(arg.annotation, type_aliases)
             if mapped is not None:
                 prop["type"] = mapped
-            enum_vals = _extract_literal_enum(arg.annotation)
+            enum_vals = _extract_literal_enum(arg.annotation, type_aliases)
             if enum_vals is not None:
                 prop["enum"] = enum_vals
-            param_desc = _extract_annotated_description(arg.annotation)
+            param_desc = _extract_annotated_description(arg.annotation, str_consts, type_aliases)
             if param_desc:
                 prop["description"] = param_desc
         if "description" not in prop and arg_default is not None:
@@ -770,7 +965,7 @@ def _build_python_func_tool(
             if default_desc:
                 prop["description"] = default_desc
         if arg_default is not None:
-            has_def, def_val = _extract_literal_default(arg_default)
+            has_def, def_val = _extract_literal_default(arg_default, const_scalars)
             if has_def:
                 prop["default"] = def_val
         properties[arg.arg] = prop
@@ -801,6 +996,9 @@ def _python_tools_from_ast(
     tools: list[ToolSpec] = []
     const_dicts = _collect_const_dicts(tree)
     str_consts = _collect_const_strings(tree)
+    const_annotations = _collect_const_annotations(tree)
+    const_scalars = _collect_const_scalars(tree)
+    type_aliases = _collect_type_aliases(tree)
     skip_bare_tool = _is_non_mcp_framework_module(tree, raw_lower)
     funcs_by_name: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     seen_tool_lines: set[tuple[str, int]] = set()
@@ -812,45 +1010,70 @@ def _python_tools_from_ast(
             return const_dicts[expr.id]
         return _literal_dict(expr)
 
-    for node in ast.walk(tree):
+    def _collect_standalone_funcs(node: ast.AST, *, in_class: bool = False) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                _collect_standalone_funcs(child, in_class=True)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not in_class and not _is_overload_func(child) and not _is_method_func(child):
+                    funcs_by_name.setdefault(child.name, child)
+                _collect_standalone_funcs(child, in_class=False)
+            else:
+                _collect_standalone_funcs(child, in_class=in_class)
+
+    _collect_standalone_funcs(tree)
+
+    def _walk_for_tools(node: ast.AST, enclosing_params: frozenset[str]) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            funcs_by_name.setdefault(node.name, node)
+            if not _is_overload_func(node):
+                matched_dec = next(
+                    (d for d in node.decorator_list if _is_mcp_tool_decorator(d)), None
+                )
+                if matched_dec is not None and not (
+                    skip_bare_tool and _is_bare_tool_decorator(matched_dec)
+                ):
+                    tool_name = _decorator_kwarg_str(matched_dec, "name", str_consts) or node.name
+                    tool_title = _decorator_kwarg_str(matched_dec, "title", str_consts)
+                    tool_version = _decorator_kwarg_str(matched_dec, "version", str_consts)
+                    description = _decorator_kwarg_str(matched_dec, "description", str_consts) or (
+                        ast.get_docstring(node) or ""
+                    )
 
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            matched_dec = next((d for d in node.decorator_list if _is_mcp_tool_decorator(d)), None)
-            if matched_dec is None:
-                continue
-            if skip_bare_tool and _is_bare_tool_decorator(matched_dec):
-                continue
+                    tool_annotations: dict[str, Any] = {}
+                    if isinstance(matched_dec, ast.Call):
+                        for kw in matched_dec.keywords:
+                            if kw.arg == "annotations":
+                                tool_annotations = _extract_annotations_from_expr(
+                                    kw.value, const_annotations
+                                )
+                                break
 
-            tool_name = _decorator_kwarg_str(matched_dec, "name", str_consts) or node.name
-            tool_title = _decorator_kwarg_str(matched_dec, "title", str_consts)
-            tool_version = _decorator_kwarg_str(matched_dec, "version", str_consts)
-            description = _decorator_kwarg_str(matched_dec, "description", str_consts) or (
-                ast.get_docstring(node) or ""
+                    spec = _build_python_func_tool(
+                        node,
+                        rel_path,
+                        tool_name=tool_name,
+                        tool_title=tool_title,
+                        tool_version=tool_version,
+                        description=description,
+                        tool_annotations=tool_annotations,
+                        str_consts=str_consts,
+                        type_aliases=type_aliases,
+                        const_scalars=const_scalars,
+                    )
+                    seen_tool_lines.add((spec.name, node.lineno))
+                    tools.append(spec)
+            fn_params = frozenset(
+                a.arg
+                for a in (
+                    list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+                )
             )
+            child_params = enclosing_params | fn_params
+            for child in ast.iter_child_nodes(node):
+                _walk_for_tools(child, child_params)
+            return
 
-            tool_annotations: dict[str, Any] = {}
-            if isinstance(matched_dec, ast.Call):
-                for kw in matched_dec.keywords:
-                    if kw.arg == "annotations":
-                        tool_annotations = _extract_annotations_from_expr(kw.value)
-                        break
-
-            spec = _build_python_func_tool(
-                node,
-                rel_path,
-                tool_name=tool_name,
-                tool_title=tool_title,
-                tool_version=tool_version,
-                description=description,
-                tool_annotations=tool_annotations,
-                str_consts=str_consts,
-            )
-            seen_tool_lines.add((spec.name, node.lineno))
-            tools.append(spec)
-        elif isinstance(node, ast.Call):
+        if isinstance(node, ast.Call):
             func = node.func
             # Support mcp.add_tool(fn, name=..., description=...) registrations
             if (
@@ -859,6 +1082,7 @@ def _python_tools_from_ast(
                 and node.args
                 and isinstance(node.args[0], ast.Name)
                 and node.args[0].id in funcs_by_name
+                and node.args[0].id not in enclosing_params
             ):
                 fn_node = funcs_by_name[node.args[0].id]
                 kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
@@ -867,7 +1091,9 @@ def _python_tools_from_ast(
                     ast.get_docstring(fn_node) or ""
                 )
                 title_val = _eval_str_expr(kw_map.get("title"), str_consts)
-                ann_dict = _extract_annotations_from_expr(kw_map.get("annotations"))
+                ann_dict = _extract_annotations_from_expr(
+                    kw_map.get("annotations"), const_annotations
+                )
                 key = (name_val.strip(), fn_node.lineno)
                 if key not in seen_tool_lines:
                     seen_tool_lines.add(key)
@@ -880,51 +1106,55 @@ def _python_tools_from_ast(
                             description=desc_val,
                             tool_annotations=ann_dict,
                             str_consts=str_consts,
+                            type_aliases=type_aliases,
+                            const_scalars=const_scalars,
                         )
                     )
-                continue
-
-            # Support low-level official SDK types.Tool(name=..., description=..., inputSchema=...)
-            is_tool_ctor = (isinstance(func, ast.Name) and func.id == "Tool") or (
-                isinstance(func, ast.Attribute) and func.attr == "Tool"
-            )
-            if not is_tool_ctor:
-                continue
-            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
-            name_val = _eval_str_expr(kw_map.get("name"), str_consts)
-            if not name_val:
-                continue
-            if (
-                "description" not in kw_map
-                and "inputSchema" not in kw_map
-                and "input_schema" not in kw_map
-            ):
-                continue
-            desc_val = _eval_str_expr(kw_map.get("description"), str_consts) or ""
-            title_val = _eval_str_expr(kw_map.get("title"), str_consts)
-            schema_node = kw_map.get("inputSchema", kw_map.get("input_schema"))
-            schema_dict = _resolve_dict(schema_node)
-            ann_dict = _extract_annotations_from_expr(kw_map.get("annotations"))
-            out_node = kw_map.get("outputSchema", kw_map.get("output_schema"))
-            output_schema: Any = None
-            if out_node is not None:
-                if isinstance(out_node, ast.Constant) and out_node.value is None:
-                    output_schema = "null"
-                else:
-                    output_schema = _resolve_dict(out_node)
-            tools.append(
-                ToolSpec(
-                    name=name_val.strip(),
-                    description=desc_val.strip(),
-                    input_schema=schema_dict,
-                    path=rel_path,
-                    line=node.lineno,
-                    source="python",
-                    annotations=ann_dict,
-                    title=title_val.strip() if title_val else None,
-                    output_schema=output_schema,
+            else:
+                # Support low-level SDK types.Tool(name=..., description=..., inputSchema=...)
+                is_tool_ctor = (isinstance(func, ast.Name) and func.id == "Tool") or (
+                    isinstance(func, ast.Attribute) and func.attr == "Tool"
                 )
-            )
+                if is_tool_ctor:
+                    kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                    name_val = _eval_str_expr(kw_map.get("name"), str_consts)
+                    if name_val and (
+                        "description" in kw_map
+                        or "inputSchema" in kw_map
+                        or "input_schema" in kw_map
+                    ):
+                        desc_val = _eval_str_expr(kw_map.get("description"), str_consts) or ""
+                        title_val = _eval_str_expr(kw_map.get("title"), str_consts)
+                        schema_node = kw_map.get("inputSchema", kw_map.get("input_schema"))
+                        schema_dict = _resolve_dict(schema_node)
+                        ann_dict = _extract_annotations_from_expr(
+                            kw_map.get("annotations"), const_annotations
+                        )
+                        out_node = kw_map.get("outputSchema", kw_map.get("output_schema"))
+                        output_schema: Any = None
+                        if out_node is not None:
+                            if isinstance(out_node, ast.Constant) and out_node.value is None:
+                                output_schema = "null"
+                            else:
+                                output_schema = _resolve_dict(out_node)
+                        tools.append(
+                            ToolSpec(
+                                name=name_val.strip(),
+                                description=desc_val.strip(),
+                                input_schema=schema_dict,
+                                path=rel_path,
+                                line=node.lineno,
+                                source="python",
+                                annotations=ann_dict,
+                                title=title_val.strip() if title_val else None,
+                                output_schema=output_schema,
+                            )
+                        )
+
+        for child in ast.iter_child_nodes(node):
+            _walk_for_tools(child, enclosing_params)
+
+    _walk_for_tools(tree, frozenset())
     return tools
 
 

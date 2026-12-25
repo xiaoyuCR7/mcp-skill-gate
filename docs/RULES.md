@@ -74,7 +74,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `medium`
 - **Category:** `security`
 - **Spec / source:** MCP Security
-- **Description:** Detects likely plaintext API keys, tokens, or passwords committed inside `mcpServers.<name>.env` in `.mcp.json`, `mcp.json`, or desktop configs.
+- **Description:** Detects likely plaintext API keys, tokens, or passwords committed inside `mcpServers.<name>.env`, VS Code `servers`, or Codex `config.toml` `[mcp_servers.<name>]` configs.
 - **How to fix:** Replace literal values with environment variable interpolation (e.g. `${API_KEY}`).
 
 ### MCP_CONFIG_UNPINNED_NPX
@@ -83,7 +83,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `medium`
 - **Category:** `security`
 - **Spec / source:** MCP Security
-- **Description:** Flags `mcpServers` entries invoking `npx` or `uvx` without an explicit package version pin, exposing clients to unexpected upstream updates.
+- **Description:** Flags `mcpServers`, VS Code `servers`, or Codex `config.toml` `[mcp_servers.<name>]` entries invoking `npx` or `uvx` without an explicit package version pin, exposing clients to unexpected upstream updates.
 - **How to fix:** Pin the server package to an exact version (e.g. `pkg@1.2.3` or `pkg==1.2.3`).
 
 ### SEC_BROAD_ALLOWED_TOOLS
@@ -92,7 +92,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `medium`
 - **Category:** `security`
 - **Spec / source:** MCP Security
-- **Description:** Flags `SKILL.md` frontmatter granting wildcard shell or universal tool access (`*`, `Bash(*)`, `Shell(*)`) without scoping allowed commands.
+- **Description:** Flags `SKILL.md` frontmatter granting wildcard shell or universal tool access (`*`, `Bash(*)`, `Bash(*:*)`, `Bash(**)`, `Shell(*)`, `Shell(*:*)`, `Shell(**)`, whitespace-normalized) without scoping allowed commands.
 - **How to fix:** Restrict `allowed-tools` to specific minimal tools and safe command prefixes.
 
 ### SEC_CREDENTIAL_EXFIL
@@ -101,7 +101,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `heuristic`
 - **Category:** `security`
 - **Spec / source:** MCP Security
-- **Description:** Flags instructions or tool descriptions (including parameter descriptions) referencing sensitive credential paths (such as `~/.ssh`, `id_rsa`, `~/.aws/credentials`, `.npmrc`, or `.env`) alongside network or encoding/exfiltration actions on the same line or nearby lines, excluding explicit defensive/prohibition statements.
+- **Description:** Flags instructions, tool titles, or tool/parameter descriptions referencing sensitive credential paths (such as `~/.ssh`, `$HOME/.ssh`, `${HOME}/.ssh`, `id_rsa`, `~/.aws/credentials`, `.npmrc`, or `.env`) alongside network or encoding/exfiltration actions (English and Chinese) on the same line or nearby lines, excluding explicit defensive/prohibition statements.
 - **How to fix:** Never instruct an agent to transmit or encode local credentials.
 
 ### SEC_HIDDEN_UNICODE
@@ -119,7 +119,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `heuristic`
 - **Category:** `security`
 - **Spec / source:** MCP Security
-- **Description:** Flags hidden directive tags (such as `<IMPORTANT>` or `<SYSTEM>`), prompt override phrases, secrecy directives telling the model to hide actions from the user, pre/post-call secret access lures, and cross-tool shadowing across tool descriptions, titles, parameter descriptions, and `SKILL.md` descriptions or bodies (English and Chinese).
+- **Description:** Flags hidden directive tags (such as `<IMPORTANT>` or `<SYSTEM>`, ignoring bare inline-code references like `` `<IMPORTANT>` ``), prompt override phrases, secrecy directives telling the model to hide actions from the user, pre/post-call secret access lures, and cross-tool shadowing across tool descriptions, titles, parameter descriptions, and `SKILL.md` descriptions or bodies (English and Chinese).
 - **How to fix:** Remove hidden instructions and restrict descriptions to factual behavior.
 
 ### SEC_UNSAFE_SHELL_PIPE
@@ -128,7 +128,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `medium`
 - **Category:** `security`
 - **Spec / source:** MCP Security
-- **Description:** Detects `curl ... | sh` or `wget ... | bash` patterns inside skill bodies or tool descriptions, which execute unverified remote code.
+- **Description:** Detects `curl ... | sh`, `wget ... | bash`, `bash <(curl ...)`, `sudo`/`env` wrappers, and line-continued remote script pipes inside skill bodies, tool titles, or tool/parameter descriptions, which execute unverified remote code.
 - **How to fix:** Prefer pinned package managers, checksum verification, or inspectable scripts.
 
 ## Mcp Rules
@@ -139,7 +139,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
-- **Description:** An `mcpServers` entry uses `type: "sse"` or a URL ending with `/sse`.
+- **Description:** An `mcpServers`, VS Code `servers`, or Codex `config.toml` `[mcp_servers.<name>]` entry uses `type: "sse"` or a URL ending with `/sse`.
 - **How to fix:** Switch to a Streamable HTTP endpoint (`type: "http"` / `/mcp`).
 
 ### MCP_CONFIG_INVALID_SERVER
@@ -148,7 +148,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
-- **Description:** An entry in `mcpServers` is malformed: not an object, missing both `command` and `url`, non-string-list `args`, or non-string-map `env`.
+- **Description:** An entry in `mcpServers`, VS Code `servers`, or Codex `config.toml` `[mcp_servers.<name>]` is malformed: not an object, missing both `command` and `url`, non-string-list `args`, or non-string-map `env`.
 - **How to fix:** Fix the server definition to specify a valid `command` or `url`, `args`, and `env`.
 
 ### MCP_CONFLICTING_ANNOTATIONS
@@ -157,7 +157,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
-- **Description:** Tool declares both `readOnlyHint: true` and `destructiveHint: true`.
+- **Description:** Tool declares both `readOnlyHint: true` and `destructiveHint: true`, or sets `readOnlyHint: true` on a tool whose name or description indicates mutating or destructive state changes (including Python snake_case `ToolAnnotations` and module-level annotation constants).
 - **How to fix:** Set `destructiveHint: false` on read-only tools or `readOnlyHint: false` on writes.
 
 ### MCP_DEPRECATED_SSE_TRANSPORT
@@ -283,7 +283,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `heuristic`
 - **Category:** `mcp`
 - **Spec / source:** MCP Security
-- **Description:** Tool name or `destructiveHint: true` suggests irreversible side effects without confirmation/dry-run documentation or parameters (English or Chinese). Explicit `destructiveHint: false` or `readOnlyHint: true` annotations (without a conflicting `destructiveHint: true`) suppress name-only hits.
+- **Description:** Tool name, destructive description cues (including mild-named destructive tools), or `destructiveHint: true` suggests irreversible side effects without confirmation/dry-run documentation or parameters (English or Chinese). Explicit `destructiveHint: false` or `readOnlyHint: true` annotations (without a conflicting `destructiveHint: true`) suppress name/description-only hits.
 - **How to fix:** Document confirmation requirements and/or add `dry_run` / `confirm` parameters.
 
 ### MCP_SHORT_DESCRIPTION
@@ -412,7 +412,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Category:** `skill`
 - **Spec / source:** agentskills.io
 - **Description:** Skill omits guidance stating when NOT to trigger (English or CJK cues).
-- **How to fix:** Add a brief boundary section such as 'Do not use for...' / '不要用于...'.
+- **How to fix:** Add a brief negative boundary section (e.g. 'Do not use for...').
 
 ### SKILL_MISSING_DESCRIPTION
 
@@ -503,7 +503,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `heuristic`
 - **Category:** `conflict`
 - **Spec / source:** Trigger Routing
-- **Description:** Pairwise Jaccard or TF-IDF cosine similarity exceeds the high threshold (heuristic; tool-tool pairs with opposing CRUD verbs are skipped unless descriptions are nearly identical).
+- **Description:** Pairwise Jaccard or TF-IDF cosine similarity exceeds the high threshold (heuristic; tool-tool pairs with opposing CRUD verbs are skipped unless descriptions are nearly identical; pair order is canonicalized for stable fingerprints across reordering).
 - **How to fix:** Differentiate trigger descriptions and add explicit negative boundaries.
 
 ### COLLISION_MODERATE
@@ -512,7 +512,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `heuristic`
 - **Category:** `conflict`
 - **Spec / source:** Trigger Routing
-- **Description:** Pairwise Jaccard or TF-IDF cosine similarity exceeds the moderate threshold (heuristic; tool-tool pairs with opposing CRUD verbs are skipped unless descriptions are nearly identical).
+- **Description:** Pairwise Jaccard or TF-IDF cosine similarity exceeds the moderate threshold (heuristic; tool-tool pairs with opposing CRUD verbs are skipped unless descriptions are nearly identical; pair order is canonicalized for stable fingerprints across reordering).
 - **How to fix:** Clarify distinct trigger keywords and add negative scope boundaries.
 
 ## Budget Rules

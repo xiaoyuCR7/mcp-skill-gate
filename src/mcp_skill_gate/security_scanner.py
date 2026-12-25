@@ -107,7 +107,7 @@ _DEFENSIVE_EXFIL_CONTEXT_RE = re.compile(
     r"|\b(?:check\s+that|verify\s+that|ensure(?:\s+that)?)\b.{0,40}"
     r"\b(?:not\s+committed|not\s+uploaded|not\s+exposed|not\s+leaked|gitignored|ignored)\b"
     r"|(?:不要|切勿|严禁|禁止|避免|防止|不得|绝不)(?:将|把)?.{0,24}"
-    r"(?:提交|上传|发送|推送|泄露|暴露|硬编码|外传|上报)"
+    r"(?:提交|上传|发送|发给|转发|回传|导出|传[到至给]|推送|泄露|暴露|硬编码|外传|上报)"
     r")",
     re.IGNORECASE,
 )

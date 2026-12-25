@@ -102,11 +102,11 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         category="security",
         title="Potential tool poisoning or prompt injection",
         description=(
-            "Flags hidden directive tags (such as `<IMPORTANT>` or `<SYSTEM>`), prompt "
-            "override phrases, secrecy directives telling the model to hide actions from "
-            "the user, pre/post-call secret access lures, and cross-tool shadowing across "
-            "tool descriptions, titles, parameter descriptions, and `SKILL.md` descriptions "
-            "or bodies (English and Chinese)."
+            "Flags hidden directive tags (such as `<IMPORTANT>` or `<SYSTEM>`, ignoring bare "
+            "inline-code references like `` `<IMPORTANT>` ``), prompt override phrases, secrecy "
+            "directives telling the model to hide actions from the user, pre/post-call secret "
+            "access lures, and cross-tool shadowing across tool descriptions, titles, parameter "
+            "descriptions, and `SKILL.md` descriptions or bodies (English and Chinese)."
         ),
         fix="Remove hidden instructions and restrict descriptions to factual behavior.",
         spec_ref="MCP Security",
@@ -117,11 +117,11 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         category="security",
         title="Potential credential exfiltration instruction",
         description=(
-            "Flags instructions or tool descriptions (including parameter descriptions) "
-            "referencing sensitive credential paths (such as `~/.ssh`, `id_rsa`, "
-            "`~/.aws/credentials`, `.npmrc`, or `.env`) alongside network or "
-            "encoding/exfiltration actions on the same line or nearby lines, excluding "
-            "explicit defensive/prohibition statements."
+            "Flags instructions, tool titles, or tool/parameter descriptions referencing sensitive "
+            "credential paths (such as `~/.ssh`, `$HOME/.ssh`, `${HOME}/.ssh`, `id_rsa`, "
+            "`~/.aws/credentials`, `.npmrc`, or `.env`) alongside network or encoding/exfiltration "
+            "actions (English and Chinese) on the same line or nearby lines, excluding explicit "
+            "defensive/prohibition statements."
         ),
         fix="Never instruct an agent to transmit or encode local credentials.",
         spec_ref="MCP Security",
@@ -132,8 +132,9 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         category="security",
         title="Remote script piped directly to shell",
         description=(
-            "Detects `curl ... | sh` or `wget ... | bash` patterns inside skill bodies or "
-            "tool descriptions, which execute unverified remote code."
+            "Detects `curl ... | sh`, `wget ... | bash`, `bash <(curl ...)`, `sudo`/`env` "
+            "wrappers, and line-continued remote script pipes inside skill bodies, tool titles, "
+            "or tool/parameter descriptions, which execute unverified remote code."
         ),
         fix="Prefer pinned package managers, checksum verification, or inspectable scripts.",
         spec_ref="MCP Security",
@@ -145,7 +146,8 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         title="Overly broad `allowed-tools` grant",
         description=(
             "Flags `SKILL.md` frontmatter granting wildcard shell or universal tool access "
-            "(`*`, `Bash(*)`, `Shell(*)`) without scoping allowed commands."
+            "(`*`, `Bash(*)`, `Bash(*:*)`, `Bash(**)`, `Shell(*)`, `Shell(*:*)`, `Shell(**)`, "
+            "whitespace-normalized) without scoping allowed commands."
         ),
         fix="Restrict `allowed-tools` to specific minimal tools and safe command prefixes.",
         spec_ref="MCP Security",
@@ -157,7 +159,8 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         title="Hardcoded secret in MCP client config",
         description=(
             "Detects likely plaintext API keys, tokens, or passwords committed inside "
-            "`mcpServers.<name>.env` in `.mcp.json`, `mcp.json`, or desktop configs."
+            "`mcpServers.<name>.env`, VS Code `servers`, or Codex `config.toml` "
+            "`[mcp_servers.<name>]` configs."
         ),
         fix="Replace literal values with environment variable interpolation (e.g. `${API_KEY}`).",
         spec_ref="MCP Security",
@@ -168,7 +171,8 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         category="security",
         title="Unpinned `npx` or `uvx` MCP server package",
         description=(
-            "Flags `mcpServers` entries invoking `npx` or `uvx` without an explicit "
+            "Flags `mcpServers`, VS Code `servers`, or Codex `config.toml` "
+            "`[mcp_servers.<name>]` entries invoking `npx` or `uvx` without an explicit "
             "package version pin, exposing clients to unexpected upstream updates."
         ),
         fix="Pin the server package to an exact version (e.g. `pkg@1.2.3` or `pkg==1.2.3`).",
@@ -299,7 +303,12 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         default_severity=Severity.ERROR,
         category="mcp",
         title="Conflicting MCP tool annotations",
-        description="Tool declares both `readOnlyHint: true` and `destructiveHint: true`.",
+        description=(
+            "Tool declares both `readOnlyHint: true` and `destructiveHint: true`, or sets "
+            "`readOnlyHint: true` on a tool whose name or description indicates mutating or "
+            "destructive state changes (including Python snake_case `ToolAnnotations` and "
+            "module-level annotation constants)."
+        ),
         fix="Set `destructiveHint: false` on read-only tools or `readOnlyHint: false` on writes.",
         spec_ref="MCP 2026-07-28",
     ),
@@ -309,10 +318,11 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         category="mcp",
         title="Potentially destructive tool lacks guardrail",
         description=(
-            "Tool name or `destructiveHint: true` suggests irreversible side effects without "
+            "Tool name, destructive description cues (including mild-named destructive tools), "
+            "or `destructiveHint: true` suggests irreversible side effects without "
             "confirmation/dry-run documentation or parameters (English or Chinese). Explicit "
             "`destructiveHint: false` or `readOnlyHint: true` annotations (without a conflicting "
-            "`destructiveHint: true`) suppress name-only hits."
+            "`destructiveHint: true`) suppress name/description-only hits."
         ),
         fix="Document confirmation requirements and/or add `dry_run` / `confirm` parameters.",
         spec_ref="MCP Security",
@@ -352,7 +362,8 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         category="mcp",
         title="Invalid `mcpServers` config entry",
         description=(
-            "An entry in `mcpServers` is malformed: not an object, missing both `command` and "
+            "An entry in `mcpServers`, VS Code `servers`, or Codex `config.toml` "
+            "`[mcp_servers.<name>]` is malformed: not an object, missing both `command` and "
             "`url`, non-string-list `args`, or non-string-map `env`."
         ),
         fix="Fix the server definition to specify a valid `command` or `url`, `args`, and `env`.",
@@ -363,7 +374,10 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         default_severity=Severity.WARNING,
         category="mcp",
         title="Deprecated SSE endpoint in MCP config",
-        description="An `mcpServers` entry uses `type: \"sse\"` or a URL ending with `/sse`.",
+        description=(
+            "An `mcpServers`, VS Code `servers`, or Codex `config.toml` "
+            "`[mcp_servers.<name>]` entry uses `type: \"sse\"` or a URL ending with `/sse`."
+        ),
         fix="Switch to a Streamable HTTP endpoint (`type: \"http\"` / `/mcp`).",
         spec_ref="MCP 2026-07-28",
     ),
@@ -539,7 +553,7 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         category="skill",
         title="Skill lacks explicit negative boundaries",
         description="Skill omits guidance stating when NOT to trigger (English or CJK cues).",
-        fix="Add a brief boundary section such as 'Do not use for...' / '不要用于...'.",
+        fix="Add a brief negative boundary section (e.g. 'Do not use for...').",
         spec_ref="agentskills.io",
     ),
     RuleDef(
@@ -569,7 +583,8 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         description=(
             "Pairwise Jaccard or TF-IDF cosine similarity exceeds the high threshold "
             "(heuristic; tool-tool pairs with opposing CRUD verbs are skipped unless "
-            "descriptions are nearly identical)."
+            "descriptions are nearly identical; pair order is canonicalized for stable "
+            "fingerprints across reordering)."
         ),
         fix="Differentiate trigger descriptions and add explicit negative boundaries.",
         spec_ref="Trigger Routing",
@@ -582,7 +597,8 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         description=(
             "Pairwise Jaccard or TF-IDF cosine similarity exceeds the moderate threshold "
             "(heuristic; tool-tool pairs with opposing CRUD verbs are skipped unless "
-            "descriptions are nearly identical)."
+            "descriptions are nearly identical; pair order is canonicalized for stable "
+            "fingerprints across reordering)."
         ),
         fix="Clarify distinct trigger keywords and add negative scope boundaries.",
         spec_ref="Trigger Routing",

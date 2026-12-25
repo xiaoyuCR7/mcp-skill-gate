@@ -104,9 +104,9 @@ Then add the [GitHub Action](#github-action-actionyml) or [`pre-commit` hook](#p
 | Area | Examples | Rules |
 | :--- | :--- | :--- |
 | **Agent Skills** (`SKILL.md`, agentskills.io) | missing or invalid `name`/`description`, name ≠ directory, broken relative links, vague descriptions, no "when *not* to use" boundary | `SKILL_*` |
-| **MCP tools** (Python, TS/JS, JSON/JSONC, `server.json`) | missing descriptions, untyped or loose schemas, invalid `outputSchema`, conflicting `readOnlyHint`/`destructiveHint`, destructive tools without guardrails, deprecated HTTP+SSE (incl. Zod, Valibot, ArkType, TypeBox, `Annotated`/`Field`) | `MCP_*` |
-| **Security** | hidden/bidi Unicode, `<IMPORTANT>`-style tool poisoning, credential-exfiltration lures, `curl \| sh`, `allowed-tools: *`, plaintext secrets and unpinned `npx`/`uvx` in `mcpServers` / Codex `config.toml` | `SEC_*`, `MCP_CONFIG_*` |
-| **Trigger collisions** | skills/tools whose descriptions overlap enough to confuse routing (Jaccard + TF-IDF, English and Chinese, opposing-verb disambiguation) | `COLLISION_*` |
+| **MCP tools** (Python, TS/JS, JSON/JSONC, `server.json`) | missing descriptions, untyped or loose schemas, invalid `outputSchema`, conflicting or misleading `readOnlyHint`/`destructiveHint`, mild-named destructive tools without guardrails, deprecated HTTP+SSE (incl. Zod `.int()`/`.enum()`/`.default()`, Valibot, ArkType, TypeBox, `Annotated`/`Field`, Python type aliases & snake_case/constant `ToolAnnotations`) | `MCP_*` |
+| **Security** | hidden/bidi Unicode, `<IMPORTANT>`-style tool poisoning (ignoring bare inline code), credential-exfiltration lures (incl. `$HOME/.ssh`, tool titles, CJK patterns), `curl \| sh` / `bash <(curl ...)`, `allowed-tools` wildcards (`*`, `Bash(*:*)`, `Bash(**)`), plaintext secrets and unpinned `npx`/`uvx` in `mcpServers` / direct Codex `config.toml` | `SEC_*`, `MCP_CONFIG_*` |
+| **Trigger collisions** | skills/tools whose descriptions overlap enough to confuse routing (Jaccard + TF-IDF, English and Chinese, opposing-verb disambiguation, canonical pair order for stable fingerprints) | `COLLISION_*` |
 | **Context budget** | per-tool and per-server token footprint, with a `--max-catalog-tokens` gate | `MCP_*_BLOAT` |
 
 There are 51 rules in total. Run `mcp-skill-gate rules` or browse [`docs/RULES.md`](docs/RULES.md). Parser and scanner details are in [`docs/CHECKS.md`](docs/CHECKS.md).
@@ -159,11 +159,13 @@ skill-eval.yaml ──► eval (replay recorded responses) ──► precision /
 mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
   --cassette examples/eval_suite/sample.cassette.jsonl --mode strict --fail-on-failure
 
-# Gate on routing regressions, cost jumps, or new lint warnings between two runs
+# Gate on routing regressions, cost jumps, or new lint warnings / breaking schema changes
 mcp-skill-gate diff examples/eval_suite/baseline.json examples/eval_suite/candidate.json \
   --max-cost-delta-pct 20 --fail-on-regression
 mcp-skill-gate diff lint-base.json lint-cand.json --fail-on warning --fail-on-regression
 ```
+
+Lint diffs also detect added/removed tools and skills, annotation changes, and breaking parameter schema changes (`param_removed`, `param_made_required`, `param_type_changed`, `param_default_removed`), emitting `LINT_REGRESSION` (distinct from `EVAL_REGRESSION`) in SARIF output.
 
 ```text
 mcp-skill-gate Regression Diff (eval)  [REGRESSION]
@@ -290,24 +292,24 @@ Use the bundled dogfood skill [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skil
 
 | Repository | Languages | Tools / Skills | Findings | Collisions | Runtime |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `modelcontextprotocol/typescript-sdk` (full, `09a097d`) | TypeScript + `SKILL.md` | 123 tools / 7 skills | 56 | 13 | 770.0 ms |
-| `modelcontextprotocol/servers` (`27190e1`) | TypeScript + Python + `SKILL.md` | 73 tools / 11 skills | 56 | 30 | 523.2 ms |
-| `modelcontextprotocol/python-sdk` (`examples/`, `528341b`) | Python | 161 tools | 101 | 56 | 217.8 ms |
-| `PrefectHQ/fastmcp` (`examples/`, `51714f3`) | Python + `SKILL.md` | 163 tools / 2 skills | 33 | 19 | 201.2 ms |
-| `anthropics/skills` (`719bc4d`) | `SKILL.md` | 20 skills | 16 | 0 | 526.2 ms |
+| `modelcontextprotocol/typescript-sdk` (full, `09a097d`) | TypeScript + `SKILL.md` | 123 tools / 7 skills | 56 | 13 | 1088.8 ms |
+| `modelcontextprotocol/servers` (`27190e14`) | TypeScript + Python + `SKILL.md` | 73 tools / 11 skills | 56 | 30 | 740.2 ms |
+| `modelcontextprotocol/python-sdk` (`examples/`, `528341b`) | Python | 161 tools | 101 | 56 | 252.4 ms |
+| `PrefectHQ/fastmcp` (`examples/`, `45c67f3`) | Python + `SKILL.md` | 163 tools / 2 skills | 33 | 19 | 268.4 ms |
+| `anthropics/skills` (`719bc4d`) | `SKILL.md` | 20 skills | 16 | 0 | 770.5 ms |
 
 ---
 
 ## Roadmap
 
 ### Shipped in `v0.1.0` & `Unreleased`
-- Layer 0 static lint (`SKILL.md`, Python/TS/JS/JSON/JSONC MCP tools, Standard Schema Valibot/ArkType/TypeBox, `server.json`, `mcpServers` + VS Code/Claude/Codex `config.toml`, Jaccard + TF-IDF trigger collisions with ASCII + CJK bigrams and opposing-verb disambiguation)
-- Static security scanner (hidden Unicode, tool poisoning, cross-tool shadowing, credential exfiltration including code-block/backtick payloads, unsafe shell pipes, broad `allowed-tools`, hardcoded config secrets, unpinned `npx`/`uvx`, English + Chinese patterns)
+- Layer 0 static lint (`SKILL.md`, Python/TS/JS/JSON/JSONC MCP tools, Python type aliases & snake_case/constant `ToolAnnotations`, Zod `.int()`/`.enum()`/`.literal()`/`.default()`, Standard Schema Valibot/ArkType/TypeBox, `server.json`, `mcpServers` + VS Code/Claude/direct Codex `config.toml`, Jaccard + TF-IDF trigger collisions with ASCII + CJK bigrams, opposing-verb disambiguation, and canonical pair ordering)
+- Static security scanner (hidden Unicode, tool poisoning ignoring bare inline-code tags, cross-tool shadowing, misleading `readOnlyHint: true`, mild-named destructive tools, credential exfiltration including code-block/backtick payloads/`$HOME/.ssh`/tool titles/symmetric CJK patterns, unsafe shell pipes incl. `bash <(curl ...)`, broad `allowed-tools`, hardcoded config secrets, unpinned `npx`/`uvx`)
 - Context token footprint report, top-5 heaviest entries, and `--max-catalog-tokens` / `max_catalog_tokens` budget gate
-- Safe deterministic `mcp-skill-gate lint --fix` (with `--dry-run`) for `SKILL.md` name normalization, JSON `outputSchema: null`, and empty loose object schemas
+- Safe deterministic `mcp-skill-gate lint --fix` (with `--dry-run`) for column-0 `SKILL.md` name normalization, JSON snake_case/scoped `outputSchema: null`, and empty loose object schemas, plus circular symlink loop guards across scanners
 - `mcp-skill-gate lint --installed` (Claude Code, Codex, Cursor, VS Code, Windsurf, Gemini CLI, GitHub Copilot, `.agents`, symlink dedup, per-client scoping), inline ignores, `per_file_ignores`, CLI filters (`--category`, `--min-severity`, `--min-confidence`, `--fail-on-confidence`, `--fail-on-empty`), `mcp-skill-gate rules`, [`docs/RULES.md`](docs/RULES.md), and official skill [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skill-gate/SKILL.md)
 - `.mcp-skill-gate.yaml` upward auto-discovery, `mcp-skill-gate init [--eval]`, baseline suppression, and `.pre-commit-hooks.yaml`
-- Pydantic-free YAML eval suite loader (`spec.py`, [`docs/EVAL.md`](docs/EVAL.md)) with flexible `arg_checks` matchers, `--tag`, `--runs` (`pass@k` / `pass^k`), JSONL cassette `record`/`update`/`replay`/`strict` with atomic dedup and `catalog_sha` drift detection, OpenAI/Anthropic/local HTTP recording backends (schema sanitization, retry/backoff, optional `--two-stage`), and lint/eval regression diff gate (`diff.py`, `--fail-on warning`)
+- Pydantic-free YAML eval suite loader (`spec.py`, [`docs/EVAL.md`](docs/EVAL.md)) with flexible `arg_checks` matchers, `--tag`, `--runs` (`pass@k` / `pass^k`), JSONL cassette `record`/`update`/`replay`/`strict` with atomic dedup and `catalog_sha` drift detection, OpenAI/Anthropic/local HTTP recording backends (schema sanitization, retry/backoff, optional `--two-stage`), and lint/eval regression diff gate (`diff.py`, `--fail-on warning`, catalog/breaking schema diff, `LINT_REGRESSION` SARIF rule)
 - Reporters: `terminal`, `json`, `pr-comment`, `junit`, `sarif` (with `partialFingerprints` & `helpUri`), `html` (light/dark, inline SVG, zero JS/CDN)
 - Hardened composite `action.yml`, wheel-bundled demo fixtures, OS/Python CI matrix, top-level Python SDK exports, and PyPI Trusted Publishing release workflow
 

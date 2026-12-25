@@ -78,12 +78,8 @@ def _sort_findings(findings: list[Any]) -> list[Any]:
     )
 
 
-def _md_cell(text: str) -> str:
-    return str(text).replace("|", r"\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-
-
 def _escape_md_cell(text: str) -> str:
-    return _md_cell(text)
+    return str(text).replace("|", r"\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
 
 def _sarif_uri(path_str: str) -> str:
@@ -628,8 +624,11 @@ def format_eval_pr_comment(report: EvalReport) -> str:
         res = "PASS" if r.passed else "FAIL"
         skill = r.trace.selected_skill or "—"
         tools = ", ".join(c.name for c in r.trace.called_tools) or "—"
-        fail_text = "; ".join(r.failures) if r.failures else "—"
-        lines.append(f"| `{r.case.id}` | **{res}** | `{skill}` | `{tools}` | {fail_text} |")
+        fail_text = _escape_md_cell("; ".join(r.failures)) if r.failures else "—"
+        lines.append(
+            f"| `{_escape_md_cell(r.case.id)}` | **{res}** | `{_escape_md_cell(skill)}` | "
+            f"`{_escape_md_cell(tools)}` | {fail_text} |"
+        )
     return "\n".join(lines)
 
 

@@ -104,9 +104,9 @@ mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
 | 领域 | 示例 | 规则 |
 | :--- | :--- | :--- |
 | **Agent Skills**（`SKILL.md`，agentskills.io） | `name`/`description` 缺失或不合法、名称与目录不一致、相对链接失效、描述过于模糊、缺少"何时不要使用"的边界说明 | `SKILL_*` |
-| **MCP 工具**（Python、TS/JS、JSON/JSONC、`server.json`） | 缺少描述、Schema 无类型或过于宽松、`outputSchema` 非法、`readOnlyHint`/`destructiveHint` 冲突、破坏性工具缺少防护、使用已废弃的 HTTP+SSE（支持 Zod、Valibot、ArkType、TypeBox、`Annotated`/`Field`） | `MCP_*` |
-| **安全** | 隐藏/双向 Unicode、`<IMPORTANT>` 式工具投毒、密钥外泄诱导、`curl \| sh`、`allowed-tools: *`、`mcpServers` / Codex `config.toml` 中的明文密钥和未锁版本的 `npx`/`uvx` | `SEC_*`、`MCP_CONFIG_*` |
-| **触发冲突** | 描述重叠到足以干扰路由的技能/工具（Jaccard + TF-IDF，支持中英文，自动区分反义动词） | `COLLISION_*` |
+| **MCP 工具**（Python、TS/JS、JSON/JSONC、`server.json`） | 缺少描述、Schema 无类型或过于宽松、`outputSchema` 非法、`readOnlyHint`/`destructiveHint` 冲突或误标、温和命名破坏性工具缺少防护、使用已废弃的 HTTP+SSE（支持 Zod `.int()`/`.enum()`/`.default()`、Valibot、ArkType、TypeBox、`Annotated`/`Field`、Python 类型别名与 snake_case/常量 `ToolAnnotations`） | `MCP_*` |
+| **安全** | 隐藏/双向 Unicode、`<IMPORTANT>` 式工具投毒（忽略裸行内代码引用）、密钥外泄诱导（含 `$HOME/.ssh`、工具标题、中英文模式）、`curl \| sh` / `bash <(curl ...)`、过宽 `allowed-tools`（`*`、`Bash(*:*)`、`Bash(**)`）、`mcpServers` / 直连 Codex `config.toml` 中的明文密钥和未锁版本的 `npx`/`uvx` | `SEC_*`、`MCP_CONFIG_*` |
+| **触发冲突** | 描述重叠到足以干扰路由的技能/工具（Jaccard + TF-IDF，支持中英文，自动区分反义动词，按规范化顺序保证指纹稳定） | `COLLISION_*` |
 | **上下文预算** | 单个工具和单个 Server 的 Token 占用，可用 `--max-catalog-tokens` 设门禁 | `MCP_*_BLOAT` |
 
 共 51 条规则。运行 `mcp-skill-gate rules` 或查看 [`docs/RULES.md`](docs/RULES.md)；解析器与扫描器的实现细节见 [`docs/CHECKS.md`](docs/CHECKS.md)。
@@ -159,11 +159,13 @@ skill-eval.yaml ──► eval（回放录制的响应）──► 精确率 / �
 mcp-skill-gate eval examples/eval_suite/skill-eval.yaml \
   --cassette examples/eval_suite/sample.cassette.jsonl --mode strict --fail-on-failure
 
-# 对比两次运行，在路由回归、成本暴涨或新增 Lint 警告时拦截
+# 对比两次运行，在路由回归、成本暴涨或新增 Lint 警告 / 破坏性 Schema 变更时拦截
 mcp-skill-gate diff examples/eval_suite/baseline.json examples/eval_suite/candidate.json \
   --max-cost-delta-pct 20 --fail-on-regression
 mcp-skill-gate diff lint-base.json lint-cand.json --fail-on warning --fail-on-regression
 ```
+
+Lint 对比还会检测工具/技能的增删、注解变更与破坏性参数 Schema 变更（`param_removed`、`param_made_required`、`param_type_changed`、`param_default_removed`），并在 SARIF 输出中使用独立的 `LINT_REGRESSION` 规则 ID（区别于 `EVAL_REGRESSION`）。
 
 ```text
 mcp-skill-gate Regression Diff (eval)  [REGRESSION]
@@ -290,24 +292,24 @@ repos:
 
 | 仓库 | 语言 | 工具 / 技能数 | Findings | Collisions | 耗时 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `modelcontextprotocol/typescript-sdk`（全量，`09a097d`） | TypeScript + `SKILL.md` | 123 tools / 7 skills | 56 | 13 | 770.0 ms |
-| `modelcontextprotocol/servers`（`27190e1`） | TypeScript + Python + `SKILL.md` | 73 tools / 11 skills | 56 | 30 | 523.2 ms |
-| `modelcontextprotocol/python-sdk`（`examples/`，`528341b`） | Python | 161 tools | 101 | 56 | 217.8 ms |
-| `PrefectHQ/fastmcp`（`examples/`，`51714f3`） | Python + `SKILL.md` | 163 tools / 2 skills | 33 | 19 | 201.2 ms |
-| `anthropics/skills`（`719bc4d`） | `SKILL.md` | 20 skills | 16 | 0 | 526.2 ms |
+| `modelcontextprotocol/typescript-sdk`（全量，`09a097d`） | TypeScript + `SKILL.md` | 123 tools / 7 skills | 56 | 13 | 1088.8 ms |
+| `modelcontextprotocol/servers`（`27190e14`） | TypeScript + Python + `SKILL.md` | 73 tools / 11 skills | 56 | 30 | 740.2 ms |
+| `modelcontextprotocol/python-sdk`（`examples/`，`528341b`） | Python | 161 tools | 101 | 56 | 252.4 ms |
+| `PrefectHQ/fastmcp`（`examples/`，`45c67f3`） | Python + `SKILL.md` | 163 tools / 2 skills | 33 | 19 | 268.4 ms |
+| `anthropics/skills`（`719bc4d`） | `SKILL.md` | 20 skills | 16 | 0 | 770.5 ms |
 
 ---
 
 ## 路线图
 
 ### `v0.1.0` 与 `Unreleased` 已上线
-- Layer 0 静态检查（`SKILL.md`、Python / TS / JS / JSON / JSONC MCP 工具 schema、Standard Schema Valibot/ArkType/TypeBox、`server.json`、`mcpServers` 与 VS Code/Claude/Codex `config.toml` 配置、ASCII + CJK 双字 Jaccard/TF-IDF 触发冲突检测与反义动词消歧）
-- 静态安全扫描（隐藏 Unicode、工具投毒、跨工具劫持、凭据外泄含代码块/反引号载荷、`curl | sh`、过宽 `allowed-tools`、明文密钥、未锁定 `npx`/`uvx`，支持中英文检测模式）
+- Layer 0 静态检查（`SKILL.md`、Python / TS / JS / JSON / JSONC MCP 工具 schema、Python 类型别名与 snake_case/常量 `ToolAnnotations`、Zod `.int()`/`.enum()`/`.literal()`/`.default()`、Standard Schema Valibot/ArkType/TypeBox、`server.json`、`mcpServers` 与 VS Code/Claude/直连 Codex `config.toml` 配置、ASCII + CJK 双字 Jaccard/TF-IDF 触发冲突检测、反义动词消歧与规范化配对顺序）
+- 静态安全扫描（隐藏 Unicode、忽略裸行内代码标签的工具投毒检测、跨工具劫持、`readOnlyHint: true` 误标、温和命名破坏性工具、凭据外泄含代码块/反引号载荷/`$HOME/.ssh`/工具标题/对称中文模式、`curl | sh` 与 `bash <(curl ...)`、过宽 `allowed-tools`、明文密钥、未锁定 `npx`/`uvx`）
 - 上下文 Token 占用榜单与 `--max-catalog-tokens` / `max_catalog_tokens` 预算门禁
-- 安全的确定性 `mcp-skill-gate lint --fix`（支持 `--dry-run`）：自动规范化 `SKILL.md` 名称、移除 JSON `outputSchema: null`、收紧空对象 `inputSchema`
+- 安全的确定性 `mcp-skill-gate lint --fix`（支持 `--dry-run`）：第 0 列锚定的 `SKILL.md` 名称规范化、snake_case 与作用域精确匹配的 JSON `outputSchema: null` 移除、空对象 `inputSchema` 收紧，以及全扫描器循环符号链接防护
 - `mcp-skill-gate lint --installed` 本机体检（Claude Code、Codex、Cursor、VS Code、Windsurf、Gemini CLI、GitHub Copilot、`.agents`、符号链接去重与按客户端隔离）、行内忽略、`per_file_ignores`、过滤参数（`--category`、`--min-severity`、`--min-confidence`、`--fail-on-confidence`、`--fail-on-empty`）、`mcp-skill-gate rules`、[`docs/RULES.md`](docs/RULES.md) 与官方技能 [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skill-gate/SKILL.md)
 - `.mcp-skill-gate.yaml` 向上自动发现、`mcp-skill-gate init [--eval]`、基线抑制与 `.pre-commit-hooks.yaml`
-- 无 Pydantic 的 YAML 评测套件加载器（`spec.py`，[`docs/EVAL.md`](docs/EVAL.md)），支持弹性 `arg_checks` 匹配器、`--tag`、`--runs`（`pass@k` / `pass^k`）、带原子去重与 `catalog_sha` 漂移检测的 `record`/`update`/`replay`/`strict` JSONL 磁带、OpenAI/Anthropic/本地 HTTP 后端（Schema 清洗、重试退避、`--two-stage` 两阶段评测）及 lint/eval 回归对比门禁（`diff.py`、`--fail-on warning`）
+- 无 Pydantic 的 YAML 评测套件加载器（`spec.py`，[`docs/EVAL.md`](docs/EVAL.md)），支持弹性 `arg_checks` 匹配器、`--tag`、`--runs`（`pass@k` / `pass^k`）、带原子去重与 `catalog_sha` 漂移检测的 `record`/`update`/`replay`/`strict` JSONL 磁带、OpenAI/Anthropic/本地 HTTP 后端（Schema 清洗、重试退避、`--two-stage` 两阶段评测）及 lint/eval 回归对比门禁（`diff.py`、`--fail-on warning`、目录与破坏性 Schema 变更检测、`LINT_REGRESSION` SARIF 规则）
 - 报告器：`terminal`、`json`、`pr-comment`、`junit`、`sarif`（含 `partialFingerprints` 与 `helpUri`）、`html`（明暗主题、内联 SVG、零 JS / 零 CDN）
 - 加固版复合 `action.yml`、包内嵌演示固件、多系统多 Python 版本 CI 矩阵、顶层 Python SDK 导出及 PyPI Trusted Publishing 发版工作流
 

@@ -909,12 +909,12 @@ def _line_of(src: str, offset: int) -> int:
     return src.count("\n", 0, offset) + 1
 
 
-def extract_ts_tools(raw: str, rel_path: str) -> list[ToolSpec]:
+def extract_ts_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> list[ToolSpec]:
     """Extract ToolSpec definitions from a TypeScript/JavaScript source string."""
     if not _TOOL_NAME_FILTER_RE.search(raw):
         return []
 
-    clean = _mask_comments(raw.replace("\r\n", "\n"))
+    clean = _clean if _clean is not None else _mask_comments(raw.replace("\r\n", "\n"))
     str_consts, obj_consts, zod_consts, arr_consts, obj_raw_consts = _collect_local_consts(clean)
     tools: list[ToolSpec] = []
     seen_keys: set[tuple[str, int]] = set()
@@ -1167,6 +1167,6 @@ def scan_ts_js_mcp_files(
                 )
             )
 
-        tools.extend(extract_ts_tools(raw, rel_path))
+        tools.extend(extract_ts_tools(raw, rel_path, _clean=clean))
 
     return tools, findings
