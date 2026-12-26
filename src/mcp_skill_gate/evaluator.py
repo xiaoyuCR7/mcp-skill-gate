@@ -281,13 +281,32 @@ class OfflineHeuristicBackend:
         )
 
 
-def _catalog_fingerprint(skills: list[SkillSpec], tools: list[ToolSpec]) -> str:
+def _catalog_fingerprint(
+    skills: list[SkillSpec],
+    tools: list[ToolSpec],
+    *,
+    include_skill_body: bool = False,
+) -> str:
     """Compute a deterministic hash of skill/tool definitions so catalog drift breaks replay."""
-    catalog = {
-        "skills": sorted(
+    if include_skill_body:
+        skill_entries = sorted(
+            (
+                (
+                    s.name,
+                    s.description,
+                    hashlib.sha256(s.body.encode("utf-8")).hexdigest()[:16],
+                )
+                for s in skills
+            ),
+            key=lambda item: (item[0], item[1], item[2]),
+        )
+    else:
+        skill_entries = sorted(
             ((s.name, s.description) for s in skills),
             key=lambda item: (item[0], item[1]),
-        ),
+        )
+    catalog = {
+        "skills": skill_entries,
         "tools": sorted(
             ((t.name, t.description, t.input_schema) for t in tools),
             key=lambda item: (item[0], item[1]),
@@ -312,7 +331,9 @@ def build_cassette_request(
         "prompt": case.prompt,
     }
     if skills or tools:
-        request["catalog_sha"] = _catalog_fingerprint(skills or [], tools or [])
+        request["catalog_sha"] = _catalog_fingerprint(
+            skills or [], tools or [], include_skill_body=two_stage
+        )
     if two_stage:
         request["two_stage"] = True
     if run_index > 0:
@@ -390,6 +411,9 @@ class CaseResult:
     budget_ok: bool = True
     runs_passed: int = 1
     runs_total: int = 1
+    aggregate_steps: int | None = None
+    aggregate_tokens: int | None = None
+    aggregate_cost_usd: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -401,9 +425,18 @@ class CaseResult:
             "forbidden_tools": list(self.case.forbidden_tools),
             "actual_skill": self.trace.selected_skill,
             "actual_tools": [c.to_dict() for c in self.trace.called_tools],
-            "steps": self.trace.steps,
-            "tokens": self.trace.input_tokens + self.trace.output_tokens,
-            "cost_usd": round(self.trace.cost_usd, 6),
+            "steps": self.aggregate_steps if self.aggregate_steps is not None else self.trace.steps,
+            "tokens": (
+                self.aggregate_tokens
+                if self.aggregate_tokens is not None
+                else (self.trace.input_tokens + self.trace.output_tokens)
+            ),
+            "cost_usd": round(
+                self.aggregate_cost_usd
+                if self.aggregate_cost_usd is not None
+                else self.trace.cost_usd,
+                6,
+            ),
             "passed": self.passed,
             "trigger_classification": self.trigger_classification,
             "tool_match": self.tool_match,
@@ -488,15 +521,26 @@ class EvalReport:
 
     @property
     def total_steps(self) -> int:
-        return sum(r.trace.steps for r in self.results)
+        return sum(
+            r.aggregate_steps if r.aggregate_steps is not None else r.trace.steps
+            for r in self.results
+        )
 
     @property
     def total_tokens(self) -> int:
-        return sum(r.trace.input_tokens + r.trace.output_tokens for r in self.results)
+        return sum(
+            r.aggregate_tokens
+            if r.aggregate_tokens is not None
+            else (r.trace.input_tokens + r.trace.output_tokens)
+            for r in self.results
+        )
 
     @property
     def total_cost_usd(self) -> float:
-        return sum(r.trace.cost_usd for r in self.results)
+        return sum(
+            r.aggregate_cost_usd if r.aggregate_cost_usd is not None else r.trace.cost_usd
+            for r in self.results
+        )
 
     def should_fail(self) -> bool:
         return self.failed_cases > 0
@@ -702,7 +746,7 @@ def evaluate_suite(
         active_backend.validate_config()
     elif (
         isinstance(active_backend, CassetteBackend)
-        and active_backend.cassette.mode in ("record", "update")
+        and active_backend.cassette.mode == "record"
         and hasattr(active_backend.fallback, "validate_config")
     ):
         active_backend.fallback.validate_config()
@@ -738,9 +782,22 @@ def evaluate_suite(
 
         runs_passed = sum(1 for r in run_results if r.passed)
         representative = next((r for r in run_results if not r.passed), run_results[-1])
+        dedup_failures: list[str] = []
+        seen_fail: set[str] = set()
+        for r in run_results:
+            for msg in r.failures:
+                if msg not in seen_fail:
+                    seen_fail.add(msg)
+                    dedup_failures.append(msg)
+        representative.failures = dedup_failures
         representative.runs_passed = runs_passed
         representative.runs_total = runs
         representative.passed = runs_passed == runs
+        representative.aggregate_steps = sum(r.trace.steps for r in run_results)
+        representative.aggregate_tokens = sum(
+            r.trace.input_tokens + r.trace.output_tokens for r in run_results
+        )
+        representative.aggregate_cost_usd = sum(r.trace.cost_usd for r in run_results)
         results.append(representative)
 
     elapsed_ms = (time.perf_counter() - start) * 1000.0

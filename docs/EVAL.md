@@ -49,6 +49,7 @@ cases:
 - `max_steps` (optional): maximum allowed total steps (`select_skill` + tool calls).
 - `max_cost_usd` (optional): maximum allowed estimated USD cost.
 - `tags` (optional): string tags used with `--tag`.
+- **Strict suite schema validation:** unknown suite/case keys, overlapping `expected_tools`/`forbidden_tools`, contradictory `negative` cases, empty `arg_checks` tool names, and non-finite `max_cost_usd` values fail validation immediately.
 
 ## Flexible `arg_checks` Matchers
 
@@ -65,37 +66,38 @@ Literal values perform exact equality checks (`invoice_id: "INV-1042"`). For res
 
 ## Backends & Two-Stage Skill Evaluation
 
-- **Offline heuristic (default, zero API key):**
-  ```bash
-  mcp-skill-gate eval skill-eval.yaml --fail-on-failure
-  ```
-- **OpenAI-compatible / Anthropic-compatible:**
-  ```bash
-  export OPENAI_API_KEY=...
-  mcp-skill-gate eval skill-eval.yaml --provider openai --model gpt-4o-mini \
-    --cassette eval.cassette.jsonl --mode record --fail-on-failure
-  ```
-  Override `--api-key-env`, `--model`, `--input-cost-per-1m`, and `--output-cost-per-1m` as needed. Tool schemas sent to live providers automatically strip non-standard `pythonType` metadata and normalize untyped `{}` parameters. Transient HTTP `429`/`5xx` and timeout errors retry with exponential backoff.
-- **Local endpoints (Ollama / vLLM / LM Studio):**
-  When `--base-url` targets `localhost`, `127.0.0.1`, `::1`, or `0.0.0.0`, the API key environment variable is optional and the auth header is omitted if unset:
-  ```bash
-  mcp-skill-gate eval skill-eval.yaml --provider openai \
-    --base-url http://127.0.0.1:11434/v1 --model qwen2.5:7b \
-    --cassette local.cassette.jsonl --mode update
-  ```
+- **Backends:**
+  - **Offline heuristic (default, zero API key):**
+    ```bash
+    mcp-skill-gate eval skill-eval.yaml --fail-on-failure
+    ```
+  - **OpenAI-compatible / Anthropic-compatible:**
+    ```bash
+    export OPENAI_API_KEY=...
+    mcp-skill-gate eval skill-eval.yaml --provider openai --model gpt-4o-mini \
+      --cassette eval.cassette.jsonl --mode record --fail-on-failure
+    ```
+    Override `--api-key-env`, `--model`, `--input-cost-per-1m`, and `--output-cost-per-1m` as needed. Tool schemas sent to live providers automatically strip non-standard `pythonType` metadata, normalize untyped `{}` parameters, and add `"items": {"type": "string"}` to bare array schemas. Transient HTTP `408`/`429`/`5xx`/`529`, timeout, connection reset, and incomplete-read errors retry with exponential backoff. `--mode` requires `--cassette`, and live flags (`--model`, `--base-url`, `--api-key-env`, `--two-stage`, `--timeout`, `--input-cost-per-1m`, `--output-cost-per-1m`) are rejected with `--provider offline`.
+  - **Local endpoints (Ollama / vLLM / LM Studio):**
+    When `--base-url` targets `localhost`, `127.0.0.1`, `::1`, or `0.0.0.0`, the API key environment variable is optional and the auth header is omitted if unset:
+    ```bash
+    mcp-skill-gate eval skill-eval.yaml --provider openai \
+      --base-url http://127.0.0.1:11434/v1 --model qwen2.5:7b \
+      --cassette local.cassette.jsonl --mode update
+    ```
 - **Two-stage evaluation (`--two-stage`):**
-  For live providers, when Turn 1 calls `select_skill` without calling an MCP tool yet, Turn 2 feeds back the selected `SKILL.md` body (truncated at 16,000 chars) and exposes only MCP tools so tool selection and argument checks reflect the loaded instructions.
+  For live providers when skills are present, Turn 1 sends **only** the `select_skill` router tool with a router system prompt. Turn 2 injects the selected `SKILL.md` body (truncated at 16,000 chars) and exposes only MCP tools so tool selection and argument checks reflect the loaded instructions. Under `--two-stage`, cassette fingerprints hash `SKILL.md` body contents (`body_sha`) so body edits invalidate stale recordings.
 
 ## Cassette Modes
 
 | Mode | Hit | Drift / Missing | Use Case |
 | --- | --- | --- | --- |
 | `record` | Calls backend and overwrites case entry | Calls backend and records | Refresh all recordings |
-| `update` | Replays without calling backend | Calls backend and updates in place | Incremental update after adding/editing cases |
+| `update` | Replays without calling backend (no eager API key check) | Calls backend and updates in place | Incremental update after adding/editing cases |
 | `replay` | Replays recorded trace | Errors on drift; calls fallback on miss | Local iteration |
 | `strict` | Replays recorded trace | Fails case on drift or miss | Deterministic CI (no API keys) |
 
-Re-recording an existing `case_id` updates the cassette atomically in place so JSONL files never grow unboundedly with duplicate lines.
+Re-recording an existing `case_id` updates the cassette atomically in place and evicts superseded fingerprints so JSONL files never grow unboundedly with duplicate lines.
 
 ## Filtering, Reliability (`pass@k` / `pass^k`), and Diffing
 
@@ -107,7 +109,7 @@ Re-recording an existing `case_id` updates the cassette atomically in place so J
   ```bash
   mcp-skill-gate eval skill-eval.yaml --provider openai --runs 3 --json --output candidate.json
   ```
-  Reports include `pass_at_k` (fraction of cases passing at least 1 of K runs) and `pass_all_k` / `pass^k` (fraction passing all K runs).
+  Reports include `pass_at_k` (fraction of cases passing at least 1 of K runs), `pass_all_k` / `pass^k` (fraction passing all K runs), deduplicated failure messages, and aggregated steps, tokens, and USD cost across all K runs.
 - Gate regressions against a committed baseline:
   ```bash
   mcp-skill-gate diff baseline.json candidate.json --fail-on-regression --max-cost-delta-pct 15

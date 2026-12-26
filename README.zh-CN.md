@@ -7,7 +7,7 @@
 [![CI](https://github.com/xiaoyuCR7/mcp-skill-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaoyuCR7/mcp-skill-gate/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
-[![Status: v0.1.0](https://img.shields.io/badge/version-0.1.0-purple.svg)](CHANGELOG.md)
+[![PyPI](https://img.shields.io/pypi/v/mcp-skill-gate.svg)](https://pypi.org/project/mcp-skill-gate/)
 [![Runtime Deps: PyYAML Only](https://img.shields.io/badge/runtime-PyYAML%20only-green.svg)](pyproject.toml)
 
 ---
@@ -165,7 +165,7 @@ mcp-skill-gate diff examples/eval_suite/baseline.json examples/eval_suite/candid
 mcp-skill-gate diff lint-base.json lint-cand.json --fail-on warning --fail-on-regression
 ```
 
-Lint 对比还会检测工具/技能的增删、注解变更与破坏性参数 Schema 变更（`param_removed`、`param_made_required`、`param_type_changed`、`param_default_removed`），并在 SARIF 输出中使用独立的 `LINT_REGRESSION` 规则 ID（区别于 `EVAL_REGRESSION`）。
+Lint 对比还会检测工具/技能的增删、注解变更与破坏性参数 Schema 变更（`tool_removed`、`param_added_required`、`param_removed`、`param_made_required`、`param_type_changed`、`param_default_removed`），并在 SARIF 输出中使用独立的 `LINT_REGRESSION` 规则 ID（区别于 `EVAL_REGRESSION`）。
 
 ```text
 mcp-skill-gate Regression Diff (eval)  [REGRESSION]
@@ -222,7 +222,7 @@ mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
 
 ### 实时录制评测（`eval --mode record | update`）
 
-内置基于 Python 标准库 `urllib.request` 的零依赖 HTTP 后端，支持 OpenAI 与 Anthropic 兼容接口（API Key 仅从环境变量读取，绝不写入磁带）。发送给在线接口的工具 Schema 会自动剔除非标准的 `pythonType` 字段并规范化空 `{}` 参数；遇到 HTTP `429`/`5xx` 或瞬时超时自动指数退避重试。本地地址（`localhost`、`127.0.0.1`、`::1`、`0.0.0.0`，如 Ollama/vLLM）免必填 API Key。`--mode update` 仅重录新增或漂移用例并原地去重更新 JSONL：
+内置基于 Python 标准库 `urllib.request` 的零依赖 HTTP 后端，支持 OpenAI 与 Anthropic 兼容接口（API Key 仅从环境变量读取，绝不写入磁带）。发送给在线接口的工具 Schema 会自动剔除非标准的 `pythonType` 字段、规范化空 `{}` 参数并为裸数组补全 `"items": {"type": "string"}`；遇到 HTTP `408`/`429`/`5xx`/`529` 或瞬时超时自动指数退避重试。本地地址（`localhost`、`127.0.0.1`、`::1`、`0.0.0.0`，如 Ollama/vLLM）免必填 API Key。`--mode update` 仅重录新增或漂移用例并原地去重更新 JSONL：
 
 ```bash
 export OPENAI_API_KEY="sk-..."
@@ -253,7 +253,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: xiaoyuCR7/mcp-skill-gate@main  # 发布 v0.1.0 tag 后可固定为 @v0.1.0
+      - uses: xiaoyuCR7/mcp-skill-gate@v0.1.0
         with:
           command: lint
           target: .
@@ -268,7 +268,7 @@ jobs:
           sarif_file: mcp-skill-gate.sarif
 ```
 
-同时支持 `config`、`cross-server-collisions`、`category`、`min-severity`、`fail-on-empty`、`min-confidence`、`fail-on-confidence`、`max-catalog-tokens`、`html`、`provider`、`model`、`two-stage`、`tag`、`runs`、`cassette`、`mode`、`candidate`、`max-cost-delta-pct` 等输入参数，以及 `exit-code`、`report-path` 输出。即使设置了 `output`（例如 `sarif` 或 `json`），可读的 Markdown 摘要仍会打印到 Action 日志并写入 `GITHUB_STEP_SUMMARY`。所有输入均通过 `env:` 传入，避免 Shell 注入风险。
+同时支持 `config`、`cross-server-collisions`、`category`、`min-severity`、`fail-on-empty`、`min-confidence`、`fail-on-confidence`、`max-catalog-tokens`、`html`、`markdown`、`provider`、`model`、`base-url`、`api-key-env`、`timeout`、`input-cost-per-1m`、`output-cost-per-1m`、`two-stage`、`tag`、`runs`、`cassette`、`mode`、`candidate`、`max-cost-delta-pct`、`fail-on-failure`、`fail-on-regression` 等输入参数，以及 `exit-code`、`report-path` 输出。即使设置了 `output`（例如 `sarif` 或 `json`），可读的 Markdown 摘要仍会打印到 Action 日志并写入 `GITHUB_STEP_SUMMARY`。所有输入均通过 `env:` 传入，避免 Shell 注入风险。
 
 ### `pre-commit`
 
@@ -277,7 +277,7 @@ jobs:
 ```yaml
 repos:
   - repo: https://github.com/xiaoyuCR7/mcp-skill-gate
-    rev: main
+    rev: v0.1.0
     hooks:
       - id: mcp-skill-gate
 ```
@@ -302,7 +302,7 @@ repos:
 
 ## 路线图
 
-### `v0.1.0` 与 `Unreleased` 已上线
+### `v0.1.0` 已上线
 - Layer 0 静态检查（`SKILL.md`、Python / TS / JS / JSON / JSONC MCP 工具 schema、Python 类型别名与 snake_case/常量 `ToolAnnotations`、Zod `.int()`/`.enum()`/`.literal()`/`.default()`、Standard Schema Valibot/ArkType/TypeBox、`server.json`、`mcpServers` 与 VS Code/Claude/直连 Codex `config.toml` 配置、ASCII + CJK 双字 Jaccard/TF-IDF 触发冲突检测、反义动词消歧与规范化配对顺序）
 - 静态安全扫描（隐藏 Unicode、忽略裸行内代码标签的工具投毒检测、跨工具劫持、`readOnlyHint: true` 误标、温和命名破坏性工具、凭据外泄含代码块/反引号载荷/`$HOME/.ssh`/工具标题/对称中文模式、`curl | sh` 与 `bash <(curl ...)`、过宽 `allowed-tools`、明文密钥、未锁定 `npx`/`uvx`）
 - 上下文 Token 占用榜单与 `--max-catalog-tokens` / `max_catalog_tokens` 预算门禁

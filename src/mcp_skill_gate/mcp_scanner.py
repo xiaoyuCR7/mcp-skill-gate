@@ -5,9 +5,11 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import math
 import os
 import re
 import tomllib
+import urllib.parse
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -245,7 +247,7 @@ def _read_text_safe(path: Path) -> tuple[str | None, str | None]:
     if b"\x00" in raw_bytes[:4096]:
         return None, "binary"
     try:
-        return raw_bytes.decode("utf-8"), None
+        return raw_bytes.decode("utf-8-sig"), None
     except UnicodeDecodeError as exc:
         return None, f"encoding: {exc}"
 
@@ -639,9 +641,35 @@ def _is_risky_tool_name(name: str) -> bool:
     return bool(bigrams & RISKY_NAME_PHRASES)
 
 
+_READ_ONLY_LEADING_VERBS = frozenset(
+    {
+        "get",
+        "list",
+        "read",
+        "fetch",
+        "find",
+        "search",
+        "query",
+        "show",
+        "describe",
+        "inspect",
+        "view",
+        "check",
+        "count",
+        "stat",
+        "head",
+        "is",
+        "has",
+        "can",
+    }
+)
+
+
 def _is_unambiguous_mutation_name(name: str) -> bool:
     spaced = _CAMEL_SPLIT_RE.sub(r"\1_\2", name)
     tokens = [tok for tok in _TOKEN_SPLIT_RE.split(spaced.lower()) if tok]
+    if tokens and tokens[0] in _READ_ONLY_LEADING_VERBS:
+        return False
     if any(tok in _UNAMBIGUOUS_MUTATION_NAME_TOKENS for tok in tokens):
         return True
     bigrams = {f"{tokens[i]}_{tokens[i + 1]}" for i in range(len(tokens) - 1)}
@@ -705,6 +733,19 @@ def _find_python_sse_line(tree: ast.AST) -> int | None:
     return min(lines) if lines else None
 
 
+def _is_json_safe(val: Any) -> bool:
+    """Return True if value is strictly JSON-serializable (no sets, bytes, or non-finite floats)."""
+    if val is None or isinstance(val, (str, bool, int)):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    if isinstance(val, list):
+        return all(_is_json_safe(item) for item in val)
+    if isinstance(val, dict):
+        return all(isinstance(k, str) and _is_json_safe(v) for k, v in val.items())
+    return False
+
+
 def _literal_dict(expr: ast.expr | None) -> dict[str, Any] | None:
     if expr is None:
         return None
@@ -712,7 +753,7 @@ def _literal_dict(expr: ast.expr | None) -> dict[str, Any] | None:
         val = ast.literal_eval(expr)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
         return None
-    return val if isinstance(val, dict) else None
+    return val if isinstance(val, dict) and _is_json_safe(val) else None
 
 
 def _collect_const_dicts(tree: ast.AST) -> dict[str, dict[str, Any]]:
@@ -865,12 +906,38 @@ def _extract_literal_enum(
             )
             vals: list[Any] = []
             for elt in elts:
-                if isinstance(elt, ast.Constant):
+                if isinstance(elt, ast.Constant) and _is_json_safe(elt.value):
                     vals.append(elt.value)
                 else:
                     return None
             return vals or None
     return None
+
+
+def _is_pydantic_field_call(expr: ast.expr | None) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    func = expr.func
+    if isinstance(func, ast.Name) and func.id == "Field":
+        return True
+    return isinstance(func, ast.Attribute) and func.attr == "Field"
+
+
+def _is_pydantic_required_field(expr: ast.expr | None) -> bool:
+    """Return True if a Pydantic Field(...) default expression still marks the param required."""
+    if not _is_pydantic_field_call(expr):
+        return False
+    assert isinstance(expr, ast.Call)
+    kw_map = {kw.arg: kw.value for kw in expr.keywords if kw.arg}
+    if "default_factory" in kw_map:
+        return False
+    if "default" in kw_map:
+        val = kw_map["default"]
+        return isinstance(val, ast.Constant) and val.value is Ellipsis
+    if expr.args:
+        arg0 = expr.args[0]
+        return isinstance(arg0, ast.Constant) and arg0.value is Ellipsis
+    return True
 
 
 def _extract_literal_default(
@@ -887,16 +954,19 @@ def _extract_literal_default(
             if kw.arg == "default":
                 found = kw.value
                 break
+        if found is None and expr.args and _is_pydantic_field_call(expr):
+            found = expr.args[0]
         if found is None:
             return False, None
         target = found
     if isinstance(target, ast.Name) and const_scalars and target.id in const_scalars:
-        return True, const_scalars[target.id]
+        val = const_scalars[target.id]
+        return (True, val) if _is_json_safe(val) else (False, None)
     try:
         val = ast.literal_eval(target)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
         return False, None
-    if isinstance(val, (str, int, float, bool, list, dict)) or val is None:
+    if (isinstance(val, (str, int, float, bool, list, dict)) or val is None) and _is_json_safe(val):
         return True, val
     return False, None
 
@@ -948,6 +1018,8 @@ def _build_python_func_tool(
             arg.annotation, type_aliases
         ):
             continue
+        if not is_required and arg_default is not None and _is_pydantic_required_field(arg_default):
+            is_required = True
         prop: dict[str, Any] = {}
         if arg.annotation is not None:
             prop["pythonType"] = ast.unparse(arg.annotation)
@@ -1029,9 +1101,7 @@ def _python_tools_from_ast(
                 matched_dec = next(
                     (d for d in node.decorator_list if _is_mcp_tool_decorator(d)), None
                 )
-                if matched_dec is not None and not (
-                    skip_bare_tool and _is_bare_tool_decorator(matched_dec)
-                ):
+                if matched_dec is not None and not skip_bare_tool:
                     tool_name = _decorator_kwarg_str(matched_dec, "name", str_consts) or node.name
                     tool_title = _decorator_kwarg_str(matched_dec, "title", str_consts)
                     tool_version = _decorator_kwarg_str(matched_dec, "version", str_consts)
@@ -1115,7 +1185,7 @@ def _python_tools_from_ast(
                 is_tool_ctor = (isinstance(func, ast.Name) and func.id == "Tool") or (
                     isinstance(func, ast.Attribute) and func.attr == "Tool"
                 )
-                if is_tool_ctor:
+                if is_tool_ctor and not skip_bare_tool:
                     kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
                     name_val = _eval_str_expr(kw_map.get("name"), str_consts)
                     if name_val and (
@@ -1240,8 +1310,10 @@ def _audit_single_tool(tool: ToolSpec, findings: list[Finding]) -> None:
         props = schema.get("properties")
         if props is None and schema.get("type") == "object":
             # MCP 2026-07-28 recommends {"type": "object", "additionalProperties": false}
-            # for zero-argument tools; do not flag that as loose.
-            if schema.get("additionalProperties") is not False:
+            # for zero-argument tools; composite/ref schemas also specify shape elsewhere.
+            if schema.get("additionalProperties") is not False and not any(
+                k in schema for k in ("oneOf", "anyOf", "allOf", "$ref")
+            ):
                 findings.append(
                     Finding(
                         rule_id="MCP_LOOSE_OBJECT_SCHEMA",
@@ -1294,7 +1366,8 @@ def _audit_single_tool(tool: ToolSpec, findings: list[Finding]) -> None:
                     )
                     continue
                 has_type = any(
-                    key in prop_def for key in ("type", "anyOf", "oneOf", "$ref", "enum")
+                    key in prop_def
+                    for key in ("type", "anyOf", "oneOf", "allOf", "$ref", "enum", "const")
                 )
                 if not has_type:
                     findings.append(
@@ -1474,10 +1547,75 @@ def _is_hardcoded_secret(env_key: str, env_val: str) -> bool:
     return False
 
 
+_UVX_VALUE_FLAGS = frozenset(
+    {
+        "--from",
+        "-p",
+        "--package",
+        "--python",
+        "--with",
+        "--with-requirements",
+        "--with-editable",
+        "--index-url",
+        "--extra-index-url",
+        "--index",
+        "--default-index",
+        "--find-links",
+        "--cache-dir",
+        "--config-file",
+        "--directory",
+        "--project",
+        "--exclude-newer",
+        "--resolution",
+        "--prerelease",
+        "--python-preference",
+    }
+)
+_NPX_VALUE_FLAGS = frozenset(
+    {
+        "--package",
+        "-p",
+        "--registry",
+        "--cache",
+        "--userconfig",
+        "--prefix",
+        "--workspace",
+        "-w",
+        "-c",
+        "--call",
+    }
+)
+_HEADER_SECRET_SEGMENTS = frozenset(
+    {"AUTHORIZATION", "API", "KEY", "TOKEN", "SECRET", "PASS", "PASSWORD", "AUTH"}
+)
+_AUTH_SCHEME_RE = re.compile(r"^(?:Bearer|Token|Basic)\s+", re.IGNORECASE)
+
+
+def _runner_base_name(command: str) -> str:
+    name = Path(command).name.lower()
+    for ext in (".cmd", ".exe", ".bat"):
+        if name.endswith(ext):
+            return name[: -len(ext)]
+    return name
+
+
+def _is_hardcoded_header_secret(header_key: str, header_val: str) -> bool:
+    stripped = _AUTH_SCHEME_RE.sub("", header_val.strip()).strip()
+    if _is_placeholder_secret(stripped):
+        return False
+    if _SECRET_PREFIX_RE.match(stripped):
+        return True
+    segments = set(re.split(r"[^A-Z0-9]+", header_key.upper()))
+    if (segments & _HEADER_SECRET_SEGMENTS) and len(stripped) >= 12:
+        return True
+    return False
+
+
 def _extract_runner_package(command: str, args: list[str]) -> str | None:
-    cmd_name = Path(command).name.lower()
-    if cmd_name not in ("npx", "uvx"):
+    cmd_base = _runner_base_name(command)
+    if cmd_base not in ("npx", "uvx"):
         return None
+    value_flags = _UVX_VALUE_FLAGS if cmd_base == "uvx" else _NPX_VALUE_FLAGS
     i = 0
     while i < len(args):
         tok = args[i].strip()
@@ -1485,6 +1623,11 @@ def _extract_runner_package(command: str, args: list[str]) -> str | None:
             return args[i + 1].strip()
         if tok.startswith(("--from=", "--package=")):
             return tok.split("=", 1)[1].strip()
+        if tok == "--":
+            return args[i + 1].strip() if i + 1 < len(args) else None
+        if tok in value_flags and i + 1 < len(args):
+            i += 2
+            continue
         if tok.startswith("-"):
             i += 1
             continue
@@ -1493,8 +1636,8 @@ def _extract_runner_package(command: str, args: list[str]) -> str | None:
 
 
 def _is_pinned_package(command: str, pkg: str) -> bool:
-    cmd_name = Path(command).name.lower()
-    if cmd_name == "uvx":
+    cmd_base = _runner_base_name(command)
+    if cmd_base == "uvx":
         return any(op in pkg for op in ("==", ">=", "<=", "~=", "@"))
     # npm: @scope/name@version has '@' after index 0; unscoped name@version has '@' > 0
     search_from = 1 if pkg.startswith("@") else 0
@@ -1525,14 +1668,23 @@ def _audit_server_entry(
                 message=f"MCP server entry `{srv}` must be a JSON object.",
                 path=rel_path,
                 target=srv,
-                suggestion="Configure `command` (stdio) or `url` (remote HTTP).",
+                suggestion=(
+                    "Configure `command` (stdio) or `url`/`serverUrl`/`httpUrl` (remote HTTP)."
+                ),
                 metadata={"detail_key": f"invalid:{key_prefix}{srv}"},
             )
         )
         return
 
     cmd = cfg.get("command")
-    url = cfg.get("url")
+    url = next(
+        (
+            cfg.get(k)
+            for k in ("url", "serverUrl", "httpUrl")
+            if isinstance(cfg.get(k), str) and str(cfg.get(k)).strip()
+        ),
+        None,
+    )
     args = cfg.get("args")
     env = cfg.get("env")
     has_cmd = isinstance(cmd, str) and bool(cmd.strip())
@@ -1591,8 +1743,40 @@ def _audit_server_entry(
                     )
                 )
 
+    for headers_field in ("headers", "http_headers"):
+        headers_map = cfg.get(headers_field)
+        if not isinstance(headers_map, dict):
+            continue
+        for h_key, h_val in sorted(headers_map.items()):
+            if (
+                isinstance(h_key, str)
+                and isinstance(h_val, str)
+                and _is_hardcoded_header_secret(h_key, h_val)
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="MCP_CONFIG_HARDCODED_SECRET",
+                        severity=Severity.ERROR,
+                        category="security",
+                        message=(
+                            f"MCP server `{srv}` appears to hardcode a plaintext secret "
+                            f"in `{headers_field}.{h_key}`."
+                        ),
+                        path=rel_path,
+                        target=srv,
+                        suggestion=(
+                            "Replace the literal header value with an environment variable "
+                            "reference or load it from your secret manager."
+                        ),
+                        metadata={"detail_key": f"secret:{key_prefix}{srv}:header:{h_key}"},
+                    )
+                )
+
     is_sse_type = str(cfg.get("type", "")).lower() == "sse"
-    is_sse_url = has_url and str(url).rstrip("/").lower().endswith("/sse")
+    is_sse_url = False
+    if has_url:
+        parsed_url_path = urllib.parse.urlparse(str(url)).path
+        is_sse_url = parsed_url_path.rstrip("/").lower().endswith("/sse")
     if is_sse_type or is_sse_url:
         findings.append(
             Finding(
@@ -1636,7 +1820,9 @@ def _looks_like_server_mapping(servers: dict[str, Any]) -> bool:
     if not servers:
         return False
     for val in servers.values():
-        if isinstance(val, dict) and any(k in val for k in ("command", "url", "type")):
+        if isinstance(val, dict) and any(
+            k in val for k in ("command", "url", "serverUrl", "httpUrl")
+        ):
             return True
     return False
 
@@ -1704,7 +1890,7 @@ def audit_toml_mcp_config(toml_path: Path, rel_path: str) -> tuple[list[Finding]
     except OSError:
         return findings, 0
     try:
-        data = tomllib.loads(raw_bytes.decode("utf-8"))
+        data = tomllib.loads(raw_bytes.decode("utf-8-sig"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         return findings, 0
 
@@ -1809,9 +1995,11 @@ def scan_mcp_tools_with_stats(
                         path=rel_path,
                     )
                 )
+            raw_pkgs = data.get("packages")
+            pkgs = raw_pkgs if isinstance(raw_pkgs, list) else []
             pkg_versions = [
                 pkg.get("version")
-                for pkg in (data.get("packages") or [])
+                for pkg in pkgs
                 if isinstance(pkg, dict)
                 and isinstance(pkg.get("version"), str)
                 and pkg.get("version").strip()

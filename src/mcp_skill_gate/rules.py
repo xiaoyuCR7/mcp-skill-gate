@@ -159,8 +159,8 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         title="Hardcoded secret in MCP client config",
         description=(
             "Detects likely plaintext API keys, tokens, or passwords committed inside "
-            "`mcpServers.<name>.env`, VS Code `servers`, or Codex `config.toml` "
-            "`[mcp_servers.<name>]` configs."
+            "`mcpServers.<name>.env`, `headers`/`http_headers`, VS Code `servers`, or Codex "
+            "`config.toml` `[mcp_servers.<name>]` configs."
         ),
         fix="Replace literal values with environment variable interpolation (e.g. `${API_KEY}`).",
         spec_ref="MCP Security",
@@ -275,7 +275,8 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         category="mcp",
         title="Untyped tool parameter schema",
         description=(
-            "A parameter lacks explicit JSON Schema `type`, `anyOf`, `oneOf`, `$ref`, or `enum`."
+            "A parameter lacks explicit JSON Schema `type`, `anyOf`, `oneOf`, `allOf`, `$ref`, "
+            "`const`, or `enum`."
         ),
         fix="Add an explicit JSON Schema `type` or typed Python/Zod parameter annotation.",
         spec_ref="MCP 2026-07-28",
@@ -363,10 +364,13 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         title="Invalid `mcpServers` config entry",
         description=(
             "An entry in `mcpServers`, VS Code `servers`, or Codex `config.toml` "
-            "`[mcp_servers.<name>]` is malformed: not an object, missing both `command` and "
-            "`url`, non-string-list `args`, or non-string-map `env`."
+            "`[mcp_servers.<name>]` is malformed: not an object, missing `command` and "
+            "`url`/`serverUrl`/`httpUrl`, non-string-list `args`, or non-string-map `env`."
         ),
-        fix="Fix the server definition to specify a valid `command` or `url`, `args`, and `env`.",
+        fix=(
+            "Fix the server definition to specify a valid `command` or "
+            "`url`/`serverUrl`/`httpUrl`, `args`, and `env`."
+        ),
         spec_ref="MCP 2026-07-28",
     ),
     RuleDef(
@@ -376,7 +380,8 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         title="Deprecated SSE endpoint in MCP config",
         description=(
             "An `mcpServers`, VS Code `servers`, or Codex `config.toml` "
-            "`[mcp_servers.<name>]` entry uses `type: \"sse\"` or a URL ending with `/sse`."
+            "`[mcp_servers.<name>]` entry uses `type: \"sse\"` or a "
+            "`url`/`serverUrl`/`httpUrl` whose path ends with `/sse` (including query parameters)."
         ),
         fix="Switch to a Streamable HTTP endpoint (`type: \"http\"` / `/mcp`).",
         spec_ref="MCP 2026-07-28",

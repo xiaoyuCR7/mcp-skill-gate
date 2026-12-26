@@ -37,7 +37,14 @@ def estimate_tool_tokens(tool: ToolSpec) -> int:
         payload["outputSchema"] = tool.output_schema
     if tool.annotations:
         payload["annotations"] = tool.annotations
-    serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    try:
+        serialized = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+        )
+    except TypeError:
+        serialized = json.dumps(
+            payload, sort_keys=False, separators=(",", ":"), ensure_ascii=False, default=str
+        )
     return estimate_tokens(serialized)
 
 
@@ -106,7 +113,8 @@ def audit_token_budget(
         body_tok = estimate_skill_body_tokens(skill)
         skills_catalog_tokens += cat_tok
         skills_body_tokens += body_tok
-        bucket = scope_stats.setdefault(".", {"tools": 0, "skills": 0, "tokens": 0})
+        scope = skill.scope or "."
+        bucket = scope_stats.setdefault(scope, {"tools": 0, "skills": 0, "tokens": 0})
         bucket["skills"] += 1
         bucket["tokens"] += cat_tok
         ranked_items.append(

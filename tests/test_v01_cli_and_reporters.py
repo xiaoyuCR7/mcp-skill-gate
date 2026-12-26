@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from mcp_skill_gate._version import __version__
 from mcp_skill_gate.cli import main
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -17,7 +18,7 @@ DEMO_SKILLS = REPO_ROOT / "examples" / "demo_skills"
 
 def test_cli_version_subcommand(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["version"]) == 0
-    assert "0.1.0" in capsys.readouterr().out
+    assert __version__ in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("fmt", ["terminal", "json", "sarif", "html", "junit", "pr-comment"])

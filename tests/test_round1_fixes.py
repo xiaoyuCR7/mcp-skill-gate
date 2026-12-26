@@ -58,8 +58,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_version_single_source_of_truth() -> None:
+    import importlib.metadata
+
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert __version__ == pyproject["project"]["version"]
+    assert "version" not in pyproject["project"]
+    assert "version" in pyproject["project"]["dynamic"]
+    assert pyproject["tool"]["hatch"]["version"]["path"] == "src/mcp_skill_gate/_version.py"
+    assert importlib.metadata.version("mcp-skill-gate") == __version__
     rep = Report(target="x")
     assert rep.to_dict()["version"] == __version__
     assert json.loads(format_sarif(rep))["runs"][0]["tool"]["driver"]["version"] == __version__

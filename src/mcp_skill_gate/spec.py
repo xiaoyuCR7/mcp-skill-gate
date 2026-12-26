@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +11,21 @@ from typing import Any
 import yaml
 
 ARG_MATCHER_OPS = frozenset({"eq", "contains", "regex", "in", "exists", "subset"})
+_ALLOWED_SUITE_KEYS = frozenset({"version", "name", "skills_dir", "tools_file", "cases"})
+_ALLOWED_CASE_KEYS = frozenset(
+    {
+        "id",
+        "prompt",
+        "expected_skill",
+        "expected_tools",
+        "forbidden_tools",
+        "arg_checks",
+        "negative",
+        "max_steps",
+        "max_cost_usd",
+        "tags",
+    }
+)
 
 
 class SpecValidationError(ValueError):
@@ -133,6 +149,14 @@ def _validate_case(raw: Any, index: int) -> EvalCase:
     if not isinstance(raw, dict):
         raise SpecValidationError(f"Case at index {index} must be a mapping.")
 
+    unknown_case_keys = sorted(k for k in raw if k not in _ALLOWED_CASE_KEYS)
+    if unknown_case_keys:
+        allowed = ", ".join(sorted(_ALLOWED_CASE_KEYS))
+        raise SpecValidationError(
+            f"Case at index {index} has unknown key(s): {', '.join(unknown_case_keys)}. "
+            f"Allowed keys: {allowed}."
+        )
+
     case_id = raw.get("id")
     if not isinstance(case_id, str) or not case_id.strip():
         raise SpecValidationError(f"Case at index {index} is missing a non-empty string 'id'.")
@@ -156,6 +180,13 @@ def _validate_case(raw: Any, index: int) -> EvalCase:
     forbidden_tools = _expect_str_list(raw.get("forbidden_tools"), "forbidden_tools", case_id)
     tags = _expect_str_list(raw.get("tags"), "tags", case_id)
 
+    overlap = sorted(set(expected_tools) & set(forbidden_tools))
+    if overlap:
+        raise SpecValidationError(
+            f"Case '{case_id}': tool(s) cannot be both expected and forbidden: "
+            f"{', '.join(overlap)}."
+        )
+
     arg_checks_raw = raw.get("arg_checks")
     arg_checks: dict[str, dict[str, Any]] = {}
     if arg_checks_raw is not None:
@@ -164,9 +195,14 @@ def _validate_case(raw: Any, index: int) -> EvalCase:
                 f"Case '{case_id}': 'arg_checks' must be a mapping of tool_name -> {{arg: value}}."
             )
         for tool_name, checks in arg_checks_raw.items():
-            if not isinstance(tool_name, str) or not isinstance(checks, dict):
+            if (
+                not isinstance(tool_name, str)
+                or not tool_name.strip()
+                or not isinstance(checks, dict)
+            ):
                 raise SpecValidationError(
-                    f"Case '{case_id}': 'arg_checks' entries must map tool names to mappings."
+                    f"Case '{case_id}': 'arg_checks' entries must map non-empty tool names "
+                    "to mappings."
                 )
             for arg_key, arg_val in checks.items():
                 _validate_arg_matcher(case_id, tool_name, str(arg_key), arg_val)
@@ -175,6 +211,12 @@ def _validate_case(raw: Any, index: int) -> EvalCase:
     negative = raw.get("negative", False)
     if not isinstance(negative, bool):
         raise SpecValidationError(f"Case '{case_id}': 'negative' must be a boolean.")
+
+    if negative and (expected_skill is not None or expected_tools or arg_checks):
+        raise SpecValidationError(
+            f"Case '{case_id}': negative distractor cases cannot set "
+            "'expected_skill', 'expected_tools', or 'arg_checks'."
+        )
 
     max_steps = raw.get("max_steps")
     if max_steps is not None:
@@ -188,10 +230,11 @@ def _validate_case(raw: Any, index: int) -> EvalCase:
         if (
             isinstance(max_cost_usd, bool)
             or not isinstance(max_cost_usd, (int, float))
+            or not math.isfinite(float(max_cost_usd))
             or float(max_cost_usd) < 0
         ):
             raise SpecValidationError(
-                f"Case '{case_id}': 'max_cost_usd' must be a non-negative number."
+                f"Case '{case_id}': 'max_cost_usd' must be a finite non-negative number."
             )
         max_cost_usd = float(max_cost_usd)
 
@@ -214,9 +257,19 @@ def parse_eval_suite(data: Any, *, source_path: str | None = None) -> EvalSuite:
     if not isinstance(data, dict):
         raise SpecValidationError("Eval suite root must be a YAML mapping.")
 
-    name = data.get("name") or (Path(source_path).stem if source_path else "default-suite")
-    if not isinstance(name, str) or not name.strip():
-        raise SpecValidationError("Field 'name' must be a non-empty string.")
+    unknown_suite_keys = sorted(k for k in data if k not in _ALLOWED_SUITE_KEYS)
+    if unknown_suite_keys:
+        allowed = ", ".join(sorted(_ALLOWED_SUITE_KEYS))
+        raise SpecValidationError(
+            f"Unknown eval suite key(s): {', '.join(unknown_suite_keys)}. Allowed keys: {allowed}."
+        )
+
+    if "name" in data and data["name"] is not None:
+        name = data["name"]
+        if not isinstance(name, str) or not name.strip():
+            raise SpecValidationError("Field 'name' must be a non-empty string.")
+    else:
+        name = Path(source_path).stem if source_path else "default-suite"
 
     skills_dir = data.get("skills_dir")
     if skills_dir is not None and not isinstance(skills_dir, str):
@@ -226,7 +279,8 @@ def parse_eval_suite(data: Any, *, source_path: str | None = None) -> EvalSuite:
     if tools_file is not None and not isinstance(tools_file, str):
         raise SpecValidationError("Field 'tools_file' must be a string or null.")
 
-    version = str(data.get("version", "1"))
+    raw_version = data.get("version")
+    version = "1" if raw_version is None else str(raw_version)
 
     raw_cases = data.get("cases")
     if not isinstance(raw_cases, list) or not raw_cases:

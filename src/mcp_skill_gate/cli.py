@@ -32,6 +32,7 @@ from mcp_skill_gate.live_backends import (
     OpenAICompatibleBackend,
 )
 from mcp_skill_gate.reporters import (
+    format_demo_html,
     format_diff_html,
     format_diff_json,
     format_diff_junit,
@@ -131,6 +132,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help="Check trigger collisions and duplicate tool names across separate servers/packages.",
+    )
+    lint_parser.add_argument(
+        "--no-cross-server-collisions",
+        action="store_false",
+        dest="cross_server_collisions",
+        help="Override config and restrict collision/duplicate checks to each server scope.",
     )
     lint_parser.add_argument("--format", choices=_FORMAT_CHOICES, default="terminal")
     lint_parser.add_argument("--json", action="store_true", help="Shortcut for --format json.")
@@ -235,7 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument(
         "--mode",
         choices=("record", "update", "replay", "strict"),
-        default="replay",
+        default=None,
         help="Cassette mode when --cassette is provided (default: replay).",
     )
     eval_parser.add_argument(
@@ -276,7 +283,7 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument(
         "--timeout",
         type=float,
-        default=30.0,
+        default=None,
         help="HTTP timeout in seconds for live providers (default: 30.0).",
     )
     eval_parser.add_argument(
@@ -293,6 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     eval_parser.add_argument("--format", choices=_FORMAT_CHOICES, default="terminal")
     eval_parser.add_argument("--json", action="store_true", help="Shortcut for --format json.")
+    eval_parser.add_argument("--sarif", action="store_true", help="Shortcut for --format sarif.")
     eval_parser.add_argument("--output", help="Write primary report output to this file path.")
     eval_parser.add_argument("--html", help="Also write a standalone HTML scorecard to this path.")
     eval_parser.add_argument(
@@ -315,6 +323,7 @@ def build_parser() -> argparse.ArgumentParser:
     diff_parser.add_argument("candidate", help="Path to candidate JSON report.")
     diff_parser.add_argument("--format", choices=_FORMAT_CHOICES, default="terminal")
     diff_parser.add_argument("--json", action="store_true", help="Shortcut for --format json.")
+    diff_parser.add_argument("--sarif", action="store_true", help="Shortcut for --format sarif.")
     diff_parser.add_argument("--output", help="Write primary diff output to this file path.")
     diff_parser.add_argument(
         "--html", help="Also write a standalone HTML diff report to this path."
@@ -379,12 +388,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _build_eval_backend(args: argparse.Namespace) -> RunnerBackend:
+    timeout = 30.0 if args.timeout is None else args.timeout
     if args.provider == "openai":
         return OpenAICompatibleBackend(
             model=args.model or DEFAULT_OPENAI_MODEL,
             base_url=args.base_url or DEFAULT_OPENAI_BASE_URL,
             api_key_env=args.api_key_env or "OPENAI_API_KEY",
-            timeout=args.timeout,
+            timeout=timeout,
             input_cost_per_1m=args.input_cost_per_1m,
             output_cost_per_1m=args.output_cost_per_1m,
             two_stage=args.two_stage,
@@ -394,7 +404,7 @@ def _build_eval_backend(args: argparse.Namespace) -> RunnerBackend:
             model=args.model or DEFAULT_ANTHROPIC_MODEL,
             base_url=args.base_url or DEFAULT_ANTHROPIC_BASE_URL,
             api_key_env=args.api_key_env or "ANTHROPIC_API_KEY",
-            timeout=args.timeout,
+            timeout=timeout,
             input_cost_per_1m=args.input_cost_per_1m,
             output_cost_per_1m=args.output_cost_per_1m,
             two_stage=args.two_stage,
@@ -427,7 +437,7 @@ def _render_lint(
     if fmt == "html":
         return format_html(report, fail_on=fail_on, fail_on_confidence=fail_on_confidence)
     if fmt == "junit":
-        return format_junit(report)
+        return format_junit(report, fail_on=fail_on, fail_on_confidence=fail_on_confidence)
     if fmt == "pr-comment":
         return format_pr_comment(report, fail_on=fail_on, fail_on_confidence=fail_on_confidence)
     return format_terminal(
@@ -571,7 +581,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.html:
             try:
-                _write_output_file(args.html, format_html(bundle.lint_report))
+                _write_output_file(
+                    args.html,
+                    format_demo_html(
+                        bundle.lint_report, bundle.eval_report, bundle.diff_report
+                    ),
+                )
             except OSError as exc:
                 print(f"Error: Failed to write HTML report {args.html}: {exc}", file=sys.stderr)
                 return 2
@@ -657,7 +672,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                     else:
                         print("No auto-fixable findings.", file=sys.stderr)
             if args.write_baseline:
-                bl_path = write_baseline(args.write_baseline, report)
+                if args.baseline:
+                    if args.installed:
+                        bl_report = run_installed_audit(
+                            home=Path(args.home) if args.home else None,
+                            config_path=args.config,
+                            baseline_path=None,
+                            cross_server_collisions=args.cross_server_collisions,
+                            max_catalog_tokens=args.max_catalog_tokens,
+                            min_confidence=args.min_confidence,
+                            categories=categories,
+                            min_severity=args.min_severity,
+                        )
+                    else:
+                        bl_report = run_layer0_audit(
+                            args.path,
+                            config_path=args.config,
+                            baseline_path=None,
+                            cross_server_collisions=args.cross_server_collisions,
+                            max_catalog_tokens=args.max_catalog_tokens,
+                            min_confidence=args.min_confidence,
+                            categories=categories,
+                            min_severity=args.min_severity,
+                        )
+                else:
+                    bl_report = report
+                bl_path = write_baseline(args.write_baseline, bl_report)
                 bl_count = len(json.loads(bl_path.read_text(encoding="utf-8"))["fingerprints"])
                 print(
                     f"Wrote baseline ({bl_count} finding(s)) to {bl_path}.",
@@ -710,12 +750,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1 if report.should_fail(args.fail_on, min_confidence=eff_fail_conf) else 0
 
     if args.command == "eval":
+        if args.mode is not None and not args.cassette:
+            print("Error: --mode requires --cassette.", file=sys.stderr)
+            return 2
+        if args.provider == "offline":
+            live_flags = [
+                flag
+                for flag, active in (
+                    ("--model", bool(args.model)),
+                    ("--base-url", bool(args.base_url)),
+                    ("--api-key-env", bool(args.api_key_env)),
+                    ("--two-stage", bool(args.two_stage)),
+                    ("--timeout", args.timeout is not None),
+                    ("--input-cost-per-1m", args.input_cost_per_1m is not None),
+                    ("--output-cost-per-1m", args.output_cost_per_1m is not None),
+                )
+                if active
+            ]
+            if live_flags:
+                print(
+                    f"Error: {', '.join(live_flags)} requires --provider openai or anthropic.",
+                    file=sys.stderr,
+                )
+                return 2
         tags = set(args.tag) if args.tag else None
         try:
             suite = load_eval_suite(args.suite)
             backend = _build_eval_backend(args)
             if args.cassette:
-                cassette = Cassette(args.cassette, mode=args.mode)
+                cassette = Cassette(args.cassette, mode=args.mode or "replay")
                 backend = CassetteBackend(cassette, fallback=backend)
             report = evaluate_suite(suite, backend=backend, tags=tags, runs=args.runs)
         except (
@@ -729,7 +792,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
-        fmt = "json" if args.json else args.format
+        fmt = "json" if args.json else ("sarif" if args.sarif else args.format)
         try:
             _emit(_render_eval(report, fmt, no_color=args.no_color), args.output)
             if args.html:
@@ -753,7 +816,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
-        fmt = "json" if args.json else args.format
+        fmt = "json" if args.json else ("sarif" if args.sarif else args.format)
         try:
             _emit(_render_diff(report, fmt, no_color=args.no_color), args.output)
             if args.html:

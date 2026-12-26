@@ -49,7 +49,13 @@ def _resolve_safe_path(target: Path, rel_path: str) -> Path | None:
     if resolved_target is None:
         return None
     if resolved_target.is_file():
-        if rel_path in {resolved_target.name, target.name, rel_path.replace("\\", "/")}:
+        norm_rel = rel_path.replace("\\", "/")
+        if norm_rel in {
+            resolved_target.name,
+            target.name,
+            target.as_posix(),
+            resolved_target.as_posix(),
+        }:
             candidate = resolved_target
         else:
             return None
@@ -129,8 +135,10 @@ def _fix_json_manifest(
     rel_path: str,
     file_findings: list[Finding],
 ) -> tuple[str, list[FixAction]]:
+    has_bom = raw.startswith("\ufeff")
+    body = raw[1:] if has_bom else raw
     try:
-        data = json.loads(raw)
+        data = json.loads(body)
     except json.JSONDecodeError:
         # Skip JSONC (comments/trailing commas) so user formatting and comments are preserved.
         return raw, []
@@ -155,8 +163,8 @@ def _fix_json_manifest(
 
     actions: list[FixAction] = []
     for item in tool_items:
-        tname = str(item.get("name") or "")
-        if has_untargeted_output or tname in output_targets:
+        tname = str(item.get("name") or "").strip()
+        if (has_untargeted_output and not tname) or (tname and tname in output_targets):
             for out_key in ("outputSchema", "output_schema"):
                 if out_key in item and item[out_key] is None:
                     del item[out_key]
@@ -188,13 +196,13 @@ def _fix_json_manifest(
 
     if not actions:
         return raw, []
-    indent = _detect_json_indent(raw)
-    eol = "\r\n" if "\r\n" in raw else "\n"
-    trailing_nl = eol if raw.endswith(("\r\n", "\n")) else ""
+    indent = _detect_json_indent(body)
+    eol = "\r\n" if "\r\n" in body else "\n"
+    trailing_nl = eol if body.endswith(("\r\n", "\n")) else ""
     dumped = json.dumps(data, indent=indent, ensure_ascii=False)
     if eol == "\r\n":
         dumped = dumped.replace("\n", "\r\n")
-    new_raw = dumped + trailing_nl
+    new_raw = ("\ufeff" if has_bom else "") + dumped + trailing_nl
     return new_raw, actions
 
 

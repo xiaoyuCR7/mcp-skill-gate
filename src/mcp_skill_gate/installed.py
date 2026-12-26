@@ -77,17 +77,15 @@ def _safe_resolve(path: Path) -> Path | None:
 
 
 def _label_path(target: Path, cwd: Path, home: Path) -> str:
-    resolved = _safe_resolve(target) or target
     cwd_res = _safe_resolve(cwd) or cwd
     home_res = _safe_resolve(home) or home
-    try:
-        return resolved.relative_to(cwd_res).as_posix()
-    except ValueError:
-        pass
-    try:
-        return "~/" + resolved.relative_to(home_res).as_posix()
-    except ValueError:
-        return target.as_posix()
+    for candidate in (target, _safe_resolve(target) or target):
+        for base, prefix in ((cwd, ""), (cwd_res, ""), (home, "~/"), (home_res, "~/")):
+            try:
+                return prefix + candidate.relative_to(base).as_posix()
+            except ValueError:
+                pass
+    return target.as_posix()
 
 
 def _join_label(base_label: str, rel_path: str, is_dir: bool) -> str:
@@ -197,15 +195,16 @@ def run_installed_audit(
             for s in sub_skills:
                 real_skill = _safe_resolve(target / s.path) or (target / s.path)
                 full_label = _join_label(base_label, s.path, True)
+                if path_is_ignored(full_label, active_config.ignore_paths):
+                    skipped_rel_paths.add(s.path)
+                    skipped_rel_paths.add(full_label)
+                    continue
                 if real_skill in seen_real_skill_paths:
                     skipped_rel_paths.add(s.path)
                     continue
                 seen_real_skill_paths.add(real_skill)
                 s.path = full_label
                 s.scope = client_scope
-                if path_is_ignored(s.path, active_config.ignore_paths):
-                    skipped_rel_paths.add(s.path)
-                    continue
                 key = (dedup_scope, s.name)
                 if key in seen_skill_names:
                     raw_findings.append(
@@ -238,10 +237,14 @@ def run_installed_audit(
                 f.path = joined
                 raw_findings.append(f)
         elif target.suffix.lower() == ".toml":
+            if path_is_ignored(base_label, active_config.ignore_paths):
+                continue
             toml_findings, toml_configs = audit_toml_mcp_config(target, base_label)
             configs_scanned += toml_configs
             raw_findings.extend(toml_findings)
         else:
+            if path_is_ignored(base_label, active_config.ignore_paths):
+                continue
             sub_tools, sub_findings, sub_configs = scan_mcp_tools_with_stats(
                 target, cross_server=use_cross_server
             )
@@ -249,8 +252,6 @@ def run_installed_audit(
             for t in sub_tools:
                 t.path = _join_label(base_label, t.path, False)
                 t.scope = base_label
-                if path_is_ignored(t.path, active_config.ignore_paths):
-                    continue
                 tools.append(t)
             for f in sub_findings:
                 f.path = _join_label(base_label, f.path, False)

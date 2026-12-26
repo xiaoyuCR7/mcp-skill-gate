@@ -130,8 +130,14 @@ class Cassette:
                     f"Malformed JSON in cassette {self.path} line {line_no}: {exc}"
                 ) from exc
             entry = CassetteEntry.from_dict(decoded)
-            self._by_fingerprint[entry.fingerprint] = entry
+            prior = self._by_case_id.get(entry.case_id)
             self._by_case_id[entry.case_id] = entry
+            if prior is not None and prior.fingerprint != entry.fingerprint:
+                if not any(
+                    e.fingerprint == prior.fingerprint for e in self._by_case_id.values()
+                ):
+                    self._by_fingerprint.pop(prior.fingerprint, None)
+            self._by_fingerprint[entry.fingerprint] = entry
 
     @property
     def entries(self) -> list[CassetteEntry]:

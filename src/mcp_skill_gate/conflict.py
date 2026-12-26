@@ -244,9 +244,13 @@ _OPPOSING_VERB_PAIRS: tuple[frozenset[str], ...] = tuple(
 )
 
 
-def _leading_verb(name: str) -> str | None:
+def _name_tokens(name: str) -> list[str]:
     spaced = CAMEL_SPLIT_RE.sub(r"\1 \2", name)
-    parts = [p for p in TOKEN_SPLIT_RE.split(spaced.lower()) if p]
+    return [p for p in TOKEN_SPLIT_RE.split(spaced.lower()) if p]
+
+
+def _leading_verb(name: str) -> str | None:
+    parts = _name_tokens(name)
     return parts[0] if parts else None
 
 
@@ -256,9 +260,16 @@ def _leading_crud_family(name: str) -> str | None:
 
 
 def _are_opposing_tool_verbs(name_a: str, name_b: str) -> bool:
-    verb_a = _leading_verb(name_a)
-    verb_b = _leading_verb(name_b)
-    if not verb_a or not verb_b or verb_a == verb_b:
+    parts_a = _name_tokens(name_a)
+    parts_b = _name_tokens(name_b)
+    if not parts_a or not parts_b:
+        return False
+    verb_a = parts_a[0]
+    verb_b = parts_b[0]
+    if verb_a == verb_b and len(parts_a) >= 2 and len(parts_b) >= 2:
+        verb_a = parts_a[1]
+        verb_b = parts_b[1]
+    if verb_a == verb_b:
         return False
     fam_a = _CRUD_VERB_FAMILIES.get(verb_a)
     fam_b = _CRUD_VERB_FAMILIES.get(verb_b)
@@ -369,53 +380,53 @@ def detect_collisions(
             dot = sum(val * vec_b.get(tok, 0.0) for tok, val in vec_a.items())
             cosine = dot / (norm_a * norm_b)
 
-            if jacc >= high_jaccard or cosine >= high_cosine:
-                severity = Severity.WARNING
-                rule_id = "COLLISION_HIGH"
-            elif jacc >= moderate_jaccard or cosine >= moderate_cosine:
-                severity = Severity.INFO
-                rule_id = "COLLISION_MODERATE"
-            else:
-                continue
+        if jacc >= high_jaccard or cosine >= high_cosine:
+            severity = Severity.WARNING
+            rule_id = "COLLISION_HIGH"
+        elif jacc >= moderate_jaccard or cosine >= moderate_cosine:
+            severity = Severity.INFO
+            rule_id = "COLLISION_MODERATE"
+        else:
+            continue
 
-            pair_kind = f"{kind_a}-{kind_b}"
-            collisions.append(
-                Collision(
-                    kind=pair_kind,
-                    left_name=name_a,
-                    right_name=name_b,
-                    left_path=path_a,
-                    right_path=path_b,
-                    jaccard=jacc,
-                    tfidf_cosine=cosine,
-                    shared_tokens=shared[:10],
-                    severity=severity,
-                )
+        pair_kind = f"{kind_a}-{kind_b}"
+        collisions.append(
+            Collision(
+                kind=pair_kind,
+                left_name=name_a,
+                right_name=name_b,
+                left_path=path_a,
+                right_path=path_b,
+                jaccard=jacc,
+                tfidf_cosine=cosine,
+                shared_tokens=shared[:10],
+                severity=severity,
             )
-            findings.append(
-                Finding(
-                    rule_id=rule_id,
-                    severity=severity,
-                    category="conflict",
-                    message=(
-                        f"Trigger overlap ({pair_kind}) between `{name_a}` and `{name_b}` "
-                        f"(jaccard={jacc:.2f}, tfidf_cosine={cosine:.2f}, "
-                        f"shared: {', '.join(shared[:6])})."
-                    ),
-                    path=path_a,
-                    target=f"{name_a} <-> {name_b}",
-                    suggestion=(
-                        "Differentiate trigger descriptions and add explicit negative boundaries."
-                    ),
-                    metadata={
-                        "pair_kind": pair_kind,
-                        "other_path": path_b,
-                        "jaccard": round(jacc, 4),
-                        "tfidf_cosine": round(cosine, 4),
-                        "shared_tokens": shared[:10],
-                    },
-                )
+        )
+        findings.append(
+            Finding(
+                rule_id=rule_id,
+                severity=severity,
+                category="conflict",
+                message=(
+                    f"Trigger overlap ({pair_kind}) between `{name_a}` and `{name_b}` "
+                    f"(jaccard={jacc:.2f}, tfidf_cosine={cosine:.2f}, "
+                    f"shared: {', '.join(shared[:6])})."
+                ),
+                path=path_a,
+                target=f"{name_a} <-> {name_b}",
+                suggestion=(
+                    "Differentiate trigger descriptions and add explicit negative boundaries."
+                ),
+                metadata={
+                    "pair_kind": pair_kind,
+                    "other_path": path_b,
+                    "jaccard": round(jacc, 4),
+                    "tfidf_cosine": round(cosine, 4),
+                    "shared_tokens": shared[:10],
+                },
             )
+        )
 
     collisions.sort(
         key=lambda c: (

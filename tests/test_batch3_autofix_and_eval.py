@@ -374,15 +374,10 @@ def test_live_backend_sanitize_retry_local_no_key_and_two_stage(
     assert trace.output_tokens == 25
     assert trace.steps == 2
 
-    # Verify schema sanitization (pythonType stripped, {} -> {"type": "string"})
-    sent_tool = next(
-        t for t in captured_requests[0]["tools"] if t["function"]["name"] == "fetch_invoice"
-    )
-    sent_props = sent_tool["function"]["parameters"]["properties"]
-    assert "pythonType" not in sent_props["invoice_id"]
-    assert sent_props["untyped_arg"] == {"type": "string"}
+    # Verify true two-stage Turn 1 exposes only select_skill
+    assert [t["function"]["name"] for t in captured_requests[0]["tools"]] == ["select_skill"]
 
-    # Verify Turn 2 received SKILL.md body and excluded select_skill
+    # Verify Turn 2 received SKILL.md body, excluded select_skill, and sanitized schema
     turn2_req = captured_requests[-1]
     assert any(
         "Always call fetch_invoice" in str(m.get("content"))
@@ -390,6 +385,10 @@ def test_live_backend_sanitize_retry_local_no_key_and_two_stage(
         if m.get("role") == "tool"
     )
     assert all(t["function"]["name"] != "select_skill" for t in turn2_req["tools"])
+    sent_tool = next(t for t in turn2_req["tools"] if t["function"]["name"] == "fetch_invoice")
+    sent_props = sent_tool["function"]["parameters"]["properties"]
+    assert "pythonType" not in sent_props["invoice_id"]
+    assert sent_props["untyped_arg"] == {"type": "string"}
 
     # Cloud URL with missing key still fails cleanly
     cloud = OpenAICompatibleBackend(api_key_env="UNSET_LOCAL_KEY")

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from mcp_skill_gate._version import __version__
+from mcp_skill_gate.config import _strip_leading_dot_slash
 
 _MESSAGE_SENSITIVE_RULES = frozenset(
     {
@@ -125,17 +127,17 @@ def _tool_names(case_dict: dict[str, Any]) -> list[str]:
     return names
 
 
-def _tool_args_map(case_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _tool_args_lists(case_dict: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     raw_tools = case_dict.get("actual_tools", [])
     if not isinstance(raw_tools, list):
         raise ValueError("Malformed eval report: 'actual_tools' must be a list.")
-    result: dict[str, dict[str, Any]] = {}
+    result: dict[str, list[dict[str, Any]]] = {}
     for item in raw_tools:
         if isinstance(item, dict) and "name" in item:
             raw_args = item.get("args")
             if raw_args is not None and not isinstance(raw_args, dict):
                 raise ValueError("Malformed eval report: tool 'args' must be a JSON object.")
-            result[str(item["name"])] = dict(raw_args or {})
+            result.setdefault(str(item["name"]), []).append(dict(raw_args or {}))
     return result
 
 
@@ -148,6 +150,8 @@ def diff_eval_reports(
     max_cost_delta_pct: float | None = None,
 ) -> DiffReport:
     """Compare two eval report dicts and detect regressions, routing drift, and cost deltas."""
+    if max_cost_delta_pct is not None and not math.isfinite(max_cost_delta_pct):
+        raise ValueError(f"max_cost_delta_pct must be finite, got {max_cost_delta_pct!r}.")
     b_cases_raw = baseline.get("cases", [])
     c_cases_raw = candidate.get("cases", [])
     if not isinstance(b_cases_raw, list) or not isinstance(c_cases_raw, list):
@@ -200,18 +204,23 @@ def diff_eval_reports(
                 )
             )
 
-        b_args = _tool_args_map(b)
-        c_args = _tool_args_map(c)
+        b_args = _tool_args_lists(b)
+        c_args = _tool_args_lists(c)
         for tool_name in sorted(set(b_args) & set(c_args)):
-            if b_args[tool_name] != c_args[tool_name]:
-                arg_mutations.append(
-                    ArgMutation(
-                        case_id=case_id,
-                        tool=tool_name,
-                        baseline_args=b_args[tool_name],
-                        candidate_args=c_args[tool_name],
+            b_list = b_args[tool_name]
+            c_list = c_args[tool_name]
+            multi = max(len(b_list), len(c_list)) > 1
+            for idx in range(min(len(b_list), len(c_list))):
+                if b_list[idx] != c_list[idx]:
+                    label = f"{tool_name}[{idx}]" if multi else tool_name
+                    arg_mutations.append(
+                        ArgMutation(
+                            case_id=case_id,
+                            tool=label,
+                            baseline_args=b_list[idx],
+                            candidate_args=c_list[idx],
+                        )
                     )
-                )
 
     for case_id in added_cases:
         c = cand_cases[case_id]
@@ -268,7 +277,7 @@ def diff_eval_reports(
     if max_cost_delta_pct is not None:
         if cost_pct is not None and cost_pct > max_cost_delta_pct:
             reasons.append(
-                f"Cost delta +{cost_pct:.1f}% exceeds max threshold +{max_cost_delta_pct:.1f}%"
+                f"Cost delta +{cost_pct:.1f}% exceeds max threshold {max_cost_delta_pct:+.1f}%"
             )
         elif b_cost == 0 and c_cost > 0:
             reasons.append(f"Cost increased from $0.000000 to ${c_cost:.6f}")
@@ -292,14 +301,29 @@ def diff_eval_reports(
 def _finding_key(item: dict[str, Any]) -> str:
     rule_id = item.get("rule_id")
     target = item.get("target") or ""
+    norm_path = _strip_leading_dot_slash(str(item.get("path") or ""))
     meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
     detail_key = meta.get("detail_key")
-    base = f"{item.get('severity')}:{rule_id}:{item.get('path')}:{target}"
+    base = f"{rule_id}:{norm_path}:{target}"
     if detail_key is not None and str(detail_key) != "":
         return f"{base}:{detail_key}"
     if not target or rule_id in _MESSAGE_SENSITIVE_RULES:
         return f"{base}:{str(item.get('message') or '').strip()}"
     return base
+
+
+def _index_findings_with_ordinals(raw_findings: list[Any]) -> dict[str, dict[str, Any]]:
+    counts: dict[str, int] = {}
+    indexed: dict[str, dict[str, Any]] = {}
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            continue
+        base_key = _finding_key(item)
+        ord_idx = counts.get(base_key, 0)
+        counts[base_key] = ord_idx + 1
+        key = base_key if ord_idx == 0 else f"{base_key}#{ord_idx}"
+        indexed[key] = item
+    return indexed
 
 
 def _compact_finding_detail(item: dict[str, Any]) -> dict[str, Any]:
@@ -416,6 +440,19 @@ def _diff_catalog_changes(
     breaking_changes: list[dict[str, Any]] = []
     annotation_changes: list[dict[str, Any]] = []
 
+    for tname in removed_tools:
+        b_tool_path = str(b_by_n[tname][0].get("path") or "") if b_by_n.get(tname) else ""
+        breaking_changes.append(
+            {
+                "tool": tname,
+                "path": b_tool_path,
+                "param": "",
+                "kind": "tool_removed",
+                "severity": "error",
+                "detail": f"Tool `{tname}` was removed.",
+            }
+        )
+
     for b_tool, c_tool in pairs:
         tname = str(c_tool.get("name") or b_tool.get("name") or "")
         tpath = str(c_tool.get("path") or b_tool.get("path") or "")
@@ -513,6 +550,19 @@ def _diff_catalog_changes(
                         }
                     )
 
+        for pname in sorted(c_props):
+            if pname not in b_props and pname in c_req:
+                breaking_changes.append(
+                    {
+                        "tool": tname,
+                        "path": tpath,
+                        "param": pname,
+                        "kind": "param_added_required",
+                        "severity": "error",
+                        "detail": f"New required parameter `{pname}` added to `{tname}`.",
+                    }
+                )
+
     if not (
         added_tools
         or removed_tools
@@ -546,19 +596,26 @@ def diff_lint_reports(
     c_findings_raw = candidate.get("findings", [])
     if not isinstance(b_findings_raw, list) or not isinstance(c_findings_raw, list):
         raise ValueError("Malformed lint report: 'findings' must be a list.")
-    base_findings = {
-        _finding_key(f): f for f in b_findings_raw if isinstance(f, dict)
-    }
-    cand_findings = {
-        _finding_key(f): f for f in c_findings_raw if isinstance(f, dict)
-    }
+    base_findings = _index_findings_with_ordinals(b_findings_raw)
+    cand_findings = _index_findings_with_ordinals(c_findings_raw)
 
     new_keys = sorted(set(cand_findings) - set(base_findings))
     fixed_keys = sorted(set(base_findings) - set(cand_findings))
     mode = fail_on.strip().lower()
     failing_sevs = {"error", "warning"} if mode == "warning" else {"error"}
+
+    escalated_keys: list[str] = []
+    for k in sorted(set(cand_findings) & set(base_findings)):
+        b_sev = str(base_findings[k].get("severity") or "").lower()
+        c_sev = str(cand_findings[k].get("severity") or "").lower()
+        if c_sev in failing_sevs and b_sev not in failing_sevs:
+            escalated_keys.append(k)
+
+    reported_new_keys = sorted(set(new_keys) | set(escalated_keys))
     new_regressions = [
-        k for k in new_keys if str(cand_findings[k].get("severity") or "").lower() in failing_sevs
+        k
+        for k in reported_new_keys
+        if str(cand_findings[k].get("severity") or "").lower() in failing_sevs
     ]
 
     b_sum = baseline.get("summary", {})
@@ -582,7 +639,7 @@ def diff_lint_reports(
                 "candidate": int(c_sum.get("collisions", 0)),
                 "delta": int(c_sum.get("collisions", 0)) - int(b_sum.get("collisions", 0)),
             },
-            "new_findings": [_compact_finding_detail(cand_findings[k]) for k in new_keys],
+            "new_findings": [_compact_finding_detail(cand_findings[k]) for k in reported_new_keys],
             "fixed_findings": [_compact_finding_detail(base_findings[k]) for k in fixed_keys],
         }
 
@@ -615,8 +672,9 @@ def diff_lint_reports(
         if breaking_hits:
             reasons.append(f"{len(breaking_hits)} breaking schema change(s)")
             for c in breaking_hits:
+                target_ref = f"{c['tool']}.{c['param']}" if c.get("param") else str(c["tool"])
                 new_regressions.append(
-                    f"{c['severity']}:{c['kind']}:{c['path']}:{c['tool']}.{c['param']}"
+                    f"{c['severity']}:{c['kind']}:{c['path']}:{target_ref}"
                 )
 
     verdict = "REGRESSION" if reasons else "PASS"

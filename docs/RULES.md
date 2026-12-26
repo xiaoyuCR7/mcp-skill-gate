@@ -74,7 +74,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `medium`
 - **Category:** `security`
 - **Spec / source:** MCP Security
-- **Description:** Detects likely plaintext API keys, tokens, or passwords committed inside `mcpServers.<name>.env`, VS Code `servers`, or Codex `config.toml` `[mcp_servers.<name>]` configs.
+- **Description:** Detects likely plaintext API keys, tokens, or passwords committed inside `mcpServers.<name>.env`, `headers`/`http_headers`, VS Code `servers`, or Codex `config.toml` `[mcp_servers.<name>]` configs.
 - **How to fix:** Replace literal values with environment variable interpolation (e.g. `${API_KEY}`).
 
 ### MCP_CONFIG_UNPINNED_NPX
@@ -139,7 +139,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
-- **Description:** An `mcpServers`, VS Code `servers`, or Codex `config.toml` `[mcp_servers.<name>]` entry uses `type: "sse"` or a URL ending with `/sse`.
+- **Description:** An `mcpServers`, VS Code `servers`, or Codex `config.toml` `[mcp_servers.<name>]` entry uses `type: "sse"` or a `url`/`serverUrl`/`httpUrl` whose path ends with `/sse` (including query parameters).
 - **How to fix:** Switch to a Streamable HTTP endpoint (`type: "http"` / `/mcp`).
 
 ### MCP_CONFIG_INVALID_SERVER
@@ -148,8 +148,8 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
-- **Description:** An entry in `mcpServers`, VS Code `servers`, or Codex `config.toml` `[mcp_servers.<name>]` is malformed: not an object, missing both `command` and `url`, non-string-list `args`, or non-string-map `env`.
-- **How to fix:** Fix the server definition to specify a valid `command` or `url`, `args`, and `env`.
+- **Description:** An entry in `mcpServers`, VS Code `servers`, or Codex `config.toml` `[mcp_servers.<name>]` is malformed: not an object, missing `command` and `url`/`serverUrl`/`httpUrl`, non-string-list `args`, or non-string-map `env`.
+- **How to fix:** Fix the server definition to specify a valid `command` or `url`/`serverUrl`/`httpUrl`, `args`, and `env`.
 
 ### MCP_CONFLICTING_ANNOTATIONS
 
@@ -301,7 +301,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `medium`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
-- **Description:** A parameter lacks explicit JSON Schema `type`, `anyOf`, `oneOf`, `$ref`, or `enum`.
+- **Description:** A parameter lacks explicit JSON Schema `type`, `anyOf`, `oneOf`, `allOf`, `$ref`, `const`, or `enum`.
 - **How to fix:** Add an explicit JSON Schema `type` or typed Python/Zod parameter annotation.
 
 ## Skill Rules

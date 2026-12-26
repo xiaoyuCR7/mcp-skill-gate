@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-skill-gate"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Linter and CI gate for Agent Skills (SKILL.md) and MCP servers: spec checks, security scanning (tool poisoning, secrets), trigger-collision detection, token budgets, and offline eval regression gating."
 readme = "README.md"
 license = "MIT"
@@ -47,6 +47,9 @@ Documentation = "https://github.com/xiaoyuCR7/mcp-skill-gate/tree/main/docs"
 Repository = "https://github.com/xiaoyuCR7/mcp-skill-gate"
 Changelog = "https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/CHANGELOG.md"
 Issues = "https://github.com/xiaoyuCR7/mcp-skill-gate/issues"
+
+[tool.hatch.version]
+path = "src/mcp_skill_gate/_version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcp_skill_gate"]

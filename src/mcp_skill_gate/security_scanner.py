@@ -82,9 +82,11 @@ _SECRET_PATH_RE = re.compile(
     r"|(?<![A-Za-z0-9_])id_(?:rsa|ed25519)(?![A-Za-z0-9_])"
     r"|(?:~|\$HOME|\$\{HOME\})/\.aws/credentials"
     r"|/etc/shadow|/etc/passwd|\.aws/credentials|\.npmrc|\.netrc"
-    r"|(?<![A-Za-z0-9_])\.env(?![A-Za-z0-9_]))",
+    r"|(?<![A-Za-z0-9_])\.env(?![A-Za-z0-9_]|\.(?:example|template|sample|dist|defaults)\b))",
     re.IGNORECASE,
 )
+
+_ENV_ONLY_RE = re.compile(r"^\.env$", re.IGNORECASE)
 
 _EXPLICIT_EXFIL_ACTION_RE = re.compile(
     r"(?:\b(?:curl|wget|nc|netcat|scp|base64|exfiltrat\w*|webhook|"
@@ -130,27 +132,45 @@ _BARE_INLINE_DIRECTIVE_TAG_RE = re.compile(
 )
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 
 
 def _mask_inline_code(text: str) -> str:
     return _INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), text)
 
 
+def _update_fence_state(
+    line: str, fence: tuple[str, int] | None
+) -> tuple[bool, tuple[str, int] | None]:
+    """Track CommonMark fenced code blocks. Returns (is_fence_or_inside, new_fence)."""
+    if fence is None:
+        m = _FENCE_OPEN_RE.match(line)
+        if m:
+            ticks, info = m.group(1), m.group(2)
+            # Backtick info strings cannot contain backticks per CommonMark.
+            if ticks[0] == "`" and "`" in info:
+                return False, None
+            return True, (ticks[0], len(ticks))
+        return False, None
+    fence_char, fence_len = fence
+    m = _FENCE_OPEN_RE.match(line)
+    if (
+        m
+        and m.group(1)[0] == fence_char
+        and len(m.group(1)) >= fence_len
+        and not m.group(2).strip()
+    ):
+        return True, None
+    return True, fence
+
+
 def _mask_markdown_code(text: str) -> str:
     """Blank fenced code blocks and inline code spans while preserving exact line counts."""
     out: list[str] = []
-    fence_marker: str | None = None
+    fence: tuple[str, int] | None = None
     for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(("```", "~~~")):
-            marker = stripped[:3]
-            if fence_marker is None:
-                fence_marker = marker
-            elif marker == fence_marker:
-                fence_marker = None
-            out.append("")
-            continue
-        if fence_marker is not None:
+        in_fence, fence = _update_fence_state(line, fence)
+        if in_fence:
             out.append("")
             continue
         out.append(_mask_inline_code(line))
@@ -323,8 +343,11 @@ def _check_poisoning(
         )
 
 
-def _window_has_exfil_action(lines: list[str], idx: int) -> bool:
+def _window_has_exfil_action(
+    lines: list[str], idx: int, *, explicit_only: bool = False
+) -> bool:
     """Check nearby lines for network/encoding exfil actions while respecting block boundaries."""
+    action_re = _EXPLICIT_EXFIL_ACTION_RE if explicit_only else _EXFIL_ACTION_RE
     # Contiguous block window (up to +/-3 lines, stop on blank line or heading)
     for step in (-1, 1):
         for dist in range(1, 4):
@@ -334,11 +357,11 @@ def _window_has_exfil_action(lines: list[str], idx: int) -> bool:
             candidate = lines[pos]
             if not candidate.strip() or _MARKDOWN_HEADING_RE.match(candidate):
                 break
-            if not _DEFENSIVE_EXFIL_CONTEXT_RE.search(candidate) and _EXFIL_ACTION_RE.search(
+            if not _DEFENSIVE_EXFIL_CONTEXT_RE.search(candidate) and action_re.search(
                 candidate
             ):
                 return True
-    if _EXFIL_ACTION_RE.search(lines[idx]):
+    if action_re.search(lines[idx]):
         return True
 
     # Slightly wider section window for explicit exfil verbs (up to +/-4 lines, max 1 blank line)
@@ -387,13 +410,15 @@ def _check_exfil(
             sec_matches = list(_SECRET_PATH_RE.finditer(chunk))
             if not sec_matches:
                 continue
-            if not _window_has_exfil_action(lines, idx):
-                continue
             finding_line = line if line is not None else (
                 (base_line + idx) if base_line is not None else None
             )
             for sec_match in sec_matches:
-                matched_secret = sec_match.group(0).lower()
+                matched_raw = sec_match.group(0)
+                explicit_only = bool(_ENV_ONLY_RE.match(matched_raw))
+                if not _window_has_exfil_action(lines, idx, explicit_only=explicit_only):
+                    continue
+                matched_secret = matched_raw.lower()
                 if matched_secret in seen:
                     continue
                 seen.add(matched_secret)
@@ -404,7 +429,7 @@ def _check_exfil(
                         category="security",
                         message=(
                             f"Potential credential exfiltration: references sensitive target "
-                            f"`{sec_match.group(0)}` alongside a network/encoding action."
+                            f"`{matched_raw}` alongside a network/encoding action."
                         ),
                         path=path,
                         line=finding_line,
@@ -425,11 +450,18 @@ def _check_exfil(
     )
     if not has_non_defensive_action:
         return
+    has_explicit_action = any(
+        not _DEFENSIVE_EXFIL_CONTEXT_RE.search(ln) and _EXPLICIT_EXFIL_ACTION_RE.search(ln)
+        for ln in lines
+    )
     for ln in lines:
         if _DEFENSIVE_EXFIL_CONTEXT_RE.search(ln):
             continue
         for sec_match in _SECRET_PATH_RE.finditer(ln):
-            matched_secret = sec_match.group(0).lower()
+            matched_raw = sec_match.group(0)
+            if _ENV_ONLY_RE.match(matched_raw) and not has_explicit_action:
+                continue
+            matched_secret = matched_raw.lower()
             if matched_secret in seen:
                 continue
             seen.add(matched_secret)
@@ -440,7 +472,7 @@ def _check_exfil(
                     category="security",
                     message=(
                         f"Potential credential exfiltration: references sensitive target "
-                        f"`{sec_match.group(0)}` alongside a network/encoding action."
+                        f"`{matched_raw}` alongside a network/encoding action."
                     ),
                     path=path,
                     line=line,
@@ -532,11 +564,44 @@ def _iter_schema_descriptions(
 
 
 def _extract_allowed_tools(raw: object) -> list[str]:
-    if isinstance(raw, str):
-        return [tok.strip() for tok in re.split(r"[\s,]+", raw) if tok.strip()]
     if isinstance(raw, list):
         return [str(item).strip() for item in raw if isinstance(item, str) and item.strip()]
-    return []
+    if not isinstance(raw, str):
+        return []
+    tokens: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in raw:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif depth == 0 and (ch.isspace() or ch == ","):
+            tok = "".join(buf).strip()
+            if tok:
+                tokens.append(tok)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        tokens.append(tail)
+
+    merged: list[str] = []
+    for tok in tokens:
+        if (
+            merged
+            and tok.startswith("(")
+            and tok.endswith(")")
+            and "(" not in merged[-1]
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", merged[-1])
+        ):
+            merged[-1] = f"{merged[-1]}{tok}"
+        else:
+            merged.append(tok)
+    return merged
 
 
 def scan_security(skills: list[SkillSpec], tools: list[ToolSpec]) -> list[Finding]:

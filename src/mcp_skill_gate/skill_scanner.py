@@ -209,19 +209,29 @@ def _body_start_line(text: str) -> int:
     return text[: match.end()].count("\n") + 1
 
 
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+
+
 def _extract_relative_links_with_lines(body: str) -> list[tuple[str, int]]:
     links: list[tuple[str, int]] = []
-    fence_marker: str | None = None
+    fence: tuple[str, int] | None = None
     for line_no, line in enumerate(body.splitlines(), start=1):
-        stripped = line.strip()
-        if stripped.startswith(("```", "~~~")):
-            marker = stripped[:3]
-            if fence_marker is None:
-                fence_marker = marker
-            elif marker == fence_marker:
-                fence_marker = None
-            continue
-        if fence_marker is not None:
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence is None:
+            if fence_match:
+                ticks, info = fence_match.group(1), fence_match.group(2)
+                if not (ticks[0] == "`" and "`" in info):
+                    fence = (ticks[0], len(ticks))
+                    continue
+        else:
+            fence_char, fence_len = fence
+            if (
+                fence_match
+                and fence_match.group(1)[0] == fence_char
+                and len(fence_match.group(1)) >= fence_len
+                and not fence_match.group(2).strip()
+            ):
+                fence = None
             continue
         line_no_code = _INLINE_CODE_RE.sub("", line)
         for raw_target in MARKDOWN_LINK_RE.findall(line_no_code):

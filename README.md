@@ -1,14 +1,14 @@
 # mcp-skill-gate
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/README.zh-CN.md)
 
 **A linter and CI gate for Agent Skills (`SKILL.md`) and MCP servers.** It catches the mistakes that make agents pick the wrong skill, ignore your tool, or leak secrets, before they reach `main`.
 
 [![CI](https://github.com/xiaoyuCR7/mcp-skill-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaoyuCR7/mcp-skill-gate/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
-[![Status: v0.1.0](https://img.shields.io/badge/version-0.1.0-purple.svg)](CHANGELOG.md)
-[![Runtime Deps: PyYAML Only](https://img.shields.io/badge/runtime-PyYAML%20only-green.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/pyproject.toml)
+[![PyPI](https://img.shields.io/pypi/v/mcp-skill-gate.svg)](https://pypi.org/project/mcp-skill-gate/)
+[![Runtime Deps: PyYAML Only](https://img.shields.io/badge/runtime-PyYAML%20only-green.svg)](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/pyproject.toml)
 
 ---
 
@@ -95,7 +95,7 @@ Useful `lint` filters: `--category <skill|mcp|conflict|security|budget>` (repeat
 
 Then add the [GitHub Action](#github-action-actionyml) or [`pre-commit` hook](#pre-commit) so it runs on every PR.
 
-> Want to regression-test *routing* (did the model still pick the right skill)? See [Eval & regression gate](#eval--regression-gate) and [`docs/EVAL.md`](docs/EVAL.md). It replays recorded model responses offline, so CI still needs no API keys.
+> Want to regression-test *routing* (did the model still pick the right skill)? See [Eval & regression gate](#eval--regression-gate) and [`docs/EVAL.md`](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/docs/EVAL.md). It replays recorded model responses offline, so CI still needs no API keys.
 
 ---
 
@@ -109,7 +109,7 @@ Then add the [GitHub Action](#github-action-actionyml) or [`pre-commit` hook](#p
 | **Trigger collisions** | skills/tools whose descriptions overlap enough to confuse routing (Jaccard + TF-IDF, English and Chinese, opposing-verb disambiguation, canonical pair order for stable fingerprints) | `COLLISION_*` |
 | **Context budget** | per-tool and per-server token footprint, with a `--max-catalog-tokens` gate | `MCP_*_BLOAT` |
 
-There are 51 rules in total. Run `mcp-skill-gate rules` or browse [`docs/RULES.md`](docs/RULES.md). Parser and scanner details are in [`docs/CHECKS.md`](docs/CHECKS.md).
+There are 51 rules in total. Run `mcp-skill-gate rules` or browse [`docs/RULES.md`](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/docs/RULES.md). Parser and scanner details are in [`docs/CHECKS.md`](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/docs/CHECKS.md).
 
 ### How much should I trust a finding?
 
@@ -146,7 +146,7 @@ mcp-skill-gate lint . --min-confidence medium                       # hide heuri
 
 ## Eval & regression gate
 
-Static lint can't tell you whether a model *actually* routes "merge these PDFs" to `pdf-editor`. The eval layer can — scaffold a suite with `mcp-skill-gate init --eval` and see [`docs/EVAL.md`](docs/EVAL.md) for the full schema, flexible `arg_checks` matchers (`eq`, `contains`, `regex`, `in`, `exists`, `subset`), `--tag` filtering, `--runs K` (`pass@k` / `pass^k`), and `--two-stage` execution:
+Static lint can't tell you whether a model *actually* routes "merge these PDFs" to `pdf-editor`. The eval layer can — scaffold a suite with `mcp-skill-gate init --eval` and see [`docs/EVAL.md`](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/docs/EVAL.md) for the full schema, flexible `arg_checks` matchers (`eq`, `contains`, `regex`, `in`, `exists`, `subset`), `--tag` filtering, `--runs K` (`pass@k` / `pass^k`), and `--two-stage` execution:
 
 ```text
 skill-eval.yaml ──► eval (replay recorded responses) ──► precision / recall / tool accuracy / cost
@@ -165,7 +165,7 @@ mcp-skill-gate diff examples/eval_suite/baseline.json examples/eval_suite/candid
 mcp-skill-gate diff lint-base.json lint-cand.json --fail-on warning --fail-on-regression
 ```
 
-Lint diffs also detect added/removed tools and skills, annotation changes, and breaking parameter schema changes (`param_removed`, `param_made_required`, `param_type_changed`, `param_default_removed`), emitting `LINT_REGRESSION` (distinct from `EVAL_REGRESSION`) in SARIF output.
+Lint diffs also detect added/removed tools and skills, annotation changes, and breaking parameter schema changes (`tool_removed`, `param_added_required`, `param_removed`, `param_made_required`, `param_type_changed`, `param_default_removed`), emitting `LINT_REGRESSION` (distinct from `EVAL_REGRESSION`) in SARIF output.
 
 ```text
 mcp-skill-gate Regression Diff (eval)  [REGRESSION]
@@ -222,7 +222,7 @@ mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
 
 ### Live eval recording (`eval --mode record | update`)
 
-Record responses from any OpenAI-compatible or Anthropic-compatible HTTP endpoint using Python's stdlib (`urllib.request`, API keys read strictly from environment variables and never written to cassettes). Schemas sent to live endpoints automatically strip non-standard `pythonType` metadata and normalize untyped `{}` parameters. Transient HTTP `429`/`5xx` and timeout errors retry with exponential backoff. Local endpoints (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0`, e.g. Ollama/vLLM) do not require an API key. Use `--mode update` to re-record only new or drifted cases without duplicating JSONL lines:
+Record responses from any OpenAI-compatible or Anthropic-compatible HTTP endpoint using Python's stdlib (`urllib.request`, API keys read strictly from environment variables and never written to cassettes). Schemas sent to live endpoints automatically strip non-standard `pythonType` metadata, normalize untyped `{}` parameters, and add `"items": {"type": "string"}` to bare arrays. Transient HTTP `408`/`429`/`5xx`/`529` and timeout errors retry with exponential backoff. Local endpoints (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0`, e.g. Ollama/vLLM) do not require an API key. Use `--mode update` to re-record only new or drifted cases without duplicating JSONL lines:
 
 ```bash
 export OPENAI_API_KEY="sk-..."
@@ -253,7 +253,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: xiaoyuCR7/mcp-skill-gate@main  # pin to @v0.1.0 once the release tag is published
+      - uses: xiaoyuCR7/mcp-skill-gate@v0.1.0
         with:
           command: lint
           target: .
@@ -268,7 +268,7 @@ jobs:
           sarif_file: mcp-skill-gate.sarif
 ```
 
-Additional supported Action inputs include `config`, `cross-server-collisions`, `category`, `min-severity`, `fail-on-empty`, `min-confidence`, `fail-on-confidence`, `max-catalog-tokens`, `html`, `provider`, `model`, `two-stage`, `tag`, `runs`, `cassette`, `mode`, `candidate`, and `max-cost-delta-pct`. Even when `output` is set (e.g. `sarif` or `json`), a readable Markdown summary is printed to the Action logs and appended to `GITHUB_STEP_SUMMARY`. Outputs: `exit-code` and `report-path`. All inputs are passed through environment variables (no shell interpolation in `run:`).
+Additional supported Action inputs include `config`, `cross-server-collisions`, `category`, `min-severity`, `fail-on-empty`, `min-confidence`, `fail-on-confidence`, `max-catalog-tokens`, `html`, `markdown`, `provider`, `model`, `base-url`, `api-key-env`, `timeout`, `input-cost-per-1m`, `output-cost-per-1m`, `two-stage`, `tag`, `runs`, `cassette`, `mode`, `candidate`, `max-cost-delta-pct`, `fail-on-failure`, and `fail-on-regression`. Even when `output` is set (e.g. `sarif` or `json`), a readable Markdown summary is printed to the Action logs and appended to `GITHUB_STEP_SUMMARY`. Outputs: `exit-code` and `report-path`. All inputs are passed through environment variables (no shell interpolation in `run:`).
 
 ### `pre-commit`
 
@@ -277,14 +277,14 @@ Add this to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/xiaoyuCR7/mcp-skill-gate
-    rev: main
+    rev: v0.1.0
     hooks:
       - id: mcp-skill-gate
 ```
 
 ### Official Agent Skill
 
-Use the bundled dogfood skill [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skill-gate/SKILL.md) so Claude Code, Codex, and Cursor can automatically invoke `mcp-skill-gate lint`, `--installed`, `rules`, `eval`, and `diff` during development.
+Use the bundled dogfood skill [`skills/mcp-skill-gate/SKILL.md`](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/skills/mcp-skill-gate/SKILL.md) so Claude Code, Codex, and Cursor can automatically invoke `mcp-skill-gate lint`, `--installed`, `rules`, `eval`, and `diff` during development.
 
 ---
 
@@ -302,14 +302,14 @@ Use the bundled dogfood skill [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skil
 
 ## Roadmap
 
-### Shipped in `v0.1.0` & `Unreleased`
+### Shipped in `v0.1.0`
 - Layer 0 static lint (`SKILL.md`, Python/TS/JS/JSON/JSONC MCP tools, Python type aliases & snake_case/constant `ToolAnnotations`, Zod `.int()`/`.enum()`/`.literal()`/`.default()`, Standard Schema Valibot/ArkType/TypeBox, `server.json`, `mcpServers` + VS Code/Claude/direct Codex `config.toml`, Jaccard + TF-IDF trigger collisions with ASCII + CJK bigrams, opposing-verb disambiguation, and canonical pair ordering)
 - Static security scanner (hidden Unicode, tool poisoning ignoring bare inline-code tags, cross-tool shadowing, misleading `readOnlyHint: true`, mild-named destructive tools, credential exfiltration including code-block/backtick payloads/`$HOME/.ssh`/tool titles/symmetric CJK patterns, unsafe shell pipes incl. `bash <(curl ...)`, broad `allowed-tools`, hardcoded config secrets, unpinned `npx`/`uvx`)
 - Context token footprint report, top-5 heaviest entries, and `--max-catalog-tokens` / `max_catalog_tokens` budget gate
 - Safe deterministic `mcp-skill-gate lint --fix` (with `--dry-run`) for column-0 `SKILL.md` name normalization, JSON snake_case/scoped `outputSchema: null`, and empty loose object schemas, plus circular symlink loop guards across scanners
-- `mcp-skill-gate lint --installed` (Claude Code, Codex, Cursor, VS Code, Windsurf, Gemini CLI, GitHub Copilot, `.agents`, symlink dedup, per-client scoping), inline ignores, `per_file_ignores`, CLI filters (`--category`, `--min-severity`, `--min-confidence`, `--fail-on-confidence`, `--fail-on-empty`), `mcp-skill-gate rules`, [`docs/RULES.md`](docs/RULES.md), and official skill [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skill-gate/SKILL.md)
+- `mcp-skill-gate lint --installed` (Claude Code, Codex, Cursor, VS Code, Windsurf, Gemini CLI, GitHub Copilot, `.agents`, symlink dedup, per-client scoping), inline ignores, `per_file_ignores`, CLI filters (`--category`, `--min-severity`, `--min-confidence`, `--fail-on-confidence`, `--fail-on-empty`), `mcp-skill-gate rules`, [`docs/RULES.md`](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/docs/RULES.md), and official skill [`skills/mcp-skill-gate/SKILL.md`](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/skills/mcp-skill-gate/SKILL.md)
 - `.mcp-skill-gate.yaml` upward auto-discovery, `mcp-skill-gate init [--eval]`, baseline suppression, and `.pre-commit-hooks.yaml`
-- Pydantic-free YAML eval suite loader (`spec.py`, [`docs/EVAL.md`](docs/EVAL.md)) with flexible `arg_checks` matchers, `--tag`, `--runs` (`pass@k` / `pass^k`), JSONL cassette `record`/`update`/`replay`/`strict` with atomic dedup and `catalog_sha` drift detection, OpenAI/Anthropic/local HTTP recording backends (schema sanitization, retry/backoff, optional `--two-stage`), and lint/eval regression diff gate (`diff.py`, `--fail-on warning`, catalog/breaking schema diff, `LINT_REGRESSION` SARIF rule)
+- Pydantic-free YAML eval suite loader (`spec.py`, [`docs/EVAL.md`](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/docs/EVAL.md)) with flexible `arg_checks` matchers, `--tag`, `--runs` (`pass@k` / `pass^k`), JSONL cassette `record`/`update`/`replay`/`strict` with atomic dedup and `catalog_sha` drift detection, OpenAI/Anthropic/local HTTP recording backends (schema sanitization, retry/backoff, optional `--two-stage`), and lint/eval regression diff gate (`diff.py`, `--fail-on warning`, catalog/breaking schema diff, `LINT_REGRESSION` SARIF rule)
 - Reporters: `terminal`, `json`, `pr-comment`, `junit`, `sarif` (with `partialFingerprints` & `helpUri`), `html` (light/dark, inline SVG, zero JS/CDN)
 - Hardened composite `action.yml`, wheel-bundled demo fixtures, OS/Python CI matrix, top-level Python SDK exports, and PyPI Trusted Publishing release workflow
 
@@ -321,10 +321,10 @@ Use the bundled dogfood skill [`skills/mcp-skill-gate/SKILL.md`](skills/mcp-skil
 
 ## Contributing & Security
 
-- See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup and checks.
-- See [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
-- See [CHANGELOG.md](CHANGELOG.md) for release notes.
+- See [CONTRIBUTING.md](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/CONTRIBUTING.md) for local setup and checks.
+- See [SECURITY.md](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/SECURITY.md) for reporting vulnerabilities.
+- See [CHANGELOG.md](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/CHANGELOG.md) for release notes.
 
 ## License
 
-[MIT](LICENSE) &copy; 2026 Evan A. Xiong (`xiaoyuCR7`).
+[MIT](https://github.com/xiaoyuCR7/mcp-skill-gate/blob/main/LICENSE) &copy; 2026 Evan A. Xiong (`xiaoyuCR7`).

@@ -44,7 +44,7 @@ inputs:
     required: false
     default: "error"
   category:
-    description: "Optional lint category filter (skill, mcp, conflict, security, budget)."
+    description: "Optional lint category filter (comma-separated: skill, mcp, conflict, security, budget)."
     required: false
     default: ""
   min-severity:
@@ -71,6 +71,10 @@ inputs:
     description: "Optional file path to also write a standalone HTML report."
     required: false
     default: ""
+  markdown:
+    description: "Optional file path to also write a Markdown PR-comment/summary report."
+    required: false
+    default: ""
   max-cost-delta-pct:
     description: "Maximum allowed candidate cost increase (%) for diff command."
     required: false
@@ -91,18 +95,46 @@ inputs:
     description: "Optional model name when provider is openai or anthropic."
     required: false
     default: ""
+  base-url:
+    description: "Optional custom API base URL for OpenAI/Anthropic-compatible endpoints."
+    required: false
+    default: ""
+  api-key-env:
+    description: "Optional env var name holding the API key for live eval providers."
+    required: false
+    default: ""
+  timeout:
+    description: "Optional HTTP timeout in seconds for live eval providers."
+    required: false
+    default: ""
+  input-cost-per-1m:
+    description: "Optional input token price override (USD per 1M tokens) for live eval."
+    required: false
+    default: ""
+  output-cost-per-1m:
+    description: "Optional output token price override (USD per 1M tokens) for live eval."
+    required: false
+    default: ""
   two-stage:
     description: "Set to 'true' for two-stage skill body loading in live eval."
     required: false
     default: "false"
   tag:
-    description: "Optional eval case tag filter."
+    description: "Optional eval case tag filter (comma-separated)."
     required: false
     default: ""
   runs:
     description: "Number of runs per eval case for pass@k / pass^k reliability."
     required: false
     default: "1"
+  fail-on-failure:
+    description: "Set to 'false' to make eval advisory (exit 0 on failing cases)."
+    required: false
+    default: "true"
+  fail-on-regression:
+    description: "Set to 'false' to make diff advisory (exit 0 on regression)."
+    required: false
+    default: "true"
   step-summary:
     description: "Append a summary to GITHUB_STEP_SUMMARY when running in GitHub Actions."
     required: false
@@ -155,14 +187,22 @@ runs:
         INPUT_FAIL_ON_CONFIDENCE: ${{ inputs.fail-on-confidence }}
         INPUT_MAX_CATALOG_TOKENS: ${{ inputs.max-catalog-tokens }}
         INPUT_HTML: ${{ inputs.html }}
+        INPUT_MARKDOWN: ${{ inputs.markdown }}
         INPUT_MAX_COST_DELTA_PCT: ${{ inputs.max-cost-delta-pct }}
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_CROSS_SERVER: ${{ inputs.cross-server-collisions }}
         INPUT_PROVIDER: ${{ inputs.provider }}
         INPUT_MODEL: ${{ inputs.model }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
+        INPUT_API_KEY_ENV: ${{ inputs.api-key-env }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_INPUT_COST_PER_1M: ${{ inputs.input-cost-per-1m }}
+        INPUT_OUTPUT_COST_PER_1M: ${{ inputs.output-cost-per-1m }}
         INPUT_TWO_STAGE: ${{ inputs.two-stage }}
         INPUT_TAG: ${{ inputs.tag }}
         INPUT_RUNS: ${{ inputs.runs }}
+        INPUT_FAIL_ON_FAILURE: ${{ inputs.fail-on-failure }}
+        INPUT_FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
         INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
       run: |
         set -euo pipefail
@@ -173,6 +213,9 @@ runs:
         ARGS=()
         POS_ARGS=()
         EFFECTIVE_OUTPUT="$INPUT_OUTPUT"
+        MARKDOWN_PATH="${INPUT_MARKDOWN:-}"
+        FAIL_ON_FAILURE="${INPUT_FAIL_ON_FAILURE:-true}"
+        FAIL_ON_REGRESSION="${INPUT_FAIL_ON_REGRESSION:-true}"
         case "$INPUT_COMMAND" in
           lint)
             ARGS=("lint" "--format" "$INPUT_FORMAT" "--fail-on" "$INPUT_FAIL_ON" "--no-color")
@@ -184,7 +227,14 @@ runs:
               ARGS+=("--baseline" "$INPUT_BASELINE")
             fi
             if [ -n "$INPUT_CATEGORY" ]; then
-              ARGS+=("--category" "$INPUT_CATEGORY")
+              IFS=',' read -r -a CAT_ITEMS <<< "$INPUT_CATEGORY"
+              for item in "${CAT_ITEMS[@]}"; do
+                trimmed="${item#"${item%%[![:space:]]*}"}"
+                trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+                if [ -n "$trimmed" ]; then
+                  ARGS+=("--category" "$trimmed")
+                fi
+              done
             fi
             if [ -n "$INPUT_MIN_SEVERITY" ]; then
               ARGS+=("--min-severity" "$INPUT_MIN_SEVERITY")
@@ -212,19 +262,47 @@ runs:
             fi
             ;;
           eval)
-            ARGS=("eval" "--format" "$INPUT_FORMAT" "--mode" "$INPUT_MODE" "--provider" "$INPUT_PROVIDER" "--fail-on-failure" "--no-color")
+            ARGS=("eval" "--format" "$INPUT_FORMAT" "--provider" "$INPUT_PROVIDER" "--no-color")
             POS_ARGS=("$INPUT_TARGET")
+            if [ "$FAIL_ON_FAILURE" != "false" ]; then
+              ARGS+=("--fail-on-failure")
+            fi
             if [ -n "$INPUT_MODEL" ]; then
               ARGS+=("--model" "$INPUT_MODEL")
             fi
+            if [ -n "${INPUT_BASE_URL:-}" ]; then
+              ARGS+=("--base-url" "$INPUT_BASE_URL")
+            fi
+            if [ -n "${INPUT_API_KEY_ENV:-}" ]; then
+              ARGS+=("--api-key-env" "$INPUT_API_KEY_ENV")
+            fi
+            if [ -n "${INPUT_TIMEOUT:-}" ]; then
+              ARGS+=("--timeout" "$INPUT_TIMEOUT")
+            fi
+            if [ -n "${INPUT_INPUT_COST_PER_1M:-}" ]; then
+              ARGS+=("--input-cost-per-1m" "$INPUT_INPUT_COST_PER_1M")
+            fi
+            if [ -n "${INPUT_OUTPUT_COST_PER_1M:-}" ]; then
+              ARGS+=("--output-cost-per-1m" "$INPUT_OUTPUT_COST_PER_1M")
+            fi
             if [ -n "$INPUT_CASSETTE" ]; then
               ARGS+=("--cassette" "$INPUT_CASSETTE")
+              if [ -n "$INPUT_MODE" ]; then
+                ARGS+=("--mode" "$INPUT_MODE")
+              fi
             fi
             if [ "$INPUT_TWO_STAGE" = "true" ]; then
               ARGS+=("--two-stage")
             fi
             if [ -n "$INPUT_TAG" ]; then
-              ARGS+=("--tag" "$INPUT_TAG")
+              IFS=',' read -r -a TAG_ITEMS <<< "$INPUT_TAG"
+              for item in "${TAG_ITEMS[@]}"; do
+                trimmed="${item#"${item%%[![:space:]]*}"}"
+                trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+                if [ -n "$trimmed" ]; then
+                  ARGS+=("--tag" "$trimmed")
+                fi
+              done
             fi
             if [ -n "$INPUT_RUNS" ] && [ "$INPUT_RUNS" != "1" ]; then
               ARGS+=("--runs" "$INPUT_RUNS")
@@ -241,8 +319,18 @@ runs:
               echo "Error: Both 'baseline' and 'candidate' inputs are required when command is 'diff'." >&2
               exit 2
             fi
-            ARGS=("diff" "--format" "$INPUT_FORMAT" "--fail-on-regression" "--no-color")
-            if [ "$INPUT_FAIL_ON" = "error" ] || [ "$INPUT_FAIL_ON" = "warning" ]; then
+            case "$INPUT_FAIL_ON" in
+              error|warning|none) ;;
+              *)
+                echo "Error: Invalid 'fail-on' input for diff: '$INPUT_FAIL_ON'. Use error, warning, or none." >&2
+                exit 2
+                ;;
+            esac
+            ARGS=("diff" "--format" "$INPUT_FORMAT" "--no-color")
+            if [ "$INPUT_FAIL_ON" != "none" ]; then
+              if [ "$FAIL_ON_REGRESSION" != "false" ]; then
+                ARGS+=("--fail-on-regression")
+              fi
               ARGS+=("--fail-on" "$INPUT_FAIL_ON")
             fi
             if [ -n "$INPUT_MAX_COST_DELTA_PCT" ]; then
@@ -259,6 +347,9 @@ runs:
           demo)
             ARGS=("demo" "--no-color")
             EFFECTIVE_OUTPUT=""
+            if [ -n "$INPUT_HTML" ]; then
+              ARGS+=("--html" "$INPUT_HTML")
+            fi
             ;;
           *)
             echo "Unsupported command: $INPUT_COMMAND" >&2
@@ -267,12 +358,17 @@ runs:
         esac
 
         CAPTURED_OUT="$(mktemp)"
-        CAPTURED_MD="$(mktemp)"
-        trap 'rm -f "$CAPTURED_OUT" "$CAPTURED_MD"' EXIT
+        TMP_MD="$(mktemp)"
+        trap 'rm -f "$CAPTURED_OUT" "$TMP_MD"' EXIT
+        CAPTURED_MD="$TMP_MD"
 
         USE_SIDE_MD=0
-        if [ -n "$EFFECTIVE_OUTPUT" ] && [ "$INPUT_FORMAT" != "pr-comment" ] && [ "$INPUT_COMMAND" != "demo" ]; then
-          ARGS+=("--markdown" "$CAPTURED_MD")
+        if [ -n "$MARKDOWN_PATH" ] && [ "$INPUT_COMMAND" != "demo" ]; then
+          ARGS+=("--markdown" "$MARKDOWN_PATH")
+          CAPTURED_MD="$MARKDOWN_PATH"
+          USE_SIDE_MD=1
+        elif [ "$INPUT_COMMAND" != "demo" ] && [ "$INPUT_FORMAT" != "pr-comment" ] && ( [ -n "$EFFECTIVE_OUTPUT" ] || [ "$INPUT_FORMAT" != "terminal" ] ); then
+          ARGS+=("--markdown" "$TMP_MD")
           USE_SIDE_MD=1
         fi
 
@@ -298,39 +394,45 @@ runs:
           fi
         fi
 
+        EMITTED_REPORT_PATH=""
+        if [ -n "$EFFECTIVE_OUTPUT" ] && [ -f "$EFFECTIVE_OUTPUT" ]; then
+          EMITTED_REPORT_PATH="$EFFECTIVE_OUTPUT"
+        fi
         if [ -n "${GITHUB_OUTPUT:-}" ]; then
           EOF_DELIM="MCP_SKILL_GATE_EOF_$$_${RANDOM}"
           {
             echo "exit-code=${EXIT_CODE}"
             echo "report-path<<${EOF_DELIM}"
-            printf '%s\n' "$EFFECTIVE_OUTPUT"
+            printf '%s\n' "$EMITTED_REPORT_PATH"
             echo "${EOF_DELIM}"
           } >> "$GITHUB_OUTPUT"
         fi
 
         if [ "$INPUT_STEP_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          if [ -n "$EFFECTIVE_OUTPUT" ] && [ -f "$EFFECTIVE_OUTPUT" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
+          if [ -n "$EMITTED_REPORT_PATH" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
             {
-              cat "$EFFECTIVE_OUTPUT"
+              cat "$EMITTED_REPORT_PATH"
               echo ""
-              echo "- Report path: \`${EFFECTIVE_OUTPUT}\`"
+              echo "- Report path: \`${EMITTED_REPORT_PATH}\`"
             } >> "$GITHUB_STEP_SUMMARY"
-          elif [ -z "$EFFECTIVE_OUTPUT" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
+          elif [ -z "$EMITTED_REPORT_PATH" ] && [ "$INPUT_FORMAT" = "pr-comment" ]; then
             cat "$CAPTURED_OUT" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
           elif [ "$USE_SIDE_MD" = "1" ] && [ -s "$CAPTURED_MD" ]; then
             {
               cat "$CAPTURED_MD"
-              echo ""
-              echo "- Report path: \`${EFFECTIVE_OUTPUT}\`"
+              if [ -n "$EMITTED_REPORT_PATH" ]; then
+                echo ""
+                echo "- Report path: \`${EMITTED_REPORT_PATH}\`"
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
           else
             {
               echo "### mcp-skill-gate (\`${INPUT_COMMAND}\`)"
               echo ""
               echo "- Exit code: \`${EXIT_CODE}\`"
-              if [ -n "$EFFECTIVE_OUTPUT" ]; then
-                echo "- Report path: \`${EFFECTIVE_OUTPUT}\`"
+              if [ -n "$EMITTED_REPORT_PATH" ]; then
+                echo "- Report path: \`${EMITTED_REPORT_PATH}\`"
               elif [ -s "$CAPTURED_OUT" ]; then
                 echo ""
                 echo '```text'

@@ -23,8 +23,22 @@ jobs:
           python -m compileall -q src tests
           ruff check src tests
           pytest -q
+      - name: Verify release tag matches package version
+        run: |
+          PKG_VER="$(python -c 'from mcp_skill_gate._version import __version__; print(__version__)')"
+          echo "Tag: ${GITHUB_REF_NAME}, Package version: v${PKG_VER}"
+          test "${GITHUB_REF_NAME}" = "v${PKG_VER}"
       - name: Build sdist and wheel
         run: python -m build
+      - name: Smoke test built wheel in isolated venv
+        run: |
+          PKG_VER="$(python -c 'from mcp_skill_gate._version import __version__; print(__version__)')"
+          python -c "import glob, zipfile; whl = glob.glob('dist/*.whl')[0]; z = zipfile.ZipFile(whl); assert 'mcp_skill_gate/py.typed' in z.namelist(), 'py.typed missing from wheel'"
+          python -m venv /tmp/release-smoke-venv
+          /tmp/release-smoke-venv/bin/pip install --no-cache-dir dist/*.whl
+          /tmp/release-smoke-venv/bin/mcp-skill-gate --version | grep -Fq "${PKG_VER}"
+          /tmp/release-smoke-venv/bin/mcp-skill-gate demo --json | python -c "import json, sys; d = json.load(sys.stdin); assert d['eval']['summary']['passed_cases'] == 4, d['eval']['summary']"
+          rm -rf /tmp/release-smoke-venv
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v4
         with:

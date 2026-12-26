@@ -476,3 +476,187 @@ def test_action_yml_script_security_and_behavior(tmp_path: Path) -> None:
     proc_demo, out_demo = _run_action(INPUT_COMMAND="demo", INPUT_OUTPUT="demo.txt")
     assert proc_demo.returncode == 0
     assert "demo.txt" not in out_demo
+
+
+def test_packaging_py_typed_dynamic_version_and_readme_links() -> None:
+    import re
+
+    assert (REPO_ROOT / "src" / "mcp_skill_gate" / "py.typed").is_file()
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "version" not in pyproject["project"]
+    assert "version" in pyproject["project"]["dynamic"]
+    assert pyproject["tool"]["hatch"]["version"]["path"] == "src/mcp_skill_gate/_version.py"
+
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    links = re.findall(r"\[[^\]]*\]\(([^)]+)\)", readme_text)
+    rel = [lnk for lnk in links if not lnk.startswith(("http://", "https://", "#", "mailto:"))]
+    assert rel == []
+
+
+def test_action_yml_extended_inputs_and_summary_behavior(tmp_path: Path) -> None:
+    bash_bin = shutil.which("bash")
+    if sys.platform == "win32" or bash_bin is None:
+        pytest.skip("bash is required to execute action.yml composite script.")
+
+    action = yaml.safe_load((REPO_ROOT / "action.yml").read_text(encoding="utf-8"))
+    run_step = next(s for s in action["runs"]["steps"] if s.get("id") == "run_gate")
+    script = run_step["run"]
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "mcp-skill-gate"
+    shim.write_text(
+        f'#!/usr/bin/env sh\nexec "{sys.executable}" -m mcp_skill_gate "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    bad_skill = proj / "bad-skill"
+    bad_skill.mkdir()
+    (bad_skill / "SKILL.md").write_text(
+        "---\nname: Bad Skill\ndescription: Short.\n---\nSee [missing](missing.md).\n",
+        encoding="utf-8",
+    )
+    eval_suite = tmp_path / "suite.yaml"
+    eval_suite.write_text(
+        'version: "1"\nname: act-eval\ncases:\n'
+        '  - id: fail-case\n    prompt: "unrelated weather question"\n'
+        "    expected_skill: ghost-skill\n",
+        encoding="utf-8",
+    )
+    b_rep = tmp_path / "b.json"
+    c_rep = tmp_path / "c.json"
+    b_rep.write_text(
+        json.dumps({"layer": 0, "findings": [], "summary": {"errors": 0, "warnings": 0}}),
+        encoding="utf-8",
+    )
+    c_rep.write_text(
+        json.dumps(
+            {
+                "layer": 0,
+                "findings": [
+                    {
+                        "severity": "error",
+                        "rule_id": "SKILL_BROKEN_LINK",
+                        "path": "a/SKILL.md",
+                        "message": "broken",
+                    }
+                ],
+                "summary": {"errors": 1, "warnings": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _run(**overrides: str) -> tuple[subprocess.CompletedProcess[str], str]:
+        gh_out = tmp_path / "gh_output.txt"
+        gh_sum = tmp_path / "gh_summary.md"
+        gh_out.write_text("", encoding="utf-8")
+        gh_sum.write_text("", encoding="utf-8")
+        env = {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "PYTHONPATH": str(REPO_ROOT / "src"),
+            "GITHUB_OUTPUT": str(gh_out),
+            "GITHUB_STEP_SUMMARY": str(gh_sum),
+            "INPUT_COMMAND": "lint",
+            "INPUT_TARGET": str(proj),
+            "INPUT_BASELINE": "",
+            "INPUT_CANDIDATE": "",
+            "INPUT_CASSETTE": "",
+            "INPUT_MODE": "replay",
+            "INPUT_FORMAT": "terminal",
+            "INPUT_OUTPUT": "",
+            "INPUT_FAIL_ON": "error",
+            "INPUT_CATEGORY": "",
+            "INPUT_MIN_SEVERITY": "",
+            "INPUT_FAIL_ON_EMPTY": "false",
+            "INPUT_MIN_CONFIDENCE": "",
+            "INPUT_FAIL_ON_CONFIDENCE": "",
+            "INPUT_MAX_CATALOG_TOKENS": "",
+            "INPUT_HTML": "",
+            "INPUT_MARKDOWN": "",
+            "INPUT_MAX_COST_DELTA_PCT": "",
+            "INPUT_CONFIG": "",
+            "INPUT_CROSS_SERVER": "false",
+            "INPUT_PROVIDER": "offline",
+            "INPUT_MODEL": "",
+            "INPUT_BASE_URL": "",
+            "INPUT_API_KEY_ENV": "",
+            "INPUT_TIMEOUT": "",
+            "INPUT_INPUT_COST_PER_1M": "",
+            "INPUT_OUTPUT_COST_PER_1M": "",
+            "INPUT_TWO_STAGE": "false",
+            "INPUT_TAG": "",
+            "INPUT_RUNS": "1",
+            "INPUT_FAIL_ON_FAILURE": "true",
+            "INPUT_FAIL_ON_REGRESSION": "true",
+            "INPUT_STEP_SUMMARY": "true",
+        }
+        env.update(overrides)
+        proc = subprocess.run(
+            [bash_bin, "-c", script],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        return proc, gh_sum.read_text(encoding="utf-8")
+
+    # Comma-separated category filtering works.
+    proc_cat, _ = _run(INPUT_CATEGORY="skill, mcp", INPUT_FAIL_ON="none")
+    assert proc_cat.returncode == 0, proc_cat.stderr
+    assert "SKILL_BROKEN_LINK" in proc_cat.stdout
+
+    # User-supplied markdown path is written and NOT deleted by EXIT trap.
+    md_path = tmp_path / "out" / "summary.md"
+    proc_md, sum_md = _run(INPUT_MARKDOWN=str(md_path), INPUT_FAIL_ON="none")
+    assert proc_md.returncode == 0, proc_md.stderr
+    assert md_path.is_file()
+    assert "mcp-skill-gate Layer 0 Audit" in md_path.read_text(encoding="utf-8")
+    assert "mcp-skill-gate Layer 0 Audit" in sum_md
+
+    # JSON format with empty output writes readable Markdown summary (not raw JSON).
+    proc_json, sum_json = _run(INPUT_FORMAT="json", INPUT_OUTPUT="", INPUT_FAIL_ON="none")
+    assert proc_json.returncode == 0, proc_json.stderr
+    assert "## mcp-skill-gate Layer 0 Audit:" in sum_json
+    assert not sum_json.lstrip().startswith("{")
+
+    # eval with empty cassette skips --mode and advisory fail-on-failure=false exits 0.
+    proc_eval, _ = _run(
+        INPUT_COMMAND="eval",
+        INPUT_TARGET=str(eval_suite),
+        INPUT_CASSETTE="",
+        INPUT_MODE="strict",
+        INPUT_FAIL_ON_FAILURE="false",
+    )
+    assert proc_eval.returncode == 0, proc_eval.stderr
+    assert "--mode requires --cassette" not in proc_eval.stderr
+
+    # diff advisory modes exit 0.
+    proc_diff_adv, _ = _run(
+        INPUT_COMMAND="diff",
+        INPUT_BASELINE=str(b_rep),
+        INPUT_CANDIDATE=str(c_rep),
+        INPUT_FAIL_ON_REGRESSION="false",
+    )
+    assert proc_diff_adv.returncode == 0, proc_diff_adv.stderr
+
+    proc_diff_none, _ = _run(
+        INPUT_COMMAND="diff",
+        INPUT_BASELINE=str(b_rep),
+        INPUT_CANDIDATE=str(c_rep),
+        INPUT_FAIL_ON="none",
+    )
+    assert proc_diff_none.returncode == 0, proc_diff_none.stderr
+
+    # demo with html emits combined standalone HTML report.
+    demo_html = tmp_path / "demo-action.html"
+    proc_demo, _ = _run(INPUT_COMMAND="demo", INPUT_HTML=str(demo_html))
+    assert proc_demo.returncode == 0, proc_demo.stderr
+    html_text = demo_html.read_text(encoding="utf-8")
+    assert "Stage 1: Layer 0 Static Audit" in html_text
+    assert "Stage 2: Offline Eval Suite" in html_text
+    assert "Stage 3: Regression Diff" in html_text
+

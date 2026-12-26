@@ -30,34 +30,38 @@ _JS_LINE_DIRECTIVE_RE = re.compile(
 _JS_BLOCK_COMMENT_RE = re.compile(r"/\*\s*(.*?)\s*\*/")
 
 # Generic directive body parser (after stripping comment delimiters)
+_TRAILING_REASON = r"(?:\s+--\s+.*)?\s*$"
 _IGNORE_BRACKET_RE = re.compile(
-    r"^mcp-skill-gate\s*:\s*ignore(?:\s*\[\s*([^\]]*)\s*\])?",
+    rf"^mcp-skill-gate\s*:\s*ignore(?:\s*\[\s*([^\]]*)\s*\])?{_TRAILING_REASON}",
     re.IGNORECASE,
 )
 _IGNORE_COLON_RE = re.compile(
-    r"^mcp-skill-gate-ignore(?:\s*:\s*([A-Za-z0-9_*,\s-]+))?",
+    rf"^mcp-skill-gate-ignore(?:\s*:\s*([A-Za-z0-9_*,\s-]+))?{_TRAILING_REASON}",
     re.IGNORECASE,
 )
 _DISABLE_NEXT_RE = re.compile(
-    r"^mcp-skill-gate-disable-next-line(?:\s+([A-Za-z0-9_*,\s-]+))?",
+    rf"^mcp-skill-gate-disable-next-line(?:\s+([A-Za-z0-9_*,\s-]+))?{_TRAILING_REASON}",
     re.IGNORECASE,
 )
 _DISABLE_RE = re.compile(
-    r"^mcp-skill-gate-disable(?:\s+([A-Za-z0-9_*,\s-]+))?\s*$",
+    rf"^mcp-skill-gate-disable(?:\s+([A-Za-z0-9_*,\s-]+))?{_TRAILING_REASON}",
     re.IGNORECASE,
 )
 _ENABLE_RE = re.compile(
-    r"^mcp-skill-gate-enable(?:\s+([A-Za-z0-9_*,\s-]+))?\s*$",
+    rf"^mcp-skill-gate-enable(?:\s+([A-Za-z0-9_*,\s-]+))?{_TRAILING_REASON}",
     re.IGNORECASE,
 )
 _FRONTMATTER_DELIM_RE = re.compile(r"^---[ \t]*$")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 
 
 def _parse_rules(raw: str | None) -> frozenset[str]:
     if raw is None:
         return frozenset({"*"})
     tokens = [t.strip().upper() for t in _RULE_LIST_SPLIT_RE.split(raw.strip()) if t.strip()]
-    if not tokens or "*" in tokens:
+    if not tokens:
+        return frozenset()
+    if "*" in tokens:
         return frozenset({"*"})
     return frozenset(tokens)
 
@@ -68,19 +72,24 @@ def _parse_directive(text: str) -> tuple[str, frozenset[str]] | None:
         return None
     m = _IGNORE_BRACKET_RE.match(s)
     if m:
-        return "ignore", _parse_rules(m.group(1))
+        rules = _parse_rules(m.group(1))
+        return ("ignore", rules) if rules else None
     m = _IGNORE_COLON_RE.match(s)
     if m:
-        return "ignore", _parse_rules(m.group(1))
+        rules = _parse_rules(m.group(1))
+        return ("ignore", rules) if rules else None
     m = _DISABLE_NEXT_RE.match(s)
     if m:
-        return "disable-next-line", _parse_rules(m.group(1))
+        rules = _parse_rules(m.group(1))
+        return ("disable-next-line", rules) if rules else None
     m = _DISABLE_RE.match(s)
     if m:
-        return "disable", _parse_rules(m.group(1))
+        rules = _parse_rules(m.group(1))
+        return ("disable", rules) if rules else None
     m = _ENABLE_RE.match(s)
     if m:
-        return "enable", _parse_rules(m.group(1))
+        rules = _parse_rules(m.group(1))
+        return ("enable", rules) if rules else None
     return None
 
 
@@ -91,8 +100,10 @@ class _FileDirectives:
     line_ignores: dict[int, set[str]] = field(default_factory=dict)
     # List of (start_line, end_line_inclusive, rules_set)
     ranges: list[tuple[int, int, frozenset[str]]] = field(default_factory=list)
-    # Unclosed disables cover the whole file including file-level findings
+    # Unclosed disables in Markdown cover the whole file including file-level findings
     file_rules: set[str] = field(default_factory=set)
+    # Unclosed disables in Python/TS/JS cover line=None findings (e.g. COLLISION_*)
+    file_level_rules: set[str] = field(default_factory=set)
     # Closed disable placed immediately after frontmatter covers line 1 / line None only
     frontmatter_rules: set[str] = field(default_factory=set)
 
@@ -115,7 +126,7 @@ class _FileDirectives:
         if (line is None or line == 1) and self._matches_set(self.frontmatter_rules, rid):
             return True
         if line is None:
-            return False
+            return self._matches_set(self.file_level_rules, rid)
         if self._line_matches(line, rid):
             return True
         # For Python, walk upward across contiguous decorator lines and comments above them
@@ -223,12 +234,39 @@ def _next_non_empty_line(lines: list[str], start_line_1based: int) -> int | None
     return None
 
 
+def _extract_code_comment(line: str, marker: str) -> tuple[str | None, bool]:
+    """Return (comment_text, is_comment_only) outside quotes on a single line."""
+    in_quote: str | None = None
+    i = 0
+    n = len(line)
+    mlen = len(marker)
+    while i < n:
+        ch = line[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            i += 1
+            continue
+        if line[i : i + mlen] == marker:
+            prefix = line[:i].strip()
+            return line[i:], (prefix == "")
+        i += 1
+    return None, False
+
+
 def _parse_file_directives(path: Path) -> _FileDirectives:
     suffix = path.suffix.lower()
     if suffix not in _MD_SUFFIXES and suffix != ".py" and suffix not in _TS_JS_SUFFIXES:
         return _FileDirectives(suffix=suffix)
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return _FileDirectives(suffix=suffix)
 
@@ -280,9 +318,27 @@ def _parse_file_directives(path: Path) -> _FileDirectives:
                         remaining.append((start_l, leftover))
             open_disables[:] = remaining
 
+    md_fence: tuple[str, int] | None = None
     for idx, line in enumerate(lines):
         line_no = idx + 1
         if suffix in _MD_SUFFIXES:
+            fence_match = _FENCE_OPEN_RE.match(line)
+            if md_fence is None:
+                if fence_match:
+                    ticks, info = fence_match.group(1), fence_match.group(2)
+                    if not (ticks[0] == "`" and "`" in info):
+                        md_fence = (ticks[0], len(ticks))
+                        continue
+            else:
+                fence_char, fence_len = md_fence
+                if (
+                    fence_match
+                    and fence_match.group(1)[0] == fence_char
+                    and len(fence_match.group(1)) >= fence_len
+                    and not fence_match.group(2).strip()
+                ):
+                    md_fence = None
+                continue
             only_m = _MD_ONLY_COMMENT_RE.match(line)
             if only_m:
                 directive = _parse_directive(only_m.group(1))
@@ -294,26 +350,32 @@ def _parse_file_directives(path: Path) -> _FileDirectives:
                 if directive:
                     _apply_directive(line_no, directive[0], directive[1], comment_only=False)
         elif suffix == ".py":
-            m = _PY_DIRECTIVE_RE.search(line)
-            if m:
-                directive = _parse_directive(m.group(1))
-                if directive:
-                    comment_only = line.lstrip().startswith("#")
-                    _apply_directive(line_no, directive[0], directive[1], comment_only=comment_only)
+            comment, comment_only = _extract_code_comment(line, "#")
+            if comment is not None:
+                m = _PY_DIRECTIVE_RE.search(comment)
+                if m:
+                    directive = _parse_directive(m.group(1))
+                    if directive:
+                        _apply_directive(
+                            line_no, directive[0], directive[1], comment_only=comment_only
+                        )
         elif suffix in _TS_JS_SUFFIXES:
-            m = _JS_LINE_DIRECTIVE_RE.search(line)
-            if m:
-                directive = _parse_directive(m.group(1))
-                if directive:
-                    comment_only = line.lstrip().startswith("//")
-                    _apply_directive(line_no, directive[0], directive[1], comment_only=comment_only)
-                    continue
+            comment, comment_only = _extract_code_comment(line, "//")
+            if comment is not None:
+                m = _JS_LINE_DIRECTIVE_RE.search(comment)
+                if m:
+                    directive = _parse_directive(m.group(1))
+                    if directive:
+                        _apply_directive(
+                            line_no, directive[0], directive[1], comment_only=comment_only
+                        )
+                        continue
             stripped = line.strip()
             for bm in _JS_BLOCK_COMMENT_RE.finditer(line):
                 directive = _parse_directive(bm.group(1))
                 if directive:
-                    comment_only = stripped == bm.group(0)
-                    _apply_directive(line_no, directive[0], directive[1], comment_only=comment_only)
+                    block_only = stripped == bm.group(0)
+                    _apply_directive(line_no, directive[0], directive[1], comment_only=block_only)
 
     total_lines = len(lines)
     for start_l, active_rules in open_disables:
@@ -321,6 +383,9 @@ def _parse_file_directives(path: Path) -> _FileDirectives:
         if suffix in _MD_SUFFIXES:
             # Unclosed disable in Markdown covers file-level/frontmatter findings too
             parsed.file_rules.update(active_rules)
+        elif suffix == ".py" or suffix in _TS_JS_SUFFIXES:
+            # Unclosed disable in Python/TS/JS also covers line=None findings (e.g. COLLISION_*)
+            parsed.file_level_rules.update(active_rules)
 
     # Also treat a disable placed immediately after frontmatter as covering frontmatter (line 1)
     if suffix in _MD_SUFFIXES and frontmatter_end_line > 0:

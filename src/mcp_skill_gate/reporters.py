@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
+import re
 import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import quote
@@ -13,7 +15,13 @@ from mcp_skill_gate.config import _strip_leading_dot_slash, finding_fingerprint
 from mcp_skill_gate.diff import DiffReport
 from mcp_skill_gate.evaluator import EvalReport
 from mcp_skill_gate.models import Report, Severity, _effective_confidence
-from mcp_skill_gate.rules import SARIF_PRECISION, get_rule, rule_help_uri
+from mcp_skill_gate.rules import CONFIDENCE_RANK, SARIF_PRECISION, get_rule, rule_help_uri
+
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def _sanitize_xml(text: str) -> str:
+    return _XML_ILLEGAL_RE.sub("", str(text))
 
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
@@ -268,7 +276,7 @@ def format_pr_comment(
         )
         ordered = _sort_findings(report.findings)
         for f in ordered[:25]:
-            loc = f"{f.path}:{f.line}" if f.line else f.path
+            loc = _escape_md_cell(f"{f.path}:{f.line}" if f.line else f.path)
             conf = _effective_confidence(f)
             safe_msg = _escape_md_cell(f.message)
             if f.suggestion:
@@ -300,12 +308,13 @@ def format_sarif(report: Report) -> str:
     for finding in report.findings:
         if finding.rule_id not in rules_map:
             rule_def = get_rule(finding.rule_id)
+            default_sev = rule_def.default_severity if rule_def is not None else finding.severity
             rule_entry: dict[str, Any] = {
                 "id": finding.rule_id,
                 "shortDescription": {
                     "text": rule_def.title if rule_def else finding.rule_id.replace("_", " ").title()
                 },
-                "defaultConfiguration": {"level": level_map[finding.severity]},
+                "defaultConfiguration": {"level": level_map[default_sev]},
             }
             if rule_def is not None:
                 rule_entry["fullDescription"] = {"text": rule_def.description}
@@ -361,14 +370,32 @@ def format_sarif(report: Report) -> str:
     return json.dumps(sarif, indent=2)
 
 
-def format_junit(report: Report) -> str:
+def format_junit(
+    report: Report,
+    *,
+    fail_on: str = "error",
+    fail_on_confidence: str = "heuristic",
+) -> str:
     """Export findings as JUnit XML for generic CI systems."""
+    sev_rank = {Severity.INFO: 1, Severity.WARNING: 2, Severity.ERROR: 3}
+    fail_thresh = {"info": 1, "warning": 2, "error": 3, "none": 999}.get(fail_on.lower(), 3)
+    conf_thresh = CONFIDENCE_RANK.get(fail_on_confidence.lower(), 1)
+
+    def _is_failing(f: Any) -> bool:
+        if fail_thresh >= 999:
+            return False
+        return (
+            sev_rank.get(f.severity, 0) >= fail_thresh
+            and CONFIDENCE_RANK.get(_effective_confidence(f), 1) >= conf_thresh
+        )
+
+    failing_flags = [_is_failing(f) for f in report.findings]
     suite = ET.Element(
         "testsuite",
         attrib={
             "name": "mcp-skill-gate-layer0",
             "tests": str(max(1, len(report.findings))),
-            "failures": str(report.error_count),
+            "failures": str(sum(1 for flag in failing_flags if flag)),
             "errors": "0",
             "time": f"{report.duration_ms / 1000.0:.4f}",
         },
@@ -376,22 +403,33 @@ def format_junit(report: Report) -> str:
     if not report.findings:
         ET.SubElement(suite, "testcase", attrib={"classname": "layer0", "name": "static_audit"})
     else:
-        for finding in report.findings:
+        name_counts: dict[str, int] = {}
+        for finding, is_fail in zip(report.findings, failing_flags, strict=True):
+            loc = f"{finding.path}:{finding.line}" if finding.line else finding.path
+            base_name = f"{finding.rule_id}:{loc}"
+            if finding.target:
+                base_name = f"{base_name} ({finding.target})"
+            count = name_counts.get(base_name, 0) + 1
+            name_counts[base_name] = count
+            tc_name = base_name if count == 1 else f"{base_name} #{count}"
             tc = ET.SubElement(
                 suite,
                 "testcase",
                 attrib={
-                    "classname": finding.category,
-                    "name": f"{finding.rule_id}:{finding.path}",
+                    "classname": _sanitize_xml(finding.category),
+                    "name": _sanitize_xml(tc_name),
                 },
             )
-            if finding.severity == Severity.ERROR:
+            if is_fail:
                 fail = ET.SubElement(
                     tc,
                     "failure",
-                    attrib={"type": finding.rule_id, "message": finding.message},
+                    attrib={
+                        "type": _sanitize_xml(finding.rule_id),
+                        "message": _sanitize_xml(finding.message),
+                    },
                 )
-                fail.text = finding.suggestion or finding.message
+                fail.text = _sanitize_xml(finding.suggestion or finding.message)
     return ET.tostring(suite, encoding="unicode", xml_declaration=True)
 
 
@@ -636,7 +674,7 @@ def format_eval_junit(report: EvalReport) -> str:
     suite = ET.Element(
         "testsuite",
         attrib={
-            "name": f"mcp-skill-gate:{report.suite_name}",
+            "name": _sanitize_xml(f"mcp-skill-gate:{report.suite_name}"),
             "tests": str(report.total_cases),
             "failures": str(report.failed_cases),
             "errors": "0",
@@ -647,15 +685,21 @@ def format_eval_junit(report: EvalReport) -> str:
         tc = ET.SubElement(
             suite,
             "testcase",
-            attrib={"classname": report.suite_name, "name": r.case.id},
+            attrib={
+                "classname": _sanitize_xml(report.suite_name),
+                "name": _sanitize_xml(r.case.id),
+            },
         )
         if not r.passed:
             fail = ET.SubElement(
                 tc,
                 "failure",
-                attrib={"type": "EVAL_FAILURE", "message": "; ".join(r.failures)},
+                attrib={
+                    "type": "EVAL_FAILURE",
+                    "message": _sanitize_xml("; ".join(r.failures)),
+                },
             )
-            fail.text = "\n".join(r.failures)
+            fail.text = _sanitize_xml("\n".join(r.failures))
     return ET.tostring(suite, encoding="unicode", xml_declaration=True)
 
 
@@ -665,11 +709,15 @@ def format_eval_sarif(report: EvalReport) -> str:
     for r in report.results:
         if r.passed:
             continue
+        fp = hashlib.sha256(
+            f"EVAL_CASE_FAILED|{report.suite_name}|{r.case.id}".encode()
+        ).hexdigest()[:24]
         results.append(
             {
                 "ruleId": "EVAL_CASE_FAILED",
                 "level": "error",
                 "message": {"text": f"Case '{r.case.id}' failed: {'; '.join(r.failures)}"},
+                "partialFingerprints": {"primaryLocationLineHash": fp},
                 "locations": [
                     {
                         "physicalLocation": {
@@ -949,15 +997,53 @@ def format_diff_pr_comment(report: DiffReport) -> str:
                 ]
             )
             for item in new_details[:20]:
-                sev = str(item.get("severity") or "").upper()
-                rid = str(item.get("rule_id") or "")
-                loc = _format_finding_loc(item)
+                sev = _escape_md_cell(str(item.get("severity") or "").upper())
+                rid = _escape_md_cell(str(item.get("rule_id") or ""))
+                loc = _escape_md_cell(_format_finding_loc(item))
                 msg = _escape_md_cell(str(item.get("message") or ""))
                 lines.append(f"| `{sev}` | `{rid}` | `{loc}` | {msg} |")
             if len(new_details) > 20:
                 lines.append(f"| ... | | | {len(new_details) - 20} more finding(s) omitted |")
         cat = report.deltas.get("catalog_changes")
         if isinstance(cat, dict):
+            cat_bullets: list[str] = []
+            if cat.get("added_tools"):
+                cat_bullets.append(
+                    f"- **Added tools**: {', '.join(f'`{_escape_md_cell(str(t))}`' for t in cat['added_tools'])}"
+                )
+            if cat.get("removed_tools"):
+                cat_bullets.append(
+                    f"- **Removed tools**: {', '.join(f'`{_escape_md_cell(str(t))}`' for t in cat['removed_tools'])}"
+                )
+            if cat.get("added_skills"):
+                cat_bullets.append(
+                    f"- **Added skills**: {', '.join(f'`{_escape_md_cell(str(s))}`' for s in cat['added_skills'])}"
+                )
+            if cat.get("removed_skills"):
+                cat_bullets.append(
+                    f"- **Removed skills**: {', '.join(f'`{_escape_md_cell(str(s))}`' for s in cat['removed_skills'])}"
+                )
+            if cat_bullets:
+                lines.extend(["", "### Catalog Changes", "", *cat_bullets])
+            ann_changes = cat.get("annotation_changes") or []
+            if ann_changes:
+                lines.extend(
+                    [
+                        "",
+                        "### Annotation Changes",
+                        "",
+                        "| Tool | Baseline | Candidate |",
+                        "| --- | --- | --- |",
+                    ]
+                )
+                for ac in ann_changes[:20]:
+                    lines.append(
+                        f"| `{_escape_md_cell(str(ac.get('tool') or ''))}` | "
+                        f"`{_escape_md_cell(str(ac.get('baseline') or {}))}` | "
+                        f"`{_escape_md_cell(str(ac.get('candidate') or {}))}` |"
+                    )
+                if len(ann_changes) > 20:
+                    lines.append(f"| ... | | {len(ann_changes) - 20} more change(s) omitted |")
             breaking = cat.get("breaking_schema_changes") or []
             if breaking:
                 lines.extend(
@@ -971,18 +1057,28 @@ def format_diff_pr_comment(report: DiffReport) -> str:
                 )
                 for bc in breaking[:20]:
                     lines.append(
-                        f"| `{str(bc.get('severity') or '').upper()}` | `{bc.get('kind')}` | "
-                        f"`{bc.get('tool')}` | `{bc.get('param')}` | "
+                        f"| `{_escape_md_cell(str(bc.get('severity') or '').upper())}` | "
+                        f"`{_escape_md_cell(str(bc.get('kind') or ''))}` | "
+                        f"`{_escape_md_cell(str(bc.get('tool') or ''))}` | "
+                        f"`{_escape_md_cell(str(bc.get('param') or ''))}` | "
                         f"{_escape_md_cell(str(bc.get('detail') or ''))} |"
                     )
+                if len(breaking) > 20:
+                    lines.append(f"| ... | | | | {len(breaking) - 20} more change(s) omitted |")
     if report.routing_changes:
         lines.extend(["", "### Routing Changes", "", "| Case | Field | Baseline | Candidate |", "| --- | --- | --- | --- |"])
         for rc in report.routing_changes:
-            lines.append(f"| `{rc.case_id}` | `{rc.field}` | `{rc.baseline}` | `{rc.candidate}` |")
+            lines.append(
+                f"| `{_escape_md_cell(rc.case_id)}` | `{_escape_md_cell(rc.field)}` | "
+                f"`{_escape_md_cell(str(rc.baseline))}` | `{_escape_md_cell(str(rc.candidate))}` |"
+            )
     if report.arg_mutations:
         lines.extend(["", "### Argument Mutations", "", "| Case | Tool | Baseline Args | Candidate Args |", "| --- | --- | --- | --- |"])
         for am in report.arg_mutations:
-            lines.append(f"| `{am.case_id}` | `{am.tool}` | `{am.baseline_args}` | `{am.candidate_args}` |")
+            lines.append(
+                f"| `{_escape_md_cell(am.case_id)}` | `{_escape_md_cell(am.tool)}` | "
+                f"`{_escape_md_cell(str(am.baseline_args))}` | `{_escape_md_cell(str(am.candidate_args))}` |"
+            )
     return "\n".join(lines)
 
 
@@ -991,20 +1087,27 @@ def format_diff_junit(report: DiffReport) -> str:
     suite = ET.Element(
         "testsuite",
         attrib={
-            "name": f"mcp-skill-gate-diff-{report.kind}",
+            "name": _sanitize_xml(f"mcp-skill-gate-diff-{report.kind}"),
             "tests": "1",
             "failures": str(failed),
             "errors": "0",
         },
     )
-    tc = ET.SubElement(suite, "testcase", attrib={"classname": "diff", "name": f"{report.baseline_label}_vs_{report.candidate_label}"})
+    tc = ET.SubElement(
+        suite,
+        "testcase",
+        attrib={
+            "classname": "diff",
+            "name": _sanitize_xml(f"{report.baseline_label}_vs_{report.candidate_label}"),
+        },
+    )
     if failed:
         fail = ET.SubElement(
             tc,
             "failure",
-            attrib={"type": "REGRESSION", "message": "; ".join(report.reasons)},
+            attrib={"type": "REGRESSION", "message": _sanitize_xml("; ".join(report.reasons))},
         )
-        fail.text = "\n".join(report.reasons)
+        fail.text = _sanitize_xml("\n".join(report.reasons))
     return ET.tostring(suite, encoding="unicode", xml_declaration=True)
 
 
@@ -1091,13 +1194,68 @@ def format_diff_html(report: DiffReport) -> str:
                 f'<td>{esc(str(it.get("message") or ""))}</td></tr>'
                 for it in new_details[:25]
             )
+            if len(new_details) > 25:
+                new_rows += (
+                    f'<tr><td colspan="4" class="hint">... {len(new_details) - 25} more omitted</td></tr>'
+                )
             extra_cards = (
                 '<div class="card"><h2>New Lint Findings</h2>'
                 "<table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Message</th></tr></thead>"
                 f"<tbody>{new_rows}</tbody></table></div>"
             )
+        fixed_details = report.deltas.get("fixed_findings") or []
+        if fixed_details:
+            fixed_rows = "".join(
+                f'<tr><td><span class="badge {esc(str(it.get("severity") or "info"))}">'
+                f'{esc(str(it.get("severity") or "").upper())}</span></td>'
+                f'<td><code>{esc(str(it.get("rule_id") or ""))}</code></td>'
+                f'<td><code>{esc(_format_finding_loc(it))}</code></td>'
+                f'<td>{esc(str(it.get("message") or ""))}</td></tr>'
+                for it in fixed_details[:25]
+            )
+            if len(fixed_details) > 25:
+                fixed_rows += (
+                    f'<tr><td colspan="4" class="hint">... {len(fixed_details) - 25} more omitted</td></tr>'
+                )
+            extra_cards += (
+                '<div class="card"><h2>Fixed Findings</h2>'
+                "<table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Message</th></tr></thead>"
+                f"<tbody>{fixed_rows}</tbody></table></div>"
+            )
+        elif report.new_passes:
+            fixed_rows = "".join(f"<li><code>{esc(str(k))}</code></li>" for k in report.new_passes[:25])
+            extra_cards += f'<div class="card"><h2>Fixed Findings</h2><ul>{fixed_rows}</ul></div>'
         cat = report.deltas.get("catalog_changes")
         if isinstance(cat, dict):
+            cat_sections: list[str] = []
+            for label, key in (
+                ("Added Tools", "added_tools"),
+                ("Removed Tools", "removed_tools"),
+                ("Added Skills", "added_skills"),
+                ("Removed Skills", "removed_skills"),
+            ):
+                items = cat.get(key) or []
+                if items:
+                    chips = ", ".join(f"<code>{esc(str(x))}</code>" for x in items)
+                    cat_sections.append(f"<p><strong>{label}:</strong> {chips}</p>")
+            ann_changes = cat.get("annotation_changes") or []
+            if ann_changes:
+                ann_rows = "".join(
+                    f'<tr><td><code>{esc(str(ac.get("tool") or ""))}</code></td>'
+                    f'<td><code>{esc(str(ac.get("baseline") or {}))}</code></td>'
+                    f'<td><code>{esc(str(ac.get("candidate") or {}))}</code></td></tr>'
+                    for ac in ann_changes[:25]
+                )
+                if len(ann_changes) > 25:
+                    ann_rows += (
+                        f'<tr><td colspan="3" class="hint">... {len(ann_changes) - 25} more omitted</td></tr>'
+                    )
+                cat_sections.append(
+                    "<table><thead><tr><th>Tool</th><th>Baseline Annotations</th><th>Candidate Annotations</th></tr></thead>"
+                    f"<tbody>{ann_rows}</tbody></table>"
+                )
+            if cat_sections:
+                extra_cards += f'<div class="card"><h2>Catalog Changes</h2>{"".join(cat_sections)}</div>'
             breaking = cat.get("breaking_schema_changes") or []
             if breaking:
                 bc_rows = "".join(
@@ -1109,6 +1267,10 @@ def format_diff_html(report: DiffReport) -> str:
                     f'<td>{esc(str(bc.get("detail") or ""))}</td></tr>'
                     for bc in breaking[:25]
                 )
+                if len(breaking) > 25:
+                    bc_rows += (
+                        f'<tr><td colspan="5" class="hint">... {len(breaking) - 25} more omitted</td></tr>'
+                    )
                 extra_cards += (
                     '<div class="card"><h2>Breaking Schema Changes</h2>'
                     "<table><thead><tr><th>Severity</th><th>Change</th><th>Tool</th><th>Parameter</th><th>Detail</th></tr></thead>"
@@ -1116,11 +1278,21 @@ def format_diff_html(report: DiffReport) -> str:
                 )
     else:
         max_bar = max(1, len(report.new_failures), len(report.new_passes), len(report.routing_changes), len(report.arg_mutations))
+        cost = report.deltas.get("cost_usd", {})
+        cost_pct = cost.get("delta_pct")
+        cost_val = f"${float(cost.get('delta', 0.0)):+.5f}"
+        if cost_pct is not None:
+            cost_val += f" ({float(cost_pct):+.1f}%)"
+        steps_d = int(report.deltas.get("steps", {}).get("delta", 0))
+        tokens_d = int(report.deltas.get("tokens", {}).get("delta", 0))
         kpis = (
             f'<div class="kpi"><div class="label">New Failures</div><div class="val">{len(report.new_failures)}</div></div>'
             f'<div class="kpi"><div class="label">New Passes</div><div class="val">{len(report.new_passes)}</div></div>'
             f'<div class="kpi"><div class="label">Routing Changes</div><div class="val">{len(report.routing_changes)}</div></div>'
             f'<div class="kpi"><div class="label">Arg Mutations</div><div class="val">{len(report.arg_mutations)}</div></div>'
+            f'<div class="kpi"><div class="label">Cost Delta</div><div class="val">{esc(cost_val)}</div></div>'
+            f'<div class="kpi"><div class="label">Steps Delta</div><div class="val">{steps_d:+d}</div></div>'
+            f'<div class="kpi"><div class="label">Tokens Delta</div><div class="val">{tokens_d:+d}</div></div>'
         )
         bars = (
             _svg_bar_row("New Failures", str(len(report.new_failures)), len(report.new_failures) / max_bar, "var(--fail)")
@@ -1131,13 +1303,32 @@ def format_diff_html(report: DiffReport) -> str:
         routing_rows = "".join(
             f"<tr><td><code>{esc(rc.case_id)}</code></td><td><code>{esc(rc.field)}</code></td>"
             f"<td><code>{esc(str(rc.baseline))}</code></td><td><code>{esc(str(rc.candidate))}</code></td></tr>"
-            for rc in report.routing_changes
+            for rc in report.routing_changes[:25]
         )
         if routing_rows:
+            if len(report.routing_changes) > 25:
+                routing_rows += (
+                    f'<tr><td colspan="4" class="hint">... {len(report.routing_changes) - 25} more omitted</td></tr>'
+                )
             extra_cards = (
                 '<div class="card"><h2>Routing Changes</h2>'
                 "<table><thead><tr><th>Case</th><th>Field</th><th>Baseline</th><th>Candidate</th></tr></thead>"
                 f"<tbody>{routing_rows}</tbody></table></div>"
+            )
+        arg_rows = "".join(
+            f"<tr><td><code>{esc(am.case_id)}</code></td><td><code>{esc(am.tool)}</code></td>"
+            f"<td><code>{esc(str(am.baseline_args))}</code></td><td><code>{esc(str(am.candidate_args))}</code></td></tr>"
+            for am in report.arg_mutations[:25]
+        )
+        if arg_rows:
+            if len(report.arg_mutations) > 25:
+                arg_rows += (
+                    f'<tr><td colspan="4" class="hint">... {len(report.arg_mutations) - 25} more omitted</td></tr>'
+                )
+            extra_cards += (
+                '<div class="card"><h2>Argument Mutations</h2>'
+                "<table><thead><tr><th>Case</th><th>Tool</th><th>Baseline Args</th><th>Candidate Args</th></tr></thead>"
+                f"<tbody>{arg_rows}</tbody></table></div>"
             )
     body = f"""
   <div class="card">
@@ -1160,3 +1351,114 @@ def format_diff_html(report: DiffReport) -> str:
   {extra_cards}
 """
     return _html_shell("mcp-skill-gate Regression Diff", body)
+
+
+def _clean_demo_label(label: str) -> str:
+    if "_demo_data" in label or "site-packages" in label:
+        return label.replace("\\", "/").rsplit("/", 1)[-1]
+    return label
+
+
+def format_demo_html(
+    lint_report: Report,
+    eval_report: EvalReport,
+    diff_report: DiffReport,
+) -> str:
+    """Render a zero-JS, zero-CDN standalone HTML report combining all 3 demo stages."""
+    esc = html.escape
+    lint_target = _clean_demo_label(lint_report.target)
+    base_label = _clean_demo_label(diff_report.baseline_label)
+    cand_label = _clean_demo_label(diff_report.candidate_label)
+    max_lint_bar = max(1, lint_report.error_count, lint_report.warning_count, len(lint_report.collisions))
+
+    lint_rows = "".join(
+        "<tr>"
+        f'<td><span class="badge {esc(f.severity.value)}">{esc(f.severity.value.upper())}</span></td>'
+        f"<td><code>{esc(f.rule_id)}</code></td>"
+        f"<td><code>{esc(_clean_demo_label(f.path + (f':{f.line}' if f.line else '')))}</code></td>"
+        f"<td>{esc(f.message)}</td>"
+        "</tr>"
+        for f in _sort_findings(lint_report.findings)[:25]
+    )
+    if len(lint_report.findings) > 25:
+        lint_rows += (
+            f'<tr><td colspan="4" class="hint">... {len(lint_report.findings) - 25} more omitted</td></tr>'
+        )
+
+    eval_rows = "".join(
+        "<tr>"
+        f"<td><code>{esc(r.case.id)}</code></td>"
+        f'<td><span class="badge {"pass" if r.passed else "fail"}">{"PASS" if r.passed else "FAIL"}</span></td>'
+        f"<td><code>{esc(r.trace.selected_skill or '—')}</code></td>"
+        f"<td><code>{esc(', '.join(c.name for c in r.trace.called_tools) or '—')}</code></td>"
+        f"<td>${r.trace.cost_usd:.6f}</td>"
+        "</tr>"
+        for r in eval_report.results
+    )
+
+    diff_status_cls = "fail" if diff_report.verdict == "REGRESSION" else "pass"
+    diff_reasons = (
+        "<ul>" + "".join(f"<li>{esc(r)}</li>" for r in diff_report.reasons) + "</ul>"
+        if diff_report.reasons
+        else '<p class="clean">No regressions detected.</p>'
+    )
+    diff_arg_rows = "".join(
+        f"<tr><td><code>{esc(am.case_id)}</code></td><td><code>{esc(am.tool)}</code></td>"
+        f"<td><code>{esc(str(am.baseline_args))}</code></td><td><code>{esc(str(am.candidate_args))}</code></td></tr>"
+        for am in diff_report.arg_mutations
+    )
+    diff_args_html = (
+        "<h3>Argument Mutations</h3>"
+        "<table><thead><tr><th>Case</th><th>Tool</th><th>Baseline Args</th><th>Candidate Args</th></tr></thead>"
+        f"<tbody>{diff_arg_rows}</tbody></table>"
+        if diff_arg_rows
+        else ""
+    )
+
+    body = f"""
+  <div class="card">
+    <header>
+      <div>
+        <h1>mcp-skill-gate &mdash; Interactive Demo Report</h1>
+        <div class="meta">Zero-API-key 3-stage walkthrough &middot; Target: <code>{esc(lint_target)}</code></div>
+      </div>
+      <span class="status pass">DEMO v{esc(__version__)}</span>
+    </header>
+    <div class="grid">
+      <div class="kpi"><div class="label">Lint Errors</div><div class="val">{lint_report.error_count}</div></div>
+      <div class="kpi"><div class="label">Lint Warnings</div><div class="val">{lint_report.warning_count}</div></div>
+      <div class="kpi"><div class="label">Eval Passed</div><div class="val">{eval_report.passed_cases}/{eval_report.total_cases}</div></div>
+      <div class="kpi"><div class="label">Diff Verdict</div><div class="val">{esc(diff_report.verdict)}</div></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Stage 1: Layer 0 Static Audit</h2>
+    {_svg_bar_row("Errors", str(lint_report.error_count), lint_report.error_count / max_lint_bar, "var(--fail)")}
+    {_svg_bar_row("Warnings", str(lint_report.warning_count), lint_report.warning_count / max_lint_bar, "var(--warn)")}
+    {_svg_bar_row("Collisions", str(len(lint_report.collisions)), len(lint_report.collisions) / max_lint_bar, "var(--accent)")}
+    <table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Message</th></tr></thead>
+    <tbody>{lint_rows}</tbody></table>
+  </div>
+  <div class="card">
+    <h2>Stage 2: Offline Eval Suite (<code>{esc(eval_report.suite_name)}</code>)</h2>
+    {_svg_bar_row("Precision", f"{eval_report.trigger_precision:.2f}", eval_report.trigger_precision, "var(--pass)")}
+    {_svg_bar_row("Recall", f"{eval_report.trigger_recall:.2f}", eval_report.trigger_recall, "var(--info)")}
+    {_svg_bar_row("Trigger F1", f"{eval_report.trigger_f1:.2f}", eval_report.trigger_f1, "var(--accent)")}
+    {_svg_bar_row("Tool Accuracy", f"{eval_report.tool_accuracy:.2f}", eval_report.tool_accuracy, "var(--pass)")}
+    <table><thead><tr><th>Case</th><th>Status</th><th>Skill</th><th>Tools</th><th>Cost</th></tr></thead>
+    <tbody>{eval_rows}</tbody></table>
+  </div>
+  <div class="card">
+    <header>
+      <div>
+        <h2>Stage 3: Regression Diff</h2>
+        <div class="meta"><code>{esc(base_label)}</code> &rarr; <code>{esc(cand_label)}</code></div>
+      </div>
+      <span class="status {diff_status_cls}">{esc(diff_report.verdict)}</span>
+    </header>
+    {diff_reasons}
+    {diff_args_html}
+  </div>
+"""
+    return _html_shell("mcp-skill-gate Demo Report", body)
+
