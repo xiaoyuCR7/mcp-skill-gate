@@ -22,6 +22,6 @@ body:
     id: env
     attributes:
       label: Environment
-      placeholder: "mcp-skill-gate 0.1.0, Python 3.12, Ubuntu 24.04"
+      placeholder: "mcp-skill-gate 0.2.0, Python 3.12, Ubuntu 24.04"
     validations:
       required: true

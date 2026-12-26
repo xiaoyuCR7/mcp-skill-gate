@@ -5,7 +5,7 @@ All notable changes to `mcp-skill-gate` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-26
 
 ### Added
 - **Modular scanner & reporter architecture**: decomposed `mcp_scanner.py`, `ts_mcp_scanner.py`, and `reporters.py` into focused `src/mcp_skill_gate/scanners/` (`base.py`, `c_syntax.py`, `tool_audit.py`, `json_config.py`, `python_mcp.py`, `ts_schema.py`, `ts_mcp.py`, `go_mcp.py`, `rust_mcp.py`) and `src/mcp_skill_gate/reporters/` (`_common.py`, `terminal.py`, `json_fmt.py`, `pr_comment.py`, `sarif.py`, `junit.py`, `html.py`) packages with a deterministic `MCPScanner` / `ScannerRegistry` interface while preserving thin backward-compatible facades at `mcp_scanner.py` and `ts_mcp_scanner.py`.
@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Top-level SDK exports for `LiveProbeError`, `ProbeResult`, `probe_stdio_mcp`, `probe_http_mcp`, `run_live_probe_audit`, `MCPScanner`, `ScanResult`, `ScannerRegistry`, and `get_default_mcp_scanners`.
 
 ### Changed
-- Rewrote relative links in `README.md` to absolute GitHub URLs for PyPI rendering, switched version badges to live PyPI badge, pinned Action and `pre-commit` examples to `v0.1.0`, removed orphaned `docs/assets/terminal-demo.svg`, and updated `skills/mcp-skill-gate/SKILL.md`, `docs/CHECKS.md`, `docs/EVAL.md`, and `docs/RULES.md` (mentioning Go and Rust in `MCP_ENCODING` and `MCP_UNTYPED_SCHEMA`, keeping the 51-rule registry intact).
+- Rewrote relative links in `README.md` to absolute GitHub URLs for PyPI rendering, switched version badges to live PyPI badge, pinned Action and `pre-commit` examples to `v0.2.0`, removed orphaned `docs/assets/terminal-demo.svg`, and updated `skills/mcp-skill-gate/SKILL.md`, `docs/CHECKS.md`, `docs/EVAL.md`, and `docs/RULES.md` (mentioning Go and Rust in `MCP_ENCODING` and `MCP_UNTYPED_SCHEMA`, keeping the 51-rule registry intact).
 - Implemented true two-stage live evaluation (Turn 1 exposes only `select_skill` and hashes `SKILL.md` bodies in cassette fingerprints), multi-run aggregate cost/token/step accounting with deduplicated failures, and lazy API key validation in `--mode update`.
 - Expanded MCP/config/scanner coverage for Windsurf `serverUrl`, Gemini CLI `httpUrl`, `headers`/`http_headers` secrets, SSE query URLs, `allOf`/`const` typing, Pydantic required/positional `Field(...)`, `uvx`/`npx` value flags and `.cmd`/`.exe`/`.bat` runners, TS/JS JSX closing tags / full Unicode unescapes / const `annotations` / `server.tool(...)`, namespaced opposing verbs in `conflict.py`, and uniform UTF-8 BOM handling.
 - Enhanced `diff` and reporters with `tool_removed`/`param_added_required` breaking changes, normalized finding keys/ordinals/severity downgrades, multi-call `ArgMutation` (`tool[idx]`), XML 1.0 sanitization, `format_junit` threshold/unique naming, Markdown escaping, SARIF `default_severity` and eval `partialFingerprints`, and fuller lint/eval diff HTML reports.
@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `cassette._load()` stale fingerprint eviction, `conflict.py` zero-norm guard, `live_backends.py` HTTP `408`/`529`/incomplete-read retries, vendor-prefix pricing lookup, array `items` sanitization, URL scheme validation, and strict `spec.py` / `cli.py` validation (unknown keys, contradictory cases, finite costs, `--mode` without `--cassette`, live flags with `offline`).
 - Fixed `action.yml` temp-file trap so user-supplied `markdown` paths are preserved and guarded `--mode` against missing `cassette`.
 - Fixed probe empty-scan stderr guidance so live probes returning zero tools emit a probe-specific note instead of static `SKILL.md` directory guidance.
+- Hardened pre-release `live_probe.py`, CLI probe flags, Go/Rust/TS scanners, and inline ignores: stripped sensitive headers on cross-origin HTTP redirects, used fresh redirect handlers per HTTP request, validated URL/redirect ports and Latin-1/control-free headers (`protocolVersion`, `Mcp-Session-Id`), redacted header secrets from `LiveProbeError` messages, wrapped `http.client.HTTPException` cleanly, rejected boolean JSON-RPC `id`s and capped unsolicited stdio messages, caught empty `--probe-stdio ""` / `--probe-http ""` and missing static targets in `cli.py`, guarded Rust `\u{___}`, qualified `::` parameter types, decoy `#[doc = "fn ...("]` attributes, lone surrogates, and deep nesting in Rust/Go/TS scanners, handled Go raw backtick strings and Rust lifetimes in `inline_ignore.py`, and added `f.message` tiebreaking in `_sort_findings`.
 
 ## [0.1.0] - 2026-12-25
 

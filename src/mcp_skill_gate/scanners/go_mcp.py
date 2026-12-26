@@ -99,6 +99,7 @@ _GO_OPTION_ANNOTATION_MAP = {
     "WithIdempotentHintAnnotation": "idempotentHint",
     "WithOpenWorldHintAnnotation": "openWorldHint",
 }
+_MAX_PARSE_DEPTH = 32
 _GO_PTR_HELPERS = ("mcp.Ptr", "jsonschema.Ptr", "ptr", "boolPtr", "BoolPtr", "ptrTo", "toPtr")
 
 
@@ -121,9 +122,14 @@ def _unescape_go_string(raw: str) -> str:
     def _repl(match: re.Match[str]) -> str:
         if match.group(1):
             cp = int(match.group(1)[1:], 16)
-            return chr(cp) if 0 <= cp <= 0x10FFFF else match.group(0)
+            return (
+                chr(cp)
+                if (0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF))
+                else match.group(0)
+            )
         if match.group(2):
-            return chr(int(match.group(2)[1:], 16))
+            cp = int(match.group(2)[1:], 16)
+            return chr(cp) if not (0xD800 <= cp <= 0xDFFF) else match.group(0)
         if match.group(3):
             return chr(int(match.group(3)[1:], 16))
         return _GO_SIMPLE_ESCAPES.get(match.group(4), match.group(0))
@@ -131,19 +137,23 @@ def _unescape_go_string(raw: str) -> str:
     return _GO_ESCAPE_RE.sub(_repl, raw)
 
 
-def _eval_go_str(expr: str, str_consts: dict[str, str] | None = None) -> str | None:
+def _eval_go_str(
+    expr: str, str_consts: dict[str, str] | None = None, *, _depth: int = 0
+) -> str | None:
+    if _depth >= _MAX_PARSE_DEPTH:
+        return None
     s = expr.strip()
     if not s:
         return None
     if s.startswith("string(") and s.endswith(")"):
-        return _eval_go_str(s[7:-1], str_consts)
+        return _eval_go_str(s[7:-1], str_consts, _depth=_depth + 1)
     if str_consts and _GO_IDENT_RE.fullmatch(s):
         return str_consts.get(s)
     parts = split_top_level(s, sep="+", mode=LexMode.GO)
     if len(parts) > 1:
         out: list[str] = []
         for part in parts:
-            val = _eval_go_str(part, str_consts)
+            val = _eval_go_str(part, str_consts, _depth=_depth + 1)
             if val is None:
                 return None
             out.append(val)
@@ -155,7 +165,11 @@ def _eval_go_str(expr: str, str_consts: dict[str, str] | None = None) -> str | N
     return None
 
 
-def _eval_go_bool(expr: str, bool_consts: dict[str, bool] | None = None) -> bool | None:
+def _eval_go_bool(
+    expr: str, bool_consts: dict[str, bool] | None = None, *, _depth: int = 0
+) -> bool | None:
+    if _depth >= _MAX_PARSE_DEPTH:
+        return None
     s = expr.strip()
     if not s:
         return None
@@ -164,12 +178,12 @@ def _eval_go_bool(expr: str, bool_consts: dict[str, bool] | None = None) -> bool
     if s == "false":
         return False
     if s.startswith("&"):
-        return _eval_go_bool(s[1:], bool_consts)
+        return _eval_go_bool(s[1:], bool_consts, _depth=_depth + 1)
     if bool_consts and _GO_IDENT_RE.fullmatch(s):
         return bool_consts.get(s)
     m = re.match(r"^([A-Za-z_][A-Za-z0-9_.]*)\s*\((.*)\)$", s, re.DOTALL)
     if m and (m.group(1) in _GO_PTR_HELPERS or m.group(1).lower().endswith("ptr")):
-        return _eval_go_bool(m.group(2), bool_consts)
+        return _eval_go_bool(m.group(2), bool_consts, _depth=_depth + 1)
     return None
 
 
@@ -532,8 +546,10 @@ def _parse_go_schema_expr(
     expr: str | None,
     str_consts: dict[str, str],
     structs: dict[str, dict[str, Any]],
+    *,
+    _depth: int = 0,
 ) -> dict[str, Any] | None:
-    if not expr:
+    if _depth >= _MAX_PARSE_DEPTH or not expr:
         return None
     s = expr.strip()
     if not s or s == "nil":
@@ -560,7 +576,7 @@ def _parse_go_schema_expr(
                 if pc != -1:
                     props_map: dict[str, Any] = {}
                     for pk, pv in _extract_go_struct_fields_map(prop_lit[pb : pc + 1]).items():
-                        sub = _parse_go_schema_expr(pv, str_consts, structs)
+                        sub = _parse_go_schema_expr(pv, str_consts, structs, _depth=_depth + 1)
                         props_map[pk] = sub if sub is not None else {}
                     out["properties"] = props_map
             return out or None
@@ -579,7 +595,7 @@ def _parse_go_schema_expr(
                     if pc != -1:
                         props_map = {}
                         for pk, pv in _extract_go_struct_fields_map(p_raw[pb : pc + 1]).items():
-                            sub = _parse_go_schema_expr(pv, str_consts, structs)
+                            sub = _parse_go_schema_expr(pv, str_consts, structs, _depth=_depth + 1)
                             props_map[pk] = sub if sub is not None else {}
                         res["properties"] = props_map
                 return res

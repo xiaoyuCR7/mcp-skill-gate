@@ -235,7 +235,10 @@ def _next_non_empty_line(lines: list[str], start_line_1based: int) -> int | None
     return None
 
 
-def _extract_code_comment(line: str, marker: str) -> tuple[str | None, bool]:
+_RUST_CHAR_LITERAL_RE = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\r\n])'")
+
+
+def _extract_code_comment(line: str, marker: str, *, suffix: str = "") -> tuple[str | None, bool]:
     """Return (comment_text, is_comment_only) outside quotes on a single line."""
     in_quote: str | None = None
     i = 0
@@ -244,11 +247,18 @@ def _extract_code_comment(line: str, marker: str) -> tuple[str | None, bool]:
     while i < n:
         ch = line[i]
         if in_quote:
-            if ch == "\\" and i + 1 < n:
+            if not (suffix == ".go" and in_quote == "`") and ch == "\\" and i + 1 < n:
                 i += 2
                 continue
             if ch == in_quote:
                 in_quote = None
+            i += 1
+            continue
+        if ch == "'" and suffix == ".rs":
+            m_char = _RUST_CHAR_LITERAL_RE.match(line, i)
+            if m_char:
+                i = m_char.end()
+                continue
             i += 1
             continue
         if ch in ("'", '"', "`"):
@@ -351,7 +361,7 @@ def _parse_file_directives(path: Path) -> _FileDirectives:
                 if directive:
                     _apply_directive(line_no, directive[0], directive[1], comment_only=False)
         elif suffix == ".py":
-            comment, comment_only = _extract_code_comment(line, "#")
+            comment, comment_only = _extract_code_comment(line, "#", suffix=suffix)
             if comment is not None:
                 m = _PY_DIRECTIVE_RE.search(comment)
                 if m:
@@ -361,7 +371,7 @@ def _parse_file_directives(path: Path) -> _FileDirectives:
                             line_no, directive[0], directive[1], comment_only=comment_only
                         )
         elif suffix in _C_STYLE_SUFFIXES:
-            comment, comment_only = _extract_code_comment(line, "//")
+            comment, comment_only = _extract_code_comment(line, "//", suffix=suffix)
             if comment is not None:
                 m = _JS_LINE_DIRECTIVE_RE.search(comment)
                 if m:

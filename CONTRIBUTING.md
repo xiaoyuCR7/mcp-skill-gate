@@ -15,7 +15,7 @@ pip install -e ".[dev]"
 ## Checks Before Submitting a PR
 
 ```bash
-python3 -m py_compile src/mcp_skill_gate/*.py tests/*.py
+python3 -m compileall -q src tests
 ruff check src tests
 pytest -q
 mcp-skill-gate demo --no-color

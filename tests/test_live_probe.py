@@ -538,3 +538,326 @@ for line in sys.stdin:
     assert bl_payload["summary"]["tools_scanned"] == 1
     assert bl_payload["summary"]["suppressed"] >= 1
     assert bl_payload["summary"]["errors"] == 0
+
+
+def test_redirect_handler_strips_sensitive_headers_cross_origin_and_validates_target() -> None:
+    import urllib.request
+
+    import mcp_skill_gate.live_probe as lp
+
+    handler = lp._SafeRedirectHandler(sensitive_headers=["Authorization", "X-Custom-Secret"])
+    req = urllib.request.Request(
+        "https://a.example/mcp",
+        headers={
+            "Authorization": "Bearer secret-tok",
+            "X-Custom-Secret": "custom-val",
+            "Cookie": "sid=abc",
+            "Mcp-Session-Id": "sess-1",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    req.add_unredirected_header("Proxy-Authorization", "Basic xyz")
+
+    cross = handler.redirect_request(req, None, 302, "Found", {}, "https://b.example/mcp")
+    assert cross is not None
+    cross_hdrs = {k.lower(): v for k, v in cross.headers.items()}
+    cross_unred = {k.lower(): v for k, v in cross.unredirected_hdrs.items()}
+    for secret_hdr in (
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "mcp-session-id",
+        "x-custom-secret",
+    ):
+        assert secret_hdr not in cross_hdrs
+        assert secret_hdr not in cross_unred
+    assert cross_hdrs.get("accept") == "application/json"
+
+    cross301 = handler.redirect_request(req, None, 301, "Moved", {}, "https://b.example/mcp")
+    assert cross301 is not None
+    assert "authorization" not in {k.lower() for k in cross301.headers}
+
+    same = handler.redirect_request(req, None, 302, "Found", {}, "https://a.example/v2/mcp")
+    assert same is not None
+    same_hdrs = {k.lower(): v for k, v in same.headers.items()}
+    assert same_hdrs.get("authorization") == "Bearer secret-tok"
+    assert same_hdrs.get("x-custom-secret") == "custom-val"
+
+    bad_handler = lp._SafeRedirectHandler(max_redirects=5)
+    for bad_url in (
+        "https://u:p@a.example/mcp",
+        "https://a.example:99999/mcp",
+        "ftp://a.example/mcp",
+    ):
+        with pytest.raises(LiveProbeError):
+            bad_handler.redirect_request(req, None, 302, "Found", {}, bad_url)
+
+
+def test_http_probe_fresh_redirect_counter_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.request
+
+    import mcp_skill_gate.live_probe as lp
+
+    created_handlers: list[lp._SafeRedirectHandler] = []
+    real_build_opener = urllib.request.build_opener
+
+    def _spy_build_opener(*handlers):
+        for h in handlers:
+            if isinstance(h, lp._SafeRedirectHandler):
+                created_handlers.append(h)
+        return real_build_opener(*handlers)
+
+    monkeypatch.setattr(urllib.request, "build_opener", _spy_build_opener)
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            msg = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = msg.get("method")
+            if method == "initialize":
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"protocolVersion": "2026-07-28", "serverInfo": {}},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Mcp-Session-Id", "s1")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            if method == "tools/list":
+                body = json.dumps(
+                    {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(400)
+            self.end_headers()
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self.send_response(204)
+            self.end_headers()
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        res = probe_http_mcp(f"http://127.0.0.1:{port}/mcp", timeout=5.0)
+        assert res.transport == "http"
+        # initialize + notifications/initialized + tools/list + DELETE each get a distinct handler.
+        assert len(created_handlers) == 4
+        assert len({id(h) for h in created_handlers}) == 4
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_http_probe_validates_port_headers_server_header_injection_and_redacts_secrets() -> None:
+    # Invalid URL ports must raise LiveProbeError cleanly.
+    with pytest.raises(LiveProbeError, match="port"):
+        probe_http_mcp("http://127.0.0.1:99999/mcp")
+    with pytest.raises(LiveProbeError, match="port"):
+        probe_http_mcp("http://127.0.0.1:abc/mcp")
+
+    # Invalid header name or non-Latin-1 value must raise LiveProbeError without echoing value.
+    with pytest.raises(LiveProbeError, match="header name"):
+        probe_http_mcp("http://127.0.0.1:1/mcp", headers={"Bad Header": "v"})
+    with pytest.raises(LiveProbeError) as exc_info:
+        probe_http_mcp("http://127.0.0.1:1/mcp", headers={"X-Tok": "Bearer 秘密"})
+    assert "秘密" not in str(exc_info.value)
+
+    # Server returning CRLF in protocolVersion and echoing secret token in JSON-RPC error.
+    mode = {"case": "crlf"}
+
+    class _BadServer(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            msg = json.loads(self.rfile.read(length).decode("utf-8"))
+            if mode["case"] == "crlf":
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "protocolVersion": "2026-07-28\r\nX-Evil: 1",
+                            "serverInfo": {},
+                        },
+                    }
+                ).encode("utf-8")
+            else:
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {
+                            "code": -32001,
+                            "message": "Rejected token Bearer super-secret-val-999",
+                        },
+                    }
+                ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), _BadServer)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(LiveProbeError, match="(?i)protocol|header|control"):
+            probe_http_mcp(f"http://127.0.0.1:{port}/mcp", timeout=3.0)
+
+        mode["case"] = "secret"
+        with pytest.raises(LiveProbeError) as sec_exc:
+            probe_http_mcp(
+                f"http://127.0.0.1:{port}/mcp",
+                timeout=3.0,
+                headers={"Authorization": "Bearer super-secret-val-999"},
+            )
+        assert "super-secret-val-999" not in str(sec_exc.value)
+        assert "[REDACTED]" in str(sec_exc.value)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_http_probe_handles_malformed_http_status_line(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import socket
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    port = srv.getsockname()[1]
+
+    def _serve() -> None:
+        for _ in range(2):
+            try:
+                conn, _ = srv.accept()
+                conn.recv(4096)
+                conn.sendall(b"NOT-HTTP\r\n\r\n")
+                conn.close()
+            except OSError:
+                break
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(LiveProbeError):
+            probe_http_mcp(f"http://127.0.0.1:{port}/mcp", timeout=3.0)
+        rc = main(["lint", "--probe-http", f"http://127.0.0.1:{port}/mcp"])
+        assert rc == 2
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert "Error:" in err
+    finally:
+        srv.close()
+
+
+def test_stdio_probe_verifies_32601_reply_rejects_bool_id_and_caps_flood(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mcp_skill_gate.live_probe as lp
+
+    reply_log = tmp_path / "replies.jsonl"
+    srv = tmp_path / "verify_32601.py"
+    cmd = _write_fake_stdio_server(
+        srv,
+        f"""
+import json, sys
+log = open({str(reply_log)!r}, "a", encoding="utf-8")
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "error" in msg:
+        log.write(json.dumps(msg) + "\\n")
+        log.flush()
+        continue
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": True, "result": {{"bad": True}}}}), flush=True)
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{"protocolVersion": "2026-07-28", "serverInfo": {{"name": "ok"}}}},
+        }}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({{
+            "jsonrpc": "2.0", "id": 999, "method": "sampling/createMessage", "params": {{}}
+        }}), flush=True)
+        # Wait for the client to reply with -32601 before returning tools/list.
+        reply = sys.stdin.readline()
+        log.write(reply)
+        log.flush()
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{"tools": []}},
+        }}), flush=True)
+""",
+    )
+    res = probe_stdio_mcp(cmd, timeout=5.0)
+    assert res.server_info["name"] == "ok"
+    replies = [json.loads(line) for line in reply_log.read_text(encoding="utf-8").splitlines()]
+    assert any(r.get("id") == 999 and (r.get("error") or {}).get("code") == -32601 for r in replies)
+
+    monkeypatch.setattr(lp, "MAX_STDIO_SKIPPED_MESSAGES", 10)
+    flood_srv = tmp_path / "flood.py"
+    flood_cmd = _write_fake_stdio_server(
+        flood_srv,
+        """
+import json, sys
+sys.stdin.readline()
+for i in range(25):
+    msg = {"jsonrpc": "2.0", "method": "notifications/message", "params": {"i": i}}
+    print(json.dumps(msg), flush=True)
+""",
+    )
+    with pytest.raises(LiveProbeError, match="unsolicited"):
+        lp.probe_stdio_mcp(flood_cmd, timeout=3.0)
+
+
+def test_cli_empty_probe_flags_and_missing_static_target(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["lint", "--probe-stdio", ""]) == 2
+    err1 = capsys.readouterr().err
+    assert "Error:" in err1
+
+    assert main(["lint", "--probe-http", ""]) == 2
+    err2 = capsys.readouterr().err
+    assert "Error:" in err2
+
+    assert main(["lint", "--probe-stdio", "", "--probe-http", "http://127.0.0.1:1/mcp"]) == 2
+    err3 = capsys.readouterr().err
+    assert "Cannot combine" in err3
+
+    missing = tmp_path / "does-not-exist"
+    assert main(["lint", str(missing), "--probe-stdio", "echo hi"]) == 2
+    err4 = capsys.readouterr().err
+    assert "Error:" in err4 and "does not exist" in err4

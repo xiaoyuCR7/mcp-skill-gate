@@ -86,9 +86,14 @@ def _unescape_js_string(raw: str) -> str:
     def _repl(match: re.Match[str]) -> str:
         if match.group(1):
             cp = int(match.group(1)[2:-1], 16)
-            return chr(cp) if 0 <= cp <= 0x10FFFF else match.group(0)
+            return (
+                chr(cp)
+                if (0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF))
+                else match.group(0)
+            )
         if match.group(2):
-            return chr(int(match.group(2)[1:], 16))
+            cp = int(match.group(2)[1:], 16)
+            return chr(cp) if not (0xD800 <= cp <= 0xDFFF) else match.group(0)
         if match.group(3):
             return chr(int(match.group(3)[1:], 16))
         simple = match.group(4)

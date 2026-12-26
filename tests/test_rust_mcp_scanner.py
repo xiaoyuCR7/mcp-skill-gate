@@ -260,3 +260,74 @@ fn x() { let _ = Tool::new("bad_json", "Invalid json macro must not crash.", jso
     scanned_tools, scanned_findings = scan_rust_mcp_files(tmp_path)
     assert any(t.name == "bad_json" and t.input_schema is None for t in scanned_tools)
     assert isinstance(scanned_findings, list)
+
+
+def test_rust_corrupt_escapes_qualified_params_nesting_decoy_and_lifetime_ignore(
+    tmp_path: Path,
+) -> None:
+    from mcp_skill_gate.cli import main
+
+    # Corrupt escape, lone surrogate, qualified :: param type, and decoy #[doc = "fn decoy("].
+    edge_src = (
+        "use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};\n"
+        "pub struct SearchArgs { pub q: String }\n"
+        "#[tool_router]\n"
+        "impl EdgeSrv {\n"
+        '    #[tool(description = "Bad \\u{___} and surrogate \\u{D800} safe text.")]\n'
+        '    #[doc = "fn decoy("]\n'
+        "    async fn real_tool(\n"
+        "        &self,\n"
+        "        id: std::string::String,\n"
+        "    ) -> String { id }\n"
+        '    #[tool(description = "Qualified Parameters wrapper extraction check.")]\n'
+        "    async fn qual_search(\n"
+        "        &self,\n"
+        "        Parameters(args): rmcp::handler::server::wrapper::Parameters<SearchArgs>,\n"
+        "    ) -> String { args.q }\n"
+        "}\n"
+    )
+    tools = extract_rust_tools(edge_src, "src/edge.rs")
+    by_name = {t.name: t for t in tools}
+    assert "real_tool" in by_name
+    assert by_name["real_tool"].input_schema is not None
+    assert "id" in by_name["real_tool"].input_schema["properties"]
+    assert by_name["real_tool"].input_schema["properties"]["id"]["type"] == "string"
+    assert "qual_search" in by_name
+    assert by_name["qual_search"].input_schema["properties"]["q"]["type"] == "string"
+
+    # Deep nesting must not raise RecursionError.
+    deep_opt = "Option<" * 2000 + "String" + ">" * 2000
+    deep_some = "Some(" * 2000 + '"hi"' + ")" * 2000
+    deep_src = (
+        "use rmcp::tool;\n"
+        f"#[tool(description = {deep_some})]\n"
+        f"fn deep_fn(x: {deep_opt}) -> String {{ String::new() }}\n"
+    )
+    deep_tools = extract_rust_tools(deep_src, "src/deep.rs")
+    assert isinstance(deep_tools, list)
+
+    # Lifetime on same line as inline ignore comment must not swallow the ignore directive.
+    life_dir = tmp_path / "life"
+    life_dir.mkdir()
+    (life_dir / "srv.rs").write_text(
+        "use rmcp::{tool, tool_router};\n"
+        "#[tool_router]\n"
+        "impl S {\n"
+        '    #[tool(description = "Short.")]\n'
+        "    fn foo<'a>(&'a self) {} // mcp-skill-gate: ignore[MCP_SHORT_DESCRIPTION]\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    from mcp_skill_gate.inline_ignore import _parse_file_directives
+
+    dirs = _parse_file_directives(life_dir / "srv.rs")
+    assert dirs.is_ignored("MCP_SHORT_DESCRIPTION", 5)
+
+    # All formats must handle corrupt escapes and lone surrogates without traceback.
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "bad.rs").write_text(edge_src, encoding="utf-8")
+    (corrupt_dir / "bin.rs").write_bytes(b"\xff\xfe\x00use rmcp::tool;")
+    for fmt in ("terminal", "json", "sarif", "html", "junit", "pr-comment"):
+        rc = main(["lint", str(corrupt_dir), "--format", fmt, "--fail-on", "none", "--no-color"])
+        assert rc == 0

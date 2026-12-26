@@ -238,7 +238,7 @@ mcp-skill-gate lint ./skills --probe-stdio "node dist/index.js" \
   --baseline .mcp-skill-gate-baseline.json --fail-on error
 ```
 
-Guardrails enforce finite timeouts (`0 < timeout <= 300`, default `15.0` s), 4 MiB response cap, 2000-tool cap, 20-page / cycle-guarded pagination, bounded stderr/noise capture, child process termination/kill on exit, non-finite JSON (`NaN`/`Infinity`) rejection, URL userinfo rejection, and `https`→`http` redirect downgrade blocking (max 3 redirects). `--probe-header-env` accepts only `Header=ENV_VAR` references so secrets are never passed on the command line or persisted in reports.
+Guardrails enforce finite timeouts (`0 < timeout <= 300`, default `15.0` s), 4 MiB response cap, 2000-tool cap, 20-page / cycle-guarded pagination, bounded stderr/noise/unsolicited-message capture, child process termination/kill on exit, non-finite JSON (`NaN`/`Infinity`) rejection, URL userinfo/port rejection, `https`→`http` redirect downgrade blocking (max 3 redirects), cross-origin redirect auth-header stripping, and secret redaction in error messages. `--probe-header-env` accepts only `Header=ENV_VAR` references so secrets are never passed on the command line or persisted in reports.
 
 ### Live eval recording (`eval --mode record | update`)
 
@@ -273,7 +273,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: xiaoyuCR7/mcp-skill-gate@v0.1.0
+      - uses: xiaoyuCR7/mcp-skill-gate@v0.2.0
         with:
           command: lint
           target: .
@@ -297,7 +297,7 @@ Add this to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/xiaoyuCR7/mcp-skill-gate
-    rev: v0.1.0
+    rev: v0.2.0
     hooks:
       - id: mcp-skill-gate
 ```
@@ -336,7 +336,7 @@ Use the bundled dogfood skill [`skills/mcp-skill-gate/SKILL.md`](https://github.
 - Reporters: `terminal`, `json`, `pr-comment`, `junit`, `sarif` (with `partialFingerprints` & `helpUri`), `html` (light/dark, inline SVG, zero JS/CDN)
 - Hardened composite `action.yml`, wheel-bundled demo fixtures, OS/Python CI matrix, top-level Python SDK exports, and PyPI Trusted Publishing release workflow
 
-### Ready for `v0.2.0`
+### Shipped in `v0.2.0`
 - Modular `scanners/` package (`MCPScanner` protocol & `ScannerRegistry`, shared C-style lexer, tool auditor) and `reporters/` package (`terminal`, `json`, `sarif`, `junit`, `pr_comment`, `html`), with full backward-compatible facade modules
 - Zero-dependency Go (`modelcontextprotocol/go-sdk`, `mark3labs/mcp-go`) and Rust (`modelcontextprotocol/rust-sdk` / `rmcp`) static MCP scanners with schema, annotation, and deprecated SSE extraction
 - Explicit opt-in, strictly read-only live MCP probe adapter (`--probe-stdio`, `--probe-http`, `--probe-timeout`, `--probe-header-env`) with timeout, byte/tool/page caps, redirect downgrade blocking, and full reuse of static/collision/security/budget/baseline pipelines

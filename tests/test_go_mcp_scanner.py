@@ -355,3 +355,68 @@ func run(s *mcp.Server) {
         "type": "string",
         "description": "User name",
     }
+
+
+def test_go_surrogate_deep_nesting_backtick_ignore_and_cli_formats(tmp_path: Path) -> None:
+    from mcp_skill_gate.cli import main
+    from mcp_skill_gate.inline_ignore import _parse_file_directives
+
+    # Lone surrogate escape must not cause UnicodeEncodeError when formatting reports.
+    surr_src = (
+        "package main\n"
+        'import "github.com/modelcontextprotocol/go-sdk/mcp"\n'
+        "func run(s *mcp.Server) {\n"
+        '    mcp.AddTool(s, &mcp.Tool{Name: "surr_tool", '
+        'Description: "Surrogate \\uD800 stays safe in reports."}, nil)\n'
+        "}\n"
+    )
+    surr_tools = extract_go_tools(surr_src, "surr.go")
+    assert len(surr_tools) == 1
+    assert "\ud800" not in surr_tools[0].description
+
+    # Deeply nested string(...), &(...), and Schema{Properties:...} must not hit RecursionError.
+    deep_str = "string(" * 1500 + '"x"' + ")" * 1500
+    deep_bool = "&(" * 1500 + "true" + ")" * 1500
+    deep_schema = (
+        "jsonschema.Schema{"
+        + 'Properties: map[string]*jsonschema.Schema{"a": {' * 150
+        + 'Type: "string"'
+        + "}}" * 150
+        + "}"
+    )
+    deep_src = (
+        "package main\n"
+        'import "github.com/modelcontextprotocol/go-sdk/mcp"\n'
+        f"const D = {deep_str}\n"
+        f"var B = {deep_bool}\n"
+        "func f(s *mcp.Server) {\n"
+        f'    mcp.AddTool(s, &mcp.Tool{{Name: D, Description: "Desc.", '
+        f"InputSchema: &{deep_schema}}}, nil)\n"
+        "}\n"
+    )
+    assert isinstance(extract_go_tools(deep_src, "deep.go"), list)
+
+    # Go raw backtick string ending with backslash must not hide trailing inline ignore comment.
+    go_dir = tmp_path / "go_ignore"
+    go_dir.mkdir()
+    go_file = go_dir / "main.go"
+    go_file.write_text(
+        "package main\n"
+        "func f() {\n"
+        "    s := `C:\\` // mcp-skill-gate: ignore[MCP_SHORT_DESCRIPTION]\n"
+        "    _ = s\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    dirs = _parse_file_directives(go_file)
+    assert dirs.is_ignored("MCP_SHORT_DESCRIPTION", 3)
+
+    # CLI lint across all output formats on corrupt/malformed Go files must return cleanly.
+    corrupt_dir = tmp_path / "corrupt_go"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "surr.go").write_text(surr_src, encoding="utf-8")
+    (corrupt_dir / "deep.go").write_text(deep_src, encoding="utf-8")
+    (corrupt_dir / "bad.go").write_bytes(b"\xff\xfe\x00package main")
+    for fmt in ("terminal", "json", "sarif", "html", "junit", "pr-comment"):
+        rc = main(["lint", str(corrupt_dir), "--format", fmt, "--fail-on", "none", "--no-color"])
+        assert rc == 0

@@ -238,7 +238,7 @@ mcp-skill-gate lint ./skills --probe-stdio "node dist/index.js" \
   --baseline .mcp-skill-gate-baseline.json --fail-on error
 ```
 
-安全边界包含：有限超时（`0 < timeout <= 300`，默认 `15.0` 秒）、4 MiB 响应上限、2000 工具上限、20 页与游标循环检测、有界 stderr/噪声捕获、退出时强制回收子进程、拒绝非有限 JSON（`NaN`/`Infinity`）、拒绝 URL 内嵌 userinfo，以及阻止 `https`→`http` 重定向降级（最多 3 次重定向）。`--probe-header-env` 仅接受 `Header=ENV_VAR` 引用，避免密钥出现在命令行或报告中。
+安全边界包含：有限超时（`0 < timeout <= 300`，默认 `15.0` 秒）、4 MiB 响应上限、2000 工具上限、20 页与游标循环检测、有界 stderr/噪声/未请求消息捕获、退出时强制回收子进程、拒绝非有限 JSON（`NaN`/`Infinity`）、拒绝 URL 内嵌 userinfo 与非法端口、阻止 `https`→`http` 重定向降级（最多 3 次重定向）、跨源重定向剥离敏感认证头，以及错误信息中的密钥脱敏。`--probe-header-env` 仅接受 `Header=ENV_VAR` 引用，避免密钥出现在命令行或报告中。
 
 ### 实时录制评测（`eval --mode record | update`）
 
@@ -273,7 +273,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: xiaoyuCR7/mcp-skill-gate@v0.1.0
+      - uses: xiaoyuCR7/mcp-skill-gate@v0.2.0
         with:
           command: lint
           target: .
@@ -297,7 +297,7 @@ jobs:
 ```yaml
 repos:
   - repo: https://github.com/xiaoyuCR7/mcp-skill-gate
-    rev: v0.1.0
+    rev: v0.2.0
     hooks:
       - id: mcp-skill-gate
 ```
@@ -336,7 +336,7 @@ repos:
 - 报告器：`terminal`、`json`、`pr-comment`、`junit`、`sarif`（含 `partialFingerprints` 与 `helpUri`）、`html`（明暗主题、内联 SVG、零 JS / 零 CDN）
 - 加固版复合 `action.yml`、包内嵌演示固件、多系统多 Python 版本 CI 矩阵、顶层 Python SDK 导出及 PyPI Trusted Publishing 发版工作流
 
-### `v0.2.0` 已就绪
+### `v0.2.0` 已上线
 - 模块化 `scanners/`（`MCPScanner` 协议与 `ScannerRegistry`、共享类 C 词法工具、工具审计器）与 `reporters/`（`terminal`、`json`、`sarif`、`junit`、`pr_comment`、`html`）包拆分，保留完整向后兼容门面模块
 - 零额外依赖的 Go（`modelcontextprotocol/go-sdk`、`mark3labs/mcp-go`）与 Rust（`modelcontextprotocol/rust-sdk` / `rmcp`）MCP 静态扫描器（支持 Schema、annotations 与废弃 SSE 检测）
 - 显式启用、严格只读的实时 MCP 探测适配器（`--probe-stdio`、`--probe-http`、`--probe-timeout`、`--probe-header-env`），具备超时、响应/工具/分页上限与重定向降级阻断，完整复用静态/冲突/安全/预算/基线流水线

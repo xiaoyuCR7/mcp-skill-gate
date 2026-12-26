@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -13,7 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB
 MAX_TOOLS_PER_PROBE = 2000
 MAX_LIST_PAGES = 20
 MAX_STDIO_NOISE_LINES = 200
+MAX_STDIO_SKIPPED_MESSAGES = 1000
 MAX_STDERR_BYTES = 64 * 1024  # 64 KiB
 MAX_HTTP_REDIRECTS = 3
 
@@ -55,6 +57,49 @@ class ProbeResult:
     findings: list[Finding] = field(default_factory=list)
     server_info: dict[str, Any] = field(default_factory=dict)
     protocol_version: str | None = None
+
+
+def _matches_req_id(candidate_id: Any, req_id: int) -> bool:
+    return not isinstance(candidate_id, bool) and candidate_id == req_id
+
+
+def _origin_tuple(parsed: urllib.parse.SplitResult) -> tuple[str, str, int]:
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def _redact_secrets(text: str, secrets: Iterable[str]) -> str:
+    tokens: set[str] = set()
+    for raw in secrets:
+        if not raw:
+            continue
+        tokens.add(raw)
+        lower = raw.lower()
+        for prefix in ("bearer ", "basic ", "token "):
+            if lower.startswith(prefix):
+                suffix = raw[len(prefix) :].strip()
+                if len(suffix) >= 4:
+                    tokens.add(suffix)
+    if not tokens:
+        return text
+    out = text
+    for tok in sorted(tokens, key=len, reverse=True):
+        out = out.replace(tok, "[REDACTED]")
+    return out
+
+
+def _validate_header_value_safe(val: str, name: str) -> str:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val):
+        raise LiveProbeError(f"Invalid control character in HTTP header '{name}'.")
+    try:
+        val.encode("latin-1")
+    except UnicodeEncodeError as exc:
+        raise LiveProbeError(f"HTTP header '{name}' contains non-Latin-1 characters.") from exc
+    return val
 
 
 def _reject_non_finite_constant(token: str) -> Any:
@@ -92,11 +137,9 @@ def _validate_header_map(headers: dict[str, str] | None) -> dict[str, str]:
         if not isinstance(key, str) or not isinstance(val, str):
             raise LiveProbeError("HTTP header keys and values must be strings.")
         k = key.strip()
-        if not k or any(ch in k for ch in ("\r", "\n", "\x00", ":")):
+        if not k or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch == ":" for ch in k):
             raise LiveProbeError("Invalid HTTP header name.")
-        if any(ch in val for ch in ("\r", "\n", "\x00")):
-            raise LiveProbeError(f"Invalid control character in HTTP header '{k}'.")
-        clean[k] = val
+        clean[k] = _validate_header_value_safe(val, k)
     return clean
 
 
@@ -112,6 +155,12 @@ def _validate_http_url(url: str) -> urllib.parse.SplitResult:
         )
     if not parsed.hostname:
         raise LiveProbeError("MCP HTTP URL must include a valid hostname.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise LiveProbeError("MCP HTTP URL contains an invalid port.") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise LiveProbeError("MCP HTTP URL port must be in range 1-65535.")
     if parsed.username is not None or parsed.password is not None:
         raise LiveProbeError(
             "Do not embed credentials in the MCP HTTP URL; use --probe-header-env instead."
@@ -376,6 +425,7 @@ def probe_stdio_mcp(
         _send(msg)
 
         noise_lines = 0
+        skipped_msgs = 0
         while True:
             rem = _remaining_time(deadline)
             try:
@@ -415,12 +465,27 @@ def probe_stdio_mcp(
                 continue
             # Refuse server-initiated requests (e.g. sampling/createMessage) without executing.
             if "method" in parsed and "id" in parsed:
+                skipped_msgs += 1
+                if skipped_msgs > MAX_STDIO_SKIPPED_MESSAGES:
+                    raise LiveProbeError(
+                        "MCP stdio server emitted too many unsolicited JSON-RPC messages."
+                    )
                 _send_error_reply(parsed["id"])
                 continue
             if "method" in parsed and "id" not in parsed:
+                skipped_msgs += 1
+                if skipped_msgs > MAX_STDIO_SKIPPED_MESSAGES:
+                    raise LiveProbeError(
+                        "MCP stdio server emitted too many unsolicited JSON-RPC messages."
+                    )
                 continue
-            if parsed.get("id") == req_id:
+            if _matches_req_id(parsed.get("id"), req_id):
                 return _validate_jsonrpc_result(parsed, method)
+            skipped_msgs += 1
+            if skipped_msgs > MAX_STDIO_SKIPPED_MESSAGES:
+                raise LiveProbeError(
+                    "MCP stdio server emitted too many unsolicited JSON-RPC messages."
+                )
 
     try:
         init_res = _request(1, "initialize", _build_initialize_params())
@@ -480,22 +545,50 @@ def probe_stdio_mcp(
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, max_redirects: int = MAX_HTTP_REDIRECTS) -> None:
+    def __init__(
+        self,
+        max_redirects: int = MAX_HTTP_REDIRECTS,
+        sensitive_headers: Iterable[str] = (),
+    ) -> None:
         self._max_redirects = max_redirects
         self._count = 0
+        self._sensitive_headers = frozenset(
+            {"authorization", "proxy-authorization", "cookie", "mcp-session-id"}
+        ) | frozenset(h.strip().lower() for h in sensitive_headers if h.strip())
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         self._count += 1
         if self._count > self._max_redirects:
             raise LiveProbeError(f"Exceeded maximum HTTP redirects ({self._max_redirects}).")
-        old_scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in newurl):
+            raise LiveProbeError("Blocked redirect URL containing control characters.")
+        old_parsed = urllib.parse.urlsplit(req.full_url)
         new_parsed = urllib.parse.urlsplit(newurl)
+        old_scheme = old_parsed.scheme.lower()
         new_scheme = new_parsed.scheme.lower()
         if new_scheme not in ("http", "https") or not new_parsed.hostname:
             raise LiveProbeError("Blocked redirect to unsupported or invalid URL.")
+        try:
+            new_port = new_parsed.port
+        except ValueError as exc:
+            raise LiveProbeError("Blocked redirect to URL with invalid port.") from exc
+        if new_port is not None and not (1 <= new_port <= 65535):
+            raise LiveProbeError("Blocked redirect to URL with invalid port.")
+        if new_parsed.username is not None or new_parsed.password is not None:
+            raise LiveProbeError("Blocked redirect to URL with embedded credentials.")
         if old_scheme == "https" and new_scheme == "http":
             raise LiveProbeError("Blocked insecure HTTPS-to-HTTP redirect.")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and _origin_tuple(old_parsed) != _origin_tuple(new_parsed):
+            new_req.headers = {
+                k: v for k, v in new_req.headers.items() if k.lower() not in self._sensitive_headers
+            }
+            new_req.unredirected_hdrs = {
+                k: v
+                for k, v in new_req.unredirected_hdrs.items()
+                if k.lower() not in self._sensitive_headers
+            }
+        return new_req
 
 
 def _read_bounded_bytes(resp: Any, deadline: float, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
@@ -532,7 +625,11 @@ def _extract_jsonrpc_from_sse(
         parsed = _strict_json_loads(payload_text)
         candidates = parsed if isinstance(parsed, list) else [parsed]
         for cand in candidates:
-            if isinstance(cand, dict) and cand.get("id") == req_id and "method" not in cand:
+            if (
+                isinstance(cand, dict)
+                and _matches_req_id(cand.get("id"), req_id)
+                and "method" not in cand
+            ):
                 return cand
         return None
 
@@ -567,13 +664,18 @@ def probe_http_mcp(
     eff_timeout = _validate_timeout(timeout)
     _validate_http_url(url)
     extra_headers = _validate_header_map(headers)
+    secret_values = list(extra_headers.values())
     target_label = (
         f"live://http/{label.strip()}"
         if label and label.strip()
         else _sanitize_http_target_label(url)
     )
     deadline = time.monotonic() + eff_timeout
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
+
+    def _make_opener() -> urllib.request.OpenerDirector:
+        return urllib.request.build_opener(
+            _SafeRedirectHandler(sensitive_headers=extra_headers.keys())
+        )
 
     session_id: str | None = None
     protocol_version: str | None = None
@@ -599,12 +701,13 @@ def probe_http_mcp(
             req_headers["MCP-Protocol-Version"] = protocol_version
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         req = urllib.request.Request(url.strip(), data=body, headers=req_headers, method="POST")
+        opener = _make_opener()
         try:
             with opener.open(req, timeout=_remaining_time(deadline)) as resp:
                 status = getattr(resp, "status", 200)
                 resp_session = resp.headers.get("Mcp-Session-Id")
                 if resp_session and not session_id:
-                    session_id = resp_session.strip()
+                    session_id = _validate_header_value_safe(resp_session.strip(), "Mcp-Session-Id")
                 if not expect_reply:
                     if status not in (200, 202, 204):
                         raise LiveProbeError(
@@ -625,7 +728,9 @@ def probe_http_mcp(
                         (
                             item
                             for item in parsed
-                            if isinstance(item, dict) and item.get("id") == req_id
+                            if isinstance(item, dict)
+                            and _matches_req_id(item.get("id"), req_id or -1)
+                            and "method" not in item
                         ),
                         None,
                     )
@@ -645,72 +750,84 @@ def probe_http_mcp(
             ) from exc
         except TimeoutError as exc:
             raise LiveProbeError(f"MCP HTTP probe timed out during {method}.") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            raise LiveProbeError(f"MCP HTTP probe transport error during {method}: {exc}.") from exc
 
     try:
-        init_res = _post(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": _build_initialize_params(),
-            },
-            expect_reply=True,
-            req_id=1,
-        )
-        assert init_res is not None
-        if isinstance(init_res.get("protocolVersion"), str):
-            protocol_version = init_res["protocolVersion"]
-        server_info = init_res["serverInfo"] if isinstance(init_res.get("serverInfo"), dict) else {}
-        _post({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_reply=False)
-
-        all_tools: list[ToolSpec] = []
-        all_findings: list[Finding] = []
-        cursor: str | None = None
-        seen_cursors: set[str] = set()
-        req_id = 2
-
-        for _ in range(MAX_LIST_PAGES):
-            params: dict[str, Any] = {"cursor": cursor} if cursor is not None else {}
-            list_res = _post(
-                {"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": params},
+        try:
+            init_res = _post(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": _build_initialize_params(),
+                },
                 expect_reply=True,
-                req_id=req_id,
+                req_id=1,
             )
-            assert list_res is not None
-            req_id += 1
-            page_tools, page_findings = _parse_probe_tools(
-                list_res.get("tools", []),
-                target_label=target_label,
-                source="live-http",
-            )
-            all_tools.extend(page_tools)
-            all_findings.extend(page_findings)
-            if len(all_tools) > MAX_TOOLS_PER_PROBE:
-                raise LiveProbeError(
-                    f"MCP server returned more than {MAX_TOOLS_PER_PROBE} tools; aborting probe."
+            assert init_res is not None
+            if isinstance(init_res.get("protocolVersion"), str):
+                protocol_version = _validate_header_value_safe(
+                    init_res["protocolVersion"], "MCP-Protocol-Version"
                 )
-            next_cursor = list_res.get("nextCursor")
-            if not isinstance(next_cursor, str) or not next_cursor:
-                break
-            if next_cursor in seen_cursors:
-                raise LiveProbeError(
-                    "MCP server returned a repeated pagination cursor in tools/list."
-                )
-            seen_cursors.add(next_cursor)
-            cursor = next_cursor
-        else:
-            raise LiveProbeError(
-                f"MCP server exceeded {MAX_LIST_PAGES} pagination pages in tools/list."
+            server_info = (
+                init_res["serverInfo"] if isinstance(init_res.get("serverInfo"), dict) else {}
             )
+            _post({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_reply=False)
 
-        return ProbeResult(
-            target_label=target_label,
-            transport="http",
-            tools=all_tools,
-            findings=all_findings,
-            server_info=server_info,
-            protocol_version=protocol_version,
-        )
+            all_tools: list[ToolSpec] = []
+            all_findings: list[Finding] = []
+            cursor: str | None = None
+            seen_cursors: set[str] = set()
+            req_id = 2
+
+            for _ in range(MAX_LIST_PAGES):
+                params: dict[str, Any] = {"cursor": cursor} if cursor is not None else {}
+                list_res = _post(
+                    {"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": params},
+                    expect_reply=True,
+                    req_id=req_id,
+                )
+                assert list_res is not None
+                req_id += 1
+                page_tools, page_findings = _parse_probe_tools(
+                    list_res.get("tools", []),
+                    target_label=target_label,
+                    source="live-http",
+                )
+                all_tools.extend(page_tools)
+                all_findings.extend(page_findings)
+                if len(all_tools) > MAX_TOOLS_PER_PROBE:
+                    raise LiveProbeError(
+                        f"MCP server returned more than {MAX_TOOLS_PER_PROBE} tools; "
+                        "aborting probe."
+                    )
+                next_cursor = list_res.get("nextCursor")
+                if not isinstance(next_cursor, str) or not next_cursor:
+                    break
+                if next_cursor in seen_cursors:
+                    raise LiveProbeError(
+                        "MCP server returned a repeated pagination cursor in tools/list."
+                    )
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+            else:
+                raise LiveProbeError(
+                    f"MCP server exceeded {MAX_LIST_PAGES} pagination pages in tools/list."
+                )
+
+            return ProbeResult(
+                target_label=target_label,
+                transport="http",
+                tools=all_tools,
+                findings=all_findings,
+                server_info=server_info,
+                protocol_version=protocol_version,
+            )
+        except LiveProbeError as exc:
+            if secret_values:
+                raise LiveProbeError(_redact_secrets(str(exc), secret_values)) from None
+            raise
     finally:
         if session_id:
             try:
@@ -723,7 +840,7 @@ def probe_http_mcp(
                     del_headers["MCP-Protocol-Version"] = protocol_version
                 del_req = urllib.request.Request(url.strip(), headers=del_headers, method="DELETE")
                 rem = min(2.0, max(0.5, deadline - time.monotonic()))
-                with opener.open(del_req, timeout=rem):
+                with _make_opener().open(del_req, timeout=rem):
                     pass
             except Exception:
                 pass

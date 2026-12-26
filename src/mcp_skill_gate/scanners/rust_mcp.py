@@ -78,6 +78,7 @@ _RUST_INJECTED_TYPES = (
     "Parts",
     "ServerRequest",
 )
+_MAX_PARSE_DEPTH = 32
 _RUST_ANN_BUILDER_MAP = {
     "read_only": "readOnlyHint",
     "destructive": "destructiveHint",
@@ -131,8 +132,15 @@ def _strip_cfg_test_blocks(clean: str) -> str:
 def _unescape_rust_string(raw: str) -> str:
     def _repl(match: re.Match[str]) -> str:
         if match.group(1):
-            cp = int(match.group(1)[2:-1].replace("_", ""), 16)
-            return chr(cp) if 0 <= cp <= 0x10FFFF else match.group(0)
+            digits = match.group(1)[2:-1].replace("_", "")
+            if not digits:
+                return match.group(0)
+            cp = int(digits, 16)
+            return (
+                chr(cp)
+                if (0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF))
+                else match.group(0)
+            )
         if match.group(2):
             return chr(int(match.group(2)[1:], 16))
         return _RUST_SIMPLE_ESCAPES.get(match.group(3), match.group(0))
@@ -140,17 +148,21 @@ def _unescape_rust_string(raw: str) -> str:
     return _RUST_ESCAPE_RE.sub(_repl, raw)
 
 
-def _eval_rust_str(expr: str, str_consts: dict[str, str] | None = None) -> str | None:
+def _eval_rust_str(
+    expr: str, str_consts: dict[str, str] | None = None, *, _depth: int = 0
+) -> str | None:
+    if _depth >= _MAX_PARSE_DEPTH:
+        return None
     s = expr.strip()
     if not s:
         return None
     for suffix in (".into()", ".to_string()", ".to_owned()", ".as_str()"):
         if s.endswith(suffix):
-            return _eval_rust_str(s[: -len(suffix)], str_consts)
+            return _eval_rust_str(s[: -len(suffix)], str_consts, _depth=_depth + 1)
     if s.startswith("Some(") and s.endswith(")"):
-        return _eval_rust_str(s[5:-1], str_consts)
+        return _eval_rust_str(s[5:-1], str_consts, _depth=_depth + 1)
     if s.startswith("Cow::Borrowed(") and s.endswith(")"):
-        return _eval_rust_str(s[14:-1], str_consts)
+        return _eval_rust_str(s[14:-1], str_consts, _depth=_depth + 1)
     if str_consts and _RUST_IDENT_RE.fullmatch(s):
         return str_consts.get(s)
     m_raw = re.fullmatch(r'r(#*)"(.*)"\1', s, re.DOTALL)
@@ -189,8 +201,10 @@ def _rename_field(name: str, strategy: str | None) -> str:
     return name
 
 
-def _map_rust_type(rust_type: str) -> tuple[str | None, bool]:
+def _map_rust_type(rust_type: str, *, _depth: int = 0) -> tuple[str | None, bool]:
     """Return (json_schema_type, is_optional)."""
+    if _depth >= _MAX_PARSE_DEPTH:
+        return None, False
     t = rust_type.strip()
     is_opt = False
     while t.startswith("&"):
@@ -203,11 +217,11 @@ def _map_rust_type(rust_type: str) -> tuple[str | None, bool]:
     m_opt = re.fullmatch(r"(?:[A-Za-z0-9_:]+::)?Option\s*<(.+)>$", t, re.DOTALL)
     if m_opt:
         is_opt = True
-        inner, _ = _map_rust_type(m_opt.group(1))
+        inner, _ = _map_rust_type(m_opt.group(1), _depth=_depth + 1)
         return inner, True
     m_box = re.fullmatch(r"(?:Box|Arc|Cow)\s*<(.+)>$", t, re.DOTALL)
     if m_box:
-        inner, sub_opt = _map_rust_type(m_box.group(1).split(",")[-1])
+        inner, sub_opt = _map_rust_type(m_box.group(1).split(",")[-1], _depth=_depth + 1)
         return inner, is_opt or sub_opt
     if t.startswith("[") and t.endswith("]"):
         return "array", is_opt
@@ -405,6 +419,38 @@ def _parse_rust_annotations_expr(expr: str) -> dict[str, Any]:
     return out
 
 
+def _split_rust_param(p_clean: str) -> tuple[str, str] | None:
+    """Split a Rust function parameter on the top-level single ':' (ignoring '::')."""
+    dp = db = dk = da = 0
+    i = 0
+    n = len(p_clean)
+    while i < n:
+        ch = p_clean[i]
+        if ch == "(":
+            dp += 1
+        elif ch == ")":
+            dp = max(0, dp - 1)
+        elif ch == "{":
+            db += 1
+        elif ch == "}":
+            db = max(0, db - 1)
+        elif ch == "[":
+            dk += 1
+        elif ch == "]":
+            dk = max(0, dk - 1)
+        elif ch == "<":
+            da += 1
+        elif ch == ">":
+            da = max(0, da - 1)
+        elif ch == ":" and dp == 0 and db == 0 and dk == 0 and da == 0:
+            if i + 1 < n and p_clean[i + 1] == ":":
+                i += 2
+                continue
+            return p_clean[:i].strip(), p_clean[i + 1 :].strip()
+        i += 1
+    return None
+
+
 def _infer_rust_fn_schemas(
     params_text: str,
     ret_text: str,
@@ -421,9 +467,10 @@ def _infer_rust_fn_schemas(
         desc_m = re.search(r'schemars\s*\(\s*description\s*=\s*"([^"]+)"', p)
         p_desc = desc_m.group(1) if desc_m else None
         p_clean = re.sub(r"#\[[^\]]*\]", "", p).strip()
-        if ":" not in p_clean:
+        split_res = _split_rust_param(p_clean)
+        if split_res is None:
             continue
-        p_name, p_type = (part.strip() for part in p_clean.rsplit(":", 1))
+        p_name, p_type = split_res
         if any(tok in p_type for tok in _RUST_INJECTED_TYPES):
             continue
         tool_params.append((p_name, p_type, p_desc))
@@ -471,7 +518,7 @@ def _infer_rust_fn_schemas(
     return input_schema, output_schema
 
 
-def _skip_rust_attrs_to_fn(clean: str, start: int) -> re.Match[str] | None:
+def _skip_rust_attrs_to_fn(clean: str, start: int) -> tuple[re.Match[str], int] | None:
     """Advance past trailing #[...] attributes to match `fn <name>` (returning None for impl)."""
     pos = start
     n = len(clean)
@@ -490,10 +537,11 @@ def _skip_rust_attrs_to_fn(clean: str, start: int) -> re.Match[str] | None:
         break
     if re.match(r"impl\b", clean[pos:]):
         return None
-    return re.match(
+    fn_m = re.match(
         r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(",
         clean[pos:],
     )
+    return (fn_m, pos) if fn_m is not None else None
 
 
 def extract_rust_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> list[ToolSpec]:
@@ -540,13 +588,11 @@ def extract_rust_tools(raw: str, rel_path: str, *, _clean: str | None = None) ->
             attr_body = ""
         if attr_body in ("tool_box", "tool_router"):
             continue
-        fn_m = _skip_rust_attrs_to_fn(clean, bracket_close + 1)
-        if not fn_m:
+        fn_hit = _skip_rust_attrs_to_fn(clean, bracket_close + 1)
+        if not fn_hit:
             continue
+        fn_m, fn_abs_offset = fn_hit
         fn_name = fn_m.group(1)
-        # Reconstruct exact offset of fn opening paren in `clean`.
-        after_bracket = bracket_close + 1
-        fn_abs_offset = clean.find(fn_m.group(0), after_bracket)
         p_open = fn_abs_offset + len(fn_m.group(0)) - 1
         p_close = find_matching(clean, p_open, "(", ")", mode=LexMode.RUST)
         params_text = clean[p_open + 1 : p_close] if p_close != -1 else ""

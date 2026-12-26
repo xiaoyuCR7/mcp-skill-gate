@@ -30,7 +30,7 @@ def _paint(text: str, code: str, color: bool) -> str:
 def _sort_findings(findings: list[Any]) -> list[Any]:
     return sorted(
         findings,
-        key=lambda f: (-f.severity.rank, f.path, f.line or 0, f.rule_id, f.target or ""),
+        key=lambda f: (-f.severity.rank, f.path, f.line or 0, f.rule_id, f.target or "", f.message),
     )
 
 

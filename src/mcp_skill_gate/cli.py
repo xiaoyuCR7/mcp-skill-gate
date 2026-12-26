@@ -649,9 +649,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "lint":
-        is_probe = bool(args.probe_stdio or args.probe_http)
+        has_probe_stdio = args.probe_stdio is not None
+        has_probe_http = args.probe_http is not None
+        is_probe = has_probe_stdio or has_probe_http
         target_arg = args.path if args.path is not None else "."
-        if args.probe_stdio and args.probe_http:
+        if has_probe_stdio and has_probe_http:
             print("Error: Cannot combine --probe-stdio and --probe-http.", file=sys.stderr)
             return 2
         if is_probe and args.installed:
@@ -672,7 +674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        if args.probe_header_env and not args.probe_http:
+        if args.probe_header_env and not has_probe_http:
             print(
                 "Error: --probe-header-env requires --probe-http.",
                 file=sys.stderr,
@@ -713,10 +715,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 probe_headers[hdr_name] = env_val
         try:
             if is_probe:
+                if args.path is not None and not Path(args.path).exists():
+                    raise FileNotFoundError(f"Target path does not exist: {args.path}")
                 eff_timeout = (
                     DEFAULT_PROBE_TIMEOUT if args.probe_timeout is None else args.probe_timeout
                 )
-                if args.probe_stdio:
+                if has_probe_stdio:
                     cmd_parts = parse_probe_stdio_command(args.probe_stdio)
                     probe_result = probe_stdio_mcp(cmd_parts, timeout=eff_timeout)
                 else:
