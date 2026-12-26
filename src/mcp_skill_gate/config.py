@@ -153,7 +153,7 @@ def load_config(path: str | Path) -> GateConfig:
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Config file does not exist: {cfg_path}")
     try:
-        raw_text = cfg_path.read_text(encoding="utf-8")
+        raw_text = cfg_path.read_text(encoding="utf-8-sig")
         data = yaml.safe_load(raw_text)
     except (UnicodeDecodeError, OSError) as exc:
         raise ConfigError(f"Cannot read config {cfg_path}: {exc}") from exc
@@ -347,7 +347,20 @@ def resolve_server_scope(rel_path: str, root: Path, *, kind: str = "tool") -> st
     # When scanning standalone scripts/manifests inside multi-server container dirs
     # (e.g. examples/), treat each server file as its own scope unless a package marker unified it.
     if kind == "tool" and normalized.endswith(
-        (".py", ".json", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+        (
+            ".py",
+            ".json",
+            ".ts",
+            ".tsx",
+            ".js",
+            ".jsx",
+            ".mjs",
+            ".cjs",
+            ".mts",
+            ".cts",
+            ".go",
+            ".rs",
+        )
     ):
         root_name = root_resolved.name.lower()
         if root_name in MULTI_SERVER_CONTAINER_DIRS or any(
@@ -375,7 +388,7 @@ def finding_fingerprint(finding: Finding) -> str:
         key_parts.append(str(detail_key))
     elif not finding.target or finding.rule_id in _MESSAGE_SENSITIVE_RULES:
         key_parts.append(finding.message.strip())
-    payload = "|".join(key_parts).encode("utf-8")
+    payload = "|".join(key_parts).encode("utf-8", errors="replace")
     return hashlib.sha256(payload).hexdigest()[:24]
 
 
@@ -420,7 +433,7 @@ def load_baseline(path: str | Path) -> set[str]:
     if not bl_path.is_file():
         raise FileNotFoundError(f"Baseline file does not exist: {bl_path}")
     try:
-        data = json.loads(bl_path.read_text(encoding="utf-8"))
+        data = json.loads(bl_path.read_text(encoding="utf-8-sig"))
     except (UnicodeDecodeError, OSError) as exc:
         raise ConfigError(f"Cannot read baseline {bl_path}: {exc}") from exc
     except json.JSONDecodeError as exc:

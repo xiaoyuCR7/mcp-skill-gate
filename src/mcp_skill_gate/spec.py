@@ -309,7 +309,7 @@ def load_eval_suite(path: str | Path) -> EvalSuite:
     if not suite_path.is_file():
         raise FileNotFoundError(f"Eval suite file not found: {suite_path}")
     try:
-        raw_text = suite_path.read_text(encoding="utf-8")
+        raw_text = suite_path.read_text(encoding="utf-8-sig")
     except (UnicodeDecodeError, OSError) as exc:
         raise SpecValidationError(f"Cannot read eval suite {suite_path}: {exc}") from exc
     try:

@@ -5,7 +5,13 @@ from __future__ import annotations
 from mcp_skill_gate.diff import DiffReport
 from mcp_skill_gate.evaluator import EvalReport
 from mcp_skill_gate.models import Report, _effective_confidence
-from mcp_skill_gate.reporters._common import _escape_md_cell, _format_finding_loc, _sort_findings
+from mcp_skill_gate.reporters._common import (
+    _escape_md_prose,
+    _format_finding_loc,
+    _md_code_cell,
+    _sanitize_utf8,
+    _sort_findings,
+)
 
 
 def format_pr_comment(
@@ -52,15 +58,16 @@ def format_pr_comment(
         )
         ordered = _sort_findings(report.findings)
         for f in ordered[:25]:
-            loc = _escape_md_cell(f"{f.path}:{f.line}" if f.line else f.path)
+            loc = _md_code_cell(f"{f.path}:{f.line}" if f.line else f.path)
             conf = _effective_confidence(f)
-            safe_msg = _escape_md_cell(f.message)
+            safe_msg = _escape_md_prose(f.message)
             if f.suggestion:
-                msg = f"{safe_msg}<br><sub>Fix: {_escape_md_cell(f.suggestion)}</sub>"
+                msg = f"{safe_msg}<br><sub>Fix: {_escape_md_prose(f.suggestion)}</sub>"
             else:
                 msg = safe_msg
             lines.append(
-                f"| `{f.severity.value.upper()}` | `{f.rule_id}` | `{conf}` | `{loc}` | {msg} |"
+                f"| {_md_code_cell(f.severity.value.upper())} | {_md_code_cell(f.rule_id)} | "
+                f"{_md_code_cell(conf)} | {loc} | {msg} |"
             )
         if len(ordered) > 25:
             lines.append(f"| ... | | | | {len(ordered) - 25} more finding(s) omitted |")
@@ -73,15 +80,16 @@ def format_pr_comment(
         )
     else:
         lines.extend(["", "No static issues detected."])
-    return "\n".join(lines)
+    return _sanitize_utf8("\n".join(lines))
 
 
 def format_eval_pr_comment(report: EvalReport) -> str:
     status = "FAIL" if report.failed_cases > 0 else "PASS"
     lines = [
-        f"## mcp-skill-gate Eval Suite `{report.suite_name}`: **{status}**",
+        f"## mcp-skill-gate Eval Suite {_md_code_cell(report.suite_name)}: **{status}**",
         "",
-        f"Backend: `{report.backend}` &middot; Duration: `{report.duration_ms:.1f} ms`",
+        f"Backend: {_md_code_cell(report.backend)} &middot; "
+        f"Duration: `{report.duration_ms:.1f} ms`",
         "",
         "| Metric | Value |",
         "| --- | ---: |",
@@ -114,19 +122,20 @@ def format_eval_pr_comment(report: EvalReport) -> str:
         res = "PASS" if r.passed else "FAIL"
         skill = r.trace.selected_skill or "—"
         tools = ", ".join(c.name for c in r.trace.called_tools) or "—"
-        fail_text = _escape_md_cell("; ".join(r.failures)) if r.failures else "—"
+        fail_text = _escape_md_prose("; ".join(r.failures)) if r.failures else "—"
         lines.append(
-            f"| `{_escape_md_cell(r.case.id)}` | **{res}** | `{_escape_md_cell(skill)}` | "
-            f"`{_escape_md_cell(tools)}` | {fail_text} |"
+            f"| {_md_code_cell(r.case.id)} | **{res}** | {_md_code_cell(skill)} | "
+            f"{_md_code_cell(tools)} | {fail_text} |"
         )
-    return "\n".join(lines)
+    return _sanitize_utf8("\n".join(lines))
 
 
 def format_diff_pr_comment(report: DiffReport) -> str:
     lines = [
         f"## mcp-skill-gate Regression Diff ({report.kind}): **{report.verdict}**",
         "",
-        f"Comparing `{report.baseline_label}` &rarr; `{report.candidate_label}`",
+        f"Comparing {_md_code_cell(report.baseline_label)} &rarr; "
+        f"{_md_code_cell(report.candidate_label)}",
         "",
         "| Signal | Count |",
         "| --- | ---: |",
@@ -162,7 +171,7 @@ def format_diff_pr_comment(report: DiffReport) -> str:
     if report.reasons:
         lines.extend(["", "### Verdict Reasons", ""])
         for reason in report.reasons:
-            lines.append(f"- {reason}")
+            lines.append(f"- {_escape_md_prose(reason)}")
     if report.kind == "lint":
         new_details = report.deltas.get("new_findings") or []
         if new_details:
@@ -176,11 +185,11 @@ def format_diff_pr_comment(report: DiffReport) -> str:
                 ]
             )
             for item in new_details[:20]:
-                sev = _escape_md_cell(str(item.get("severity") or "").upper())
-                rid = _escape_md_cell(str(item.get("rule_id") or ""))
-                loc = _escape_md_cell(_format_finding_loc(item))
-                msg = _escape_md_cell(str(item.get("message") or ""))
-                lines.append(f"| `{sev}` | `{rid}` | `{loc}` | {msg} |")
+                sev = _md_code_cell(str(item.get("severity") or "").upper())
+                rid = _md_code_cell(str(item.get("rule_id") or ""))
+                loc = _md_code_cell(_format_finding_loc(item))
+                msg = _escape_md_prose(str(item.get("message") or ""))
+                lines.append(f"| {sev} | {rid} | {loc} | {msg} |")
             if len(new_details) > 20:
                 lines.append(f"| ... | | | {len(new_details) - 20} more finding(s) omitted |")
         cat = report.deltas.get("catalog_changes")
@@ -194,7 +203,7 @@ def format_diff_pr_comment(report: DiffReport) -> str:
             ):
                 items = cat.get(key)
                 if items:
-                    joined = ", ".join(f"`{_escape_md_cell(str(x))}`" for x in items)
+                    joined = ", ".join(_md_code_cell(str(x)) for x in items)
                     cat_bullets.append(f"- **{label}**: {joined}")
             if cat_bullets:
                 lines.extend(["", "### Catalog Changes", "", *cat_bullets])
@@ -211,9 +220,9 @@ def format_diff_pr_comment(report: DiffReport) -> str:
                 )
                 for ac in ann_changes[:20]:
                     lines.append(
-                        f"| `{_escape_md_cell(str(ac.get('tool') or ''))}` | "
-                        f"`{_escape_md_cell(str(ac.get('baseline') or {}))}` | "
-                        f"`{_escape_md_cell(str(ac.get('candidate') or {}))}` |"
+                        f"| {_md_code_cell(str(ac.get('tool') or ''))} | "
+                        f"{_md_code_cell(str(ac.get('baseline') or {}))} | "
+                        f"{_md_code_cell(str(ac.get('candidate') or {}))} |"
                     )
                 if len(ann_changes) > 20:
                     lines.append(f"| ... | | {len(ann_changes) - 20} more change(s) omitted |")
@@ -230,11 +239,11 @@ def format_diff_pr_comment(report: DiffReport) -> str:
                 )
                 for bc in breaking[:20]:
                     lines.append(
-                        f"| `{_escape_md_cell(str(bc.get('severity') or '').upper())}` | "
-                        f"`{_escape_md_cell(str(bc.get('kind') or ''))}` | "
-                        f"`{_escape_md_cell(str(bc.get('tool') or ''))}` | "
-                        f"`{_escape_md_cell(str(bc.get('param') or ''))}` | "
-                        f"{_escape_md_cell(str(bc.get('detail') or ''))} |"
+                        f"| {_md_code_cell(str(bc.get('severity') or '').upper())} | "
+                        f"{_md_code_cell(str(bc.get('kind') or ''))} | "
+                        f"{_md_code_cell(str(bc.get('tool') or ''))} | "
+                        f"{_md_code_cell(str(bc.get('param') or ''))} | "
+                        f"{_escape_md_prose(str(bc.get('detail') or ''))} |"
                     )
                 if len(breaking) > 20:
                     lines.append(f"| ... | | | | {len(breaking) - 20} more change(s) omitted |")
@@ -250,9 +259,9 @@ def format_diff_pr_comment(report: DiffReport) -> str:
         )
         for rc in report.routing_changes:
             lines.append(
-                f"| `{_escape_md_cell(rc.case_id)}` | `{_escape_md_cell(rc.field)}` | "
-                f"`{_escape_md_cell(str(rc.baseline))}` | "
-                f"`{_escape_md_cell(str(rc.candidate))}` |"
+                f"| {_md_code_cell(rc.case_id)} | {_md_code_cell(rc.field)} | "
+                f"{_md_code_cell(str(rc.baseline))} | "
+                f"{_md_code_cell(str(rc.candidate))} |"
             )
     if report.arg_mutations:
         lines.extend(
@@ -266,8 +275,8 @@ def format_diff_pr_comment(report: DiffReport) -> str:
         )
         for am in report.arg_mutations:
             lines.append(
-                f"| `{_escape_md_cell(am.case_id)}` | `{_escape_md_cell(am.tool)}` | "
-                f"`{_escape_md_cell(str(am.baseline_args))}` | "
-                f"`{_escape_md_cell(str(am.candidate_args))}` |"
+                f"| {_md_code_cell(am.case_id)} | {_md_code_cell(am.tool)} | "
+                f"{_md_code_cell(str(am.baseline_args))} | "
+                f"{_md_code_cell(str(am.candidate_args))} |"
             )
-    return "\n".join(lines)
+    return _sanitize_utf8("\n".join(lines))

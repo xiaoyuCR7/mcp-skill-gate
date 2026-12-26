@@ -116,7 +116,7 @@ class Cassette:
 
     def _load(self) -> None:
         try:
-            content = self.path.read_text(encoding="utf-8")
+            content = self.path.read_text(encoding="utf-8-sig")
         except (UnicodeDecodeError, OSError) as exc:
             raise CassetteError(f"Cannot read cassette {self.path}: {exc}") from exc
         for line_no, raw_line in enumerate(content.splitlines(), start=1):

@@ -5,6 +5,22 @@ All notable changes to `mcp-skill-gate` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Live MCP probe (`live_probe.py`)**:
+  - Stdio mode: isolated child processes with `start_new_session=True` and terminated the process group via `os.killpg` on POSIX (falling back cleanly and always calling `proc.wait()`) to prevent zombie or grandchild leaks on timeout/failure; locked and drained `stderr` with join timeouts and explicit handle closure to avoid races and large-output pipe deadlocks; stripped leading UTF-8 BOM from stdio JSON lines; preserved Windows backslashes and unquoted paths in `parse_probe_stdio_command` via `shlex.split(posix=False)`.
+  - Streamable HTTP mode: preserved `POST`/`DELETE` method, body, and headers across HTTP `307`/`308` redirects while enforcing downgrade and cross-origin protections; guarded `Mcp-Session-Id` capture against cross-origin redirects; merged protocol headers case-insensitively via `_merge_headers_ci`; rewrote SSE decoding with incremental UTF-8 decoding (`read1` + `codecs.getincrementaldecoder`), BOM stripping, `\r\n`/`\n`/bare `\r` handling (including chunk-split `\r\n`), single optional space stripping after `data:`/`event:`, and skipping non-message events without blocking keep-alive streams; tightened whitespace-aware multi-scheme secret redaction (`_redact_secrets`) with deterministic sorting; sanitized lone UTF-16 surrogates in parsed JSON-RPC payloads.
+- **Go, Rust, and TypeScript static scanners & inline ignores**:
+  - Masked string/raw-string literals in `scanners/c_syntax.py` (adding Rust C-string `c"..."`/`cr"..."`/`cr#"..."#`), `go_mcp.py`, `rust_mcp.py`, `ts_mcp.py`, and `inline_ignore.py` so pseudo-tools, fake `SSE` calls, and comment-like text inside strings or raw literals no longer trigger false positives or false ignores.
+  - Go scanner (`go_mcp.py`): supported multi-line backtick raw-string constants, whitespace-optional `schema_vars` RHS capture, nested inline `struct { ... }` isolation, multi-name fields (`A, B string`), escaped commas / bare `required` / repeated `enum=` / descriptions containing `=` in `jsonschema` tags, `WithInteger`, `WithTitleAnnotation`, `WithSchemaAdditionalProperties`, `Required`/`AdditionalProperties` extraction, and balanced generic `AddTool[map[string]any, any](...)`.
+  - Rust scanner (`rust_mcp.py`) & inline ignores (`inline_ignore.py`): supported `pub(crate)` and raw-string constants with backreference matching, `\0` and backslash line-continuation escapes, `concat!(...)` evaluation, balanced generic `fn` and raw identifiers (`r#move`), doc comments/attributes placed below `#[tool]`, contiguous struct attribute scoping (stopping `rename_all` leakage across structs), bracket/angle-bracket-aware field splitting (`HashMap<String, String>`, `Cow<'static, str>`, `Json<Wrap<T>>`), `json!{}` brace syntax with quote-aware trailing-comma stripping, safe `find_matching` parameter attribute stripping, `\bParameters\s*<`, `schema_for_type`/`cached_schema_for_type`/`schema_for!`, chained `Tool::new` builders (`.with_icons`, `.with_meta`, `.with_input_schema::<T>`, `.with_output_schema::<T>`, `.annotate`), and Rust upward/downward contiguous `#[...]`/`///` inline-ignore binding.
+- **Reporters, encodings, and server scoping**:
+  - Sanitized lone UTF-16 surrogates (`\uD800`–`\uDFFF` -> `\ufffd`) in `scanners/json_config.py` (including `proj_hash`), `config.py` (`finding_fingerprint`), and all reporters (`terminal`, `sarif`, `html`, `junit`, `pr-comment`) to eliminate unhandled `UnicodeEncodeError` crashes while preserving valid astral emoji surrogate pairs.
+  - Escaped raw HTML tags (`<`/`>` -> `&lt;`/`&gt;`) in GitHub PR comment prose cells (`_escape_md_prose`) and switched PR comment code cells to CommonMark-safe multi-backtick fencing (`_md_code_cell`) while keeping existing pipe/newline escaping backward-compatible.
+  - Switched config (`load_config`), baseline (`load_baseline`), diff reports (`diff_report_files`), eval suites (`load_eval_suite`), and cassettes (`Cassette._load`) to `encoding="utf-8-sig"` for UTF-8 BOM tolerance.
+  - Added `".go"` and `".rs"` to the multi-server container extension list in `config.py:resolve_server_scope` so standalone Go/Rust files under `examples/` do not emit false `MCP_DUPLICATE_TOOL_NAME` collisions.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

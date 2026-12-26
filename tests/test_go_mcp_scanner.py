@@ -420,3 +420,116 @@ def test_go_surrogate_deep_nesting_backtick_ignore_and_cli_formats(tmp_path: Pat
     for fmt in ("terminal", "json", "sarif", "html", "junit", "pr-comment"):
         rc = main(["lint", str(corrupt_dir), "--format", fmt, "--fail-on", "none", "--no-color"])
         assert rc == 0
+
+
+def test_go_string_masking_multiline_const_nested_struct_tags_options_and_generics(
+    tmp_path: Path,
+) -> None:
+    src = """package main
+
+import (
+    "context"
+    "github.com/google/jsonschema-go/jsonschema"
+    "github.com/mark3labs/mcp-go/mcp"
+)
+
+const multiDesc = `First line description
+second line description.`
+
+type NestedIn struct {
+    A, B string `jsonschema:"required,description=Shared label\\, with comma"`
+    Meta struct {
+        InnerOnly string `json:"inner_only"`
+    } `json:"meta"`
+    Mode string `json:"mode" jsonschema:"enum=fast,enum=slow"`
+    Plain string `json:"plain" jsonschema:"ratio=1:2 plain desc"`
+}
+
+func run(s *mcp.Server) {
+    _ = `mcp.NewTool("fake_in_raw", mcp.WithDescription("Must never be extracted."))
+    server.NewSSEServer(s)`
+    _ = "mcp.AddTool(s, &mcp.Tool{Name: \"fake_in_str\"}, nil)"
+
+    sch:=&jsonschema.Schema{
+        Type: "object",
+        Properties: map[string]*jsonschema.Schema{
+            "id": {Type: "string"},
+        },
+        Required: []string{"id"},
+        AdditionalProperties: jsonschema.FalseSchema,
+    }
+    mcp.AddTool[map[string]any, any](s, &mcp.Tool{
+        Name: "generic_map_tool",
+        Description: multiDesc,
+        InputSchema: sch,
+    }, nil)
+
+    mcp.AddTool[NestedIn, any](s, &mcp.Tool{
+        Name: "nested_struct_tool",
+        Description: "Tool taking a nested inline struct parameter.",
+    }, nil)
+
+    mcp.NewTool("opts_tool",
+        mcp.WithDescription("Tool testing integer, title annotation, and additionalProperties."),
+        mcp.WithTitleAnnotation("Opts Title"),
+        mcp.WithInteger("count", mcp.Required()),
+        mcp.WithSchemaAdditionalProperties(false),
+    )
+}
+"""
+    (tmp_path / "adv.go").write_text(src, encoding="utf-8")
+    tools, findings = scan_go_mcp_files(tmp_path)
+    by_name = {t.name: t for t in tools}
+
+    # Pseudo-tools and SSE inside strings/raw backticks must be ignored.
+    assert "fake_in_raw" not in by_name
+    assert "fake_in_str" not in by_name
+    assert not any(f.rule_id == "MCP_DEPRECATED_SSE_TRANSPORT" for f in findings)
+
+    # Generic with nested brackets, multi-line raw const, no-space schema_vars,
+    # and Required/AdditionalProperties.
+    gmap = by_name["generic_map_tool"]
+    assert gmap.description == "First line description\nsecond line description."
+    assert gmap.input_schema is not None
+    assert gmap.input_schema.get("required") == ["id"]
+    assert gmap.input_schema.get("additionalProperties") is False
+
+    # Nested struct does not leak inner_only; multi-name fields & jsonschema tags parsed accurately.
+    nested = by_name["nested_struct_tool"]
+    assert nested.input_schema is not None
+    props = nested.input_schema["properties"]
+    assert "inner_only" not in props
+    assert props["meta"]["type"] == "object"
+    assert props["A"]["description"] == "Shared label, with comma"
+    assert props["B"]["description"] == "Shared label, with comma"
+    assert "A" in nested.input_schema["required"]
+    assert "B" in nested.input_schema["required"]
+    assert props["mode"].get("enum") == ["fast", "slow"]
+    assert props["plain"]["description"] == "ratio=1:2 plain desc"
+
+    # WithInteger, WithTitleAnnotation, WithSchemaAdditionalProperties(false).
+    opts = by_name["opts_tool"]
+    assert opts.title == "Opts Title"
+    assert opts.input_schema is not None
+    assert opts.input_schema["properties"]["count"]["type"] == "integer"
+    assert opts.input_schema["required"] == ["count"]
+    assert opts.input_schema.get("additionalProperties") is False
+
+
+def test_go_inline_ignore_ignores_directives_inside_raw_strings(tmp_path: Path) -> None:
+    from mcp_skill_gate.inline_ignore import _parse_file_directives
+
+    go_file = tmp_path / "str_ignore.go"
+    go_file.write_text(
+        "package main\n"
+        "func f() {\n"
+        "    s := `// mcp-skill-gate: ignore[MCP_SHORT_DESCRIPTION]`\n"
+        "    /* mcp-skill-gate-disable MCP_INVALID_NAME */\n"
+        "    x := 1\n"
+        "    _ = s; _ = x\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    dirs = _parse_file_directives(go_file)
+    assert not dirs.is_ignored("MCP_SHORT_DESCRIPTION", 3)
+    assert dirs.is_ignored("MCP_INVALID_NAME", 5)

@@ -24,6 +24,7 @@ from mcp_skill_gate.scanners.c_syntax import (
     LexMode,
     find_matching,
     mask_c_comments,
+    mask_c_strings,
     split_top_level,
 )
 
@@ -45,7 +46,7 @@ _GO_STRUCT_RE = re.compile(r"\btype\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct\s*\{")
 _GO_FUNC_RE = re.compile(
     r"\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\("
 )
-_GO_ADD_TOOL_RE = re.compile(r"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)?AddTool\s*(?:\[([^\]]*)\])?\s*\(")
+_GO_ADD_TOOL_RE = re.compile(r"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)?AddTool\s*(?:\[|\()")
 _GO_NEW_TOOL_RE = re.compile(r"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)?NewTool\s*\(")
 _GO_NEW_TOOL_RAW_RE = re.compile(r"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)?NewToolWithRawSchema\s*\(")
 _GO_TOOL_VAR_RE = re.compile(
@@ -68,6 +69,20 @@ _GO_SIMPLE_ESCAPES = {
 }
 _GO_TAG_KV_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*):"([^"]*)"')
 _GO_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_GO_JSONSCHEMA_KEYS = frozenset(
+    {
+        "description",
+        "enum",
+        "default",
+        "title",
+        "minimum",
+        "maximum",
+        "pattern",
+        "format",
+        "example",
+        "required",
+    }
+)
 _GO_INT_TYPES = frozenset(
     {
         "int",
@@ -89,6 +104,7 @@ _GO_FLOAT_TYPES = frozenset({"float32", "float64"})
 _GO_OPTION_TYPE_MAP = {
     "WithString": "string",
     "WithNumber": "number",
+    "WithInteger": "integer",
     "WithBoolean": "boolean",
     "WithArray": "array",
     "WithObject": "object",
@@ -196,15 +212,69 @@ def _eval_go_number(expr: str) -> int | float | None:
     return None
 
 
+def _split_unescaped_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] == ",":
+            cur.append(",")
+            i += 2
+            continue
+        if ch == ",":
+            parts.append("".join(cur))
+            cur.clear()
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
 def _parse_go_struct_fields(
     body: str,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     properties: dict[str, dict[str, Any]] = {}
     required: list[str] = []
-    for raw_line in body.splitlines():
+    lines = body.splitlines()
+    idx = 0
+    n_lines = len(lines)
+    while idx < n_lines:
+        raw_line = lines[idx]
+        idx += 1
         line = raw_line.strip()
         if not line:
             continue
+
+        # Handle nested inline `struct { ... } `tag`` without leaking inner fields.
+        if re.search(r"\bstruct\s*\{", line):
+            open_brace = line.find("{")
+            depth = 0
+            combined = line
+            pos = open_brace
+            while True:
+                while pos < len(combined):
+                    if combined[pos] == "{":
+                        depth += 1
+                    elif combined[pos] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    pos += 1
+                if depth == 0 or idx >= n_lines:
+                    break
+                next_l = lines[idx].strip()
+                idx += 1
+                pos = len(combined) + 1
+                combined = combined + "\n" + next_l
+            if depth == 0:
+                prefix = combined[:open_brace].strip()
+                suffix = combined[pos + 1 :].strip()
+                line = f"{prefix} struct{{}} {suffix}".strip()
+
         tag_text = ""
         if line.endswith("`"):
             tag_start = line.rfind("`", 0, len(line) - 1)
@@ -214,45 +284,74 @@ def _parse_go_struct_fields(
         tokens = line.split(None, 1)
         if len(tokens) < 2:
             continue
-        field_name, go_type = tokens[0].strip(), tokens[1].strip()
-        if not field_name or not field_name[0].isupper():
+        raw_names, go_type = tokens[0].strip(), tokens[1].strip()
+        # Handle multi-name field declarations like `A, B string`.
+        while "," in line and raw_names.endswith(","):
+            more = go_type.split(None, 1)
+            if len(more) < 2:
+                break
+            raw_names = f"{raw_names} {more[0].strip()}"
+            go_type = more[1].strip()
+        field_names = [fn.strip() for fn in raw_names.split(",") if fn.strip()]
+        if not field_names:
             continue
         tags = dict(_GO_TAG_KV_RE.findall(tag_text))
         json_tag = tags.get("json", "")
         if json_tag == "-":
             continue
         json_parts = [p.strip() for p in json_tag.split(",")] if json_tag else []
-        prop_name = json_parts[0] if (json_parts and json_parts[0]) else field_name
         omitempty = "omitempty" in json_parts[1:] or "omitzero" in json_parts[1:]
         is_ptr = go_type.startswith("*")
         json_type = _map_go_type(go_type)
 
-        prop: dict[str, Any] = {}
-        if json_type is not None:
-            prop["type"] = json_type
-
         desc = tags.get("jsonschema_description", "").strip()
-        enum_vals: list[str] | None = None
+        enum_vals: list[str] = []
+        tag_required = False
         js_tag = tags.get("jsonschema", "").strip()
         if js_tag:
-            if "=" in js_tag:
-                for piece in js_tag.split(","):
+            pieces = _split_unescaped_commas(js_tag)
+            has_known_kv = False
+            for piece in pieces:
+                part = piece.strip()
+                if part == "required":
+                    has_known_kv = True
+                elif "=" in part:
+                    key = part.split("=", 1)[0].strip().lower()
+                    if key in _GO_JSONSCHEMA_KEYS:
+                        has_known_kv = True
+            if has_known_kv:
+                for piece in pieces:
                     part = piece.strip()
-                    if part.startswith("description=") and not desc:
+                    if part == "required":
+                        tag_required = True
+                    elif part.startswith("description=") and not desc:
                         desc = part.split("=", 1)[1].strip()
                     elif part.startswith("enum="):
                         raw_enum = part.split("=", 1)[1].strip()
-                        enum_vals = [e.strip() for e in raw_enum.split("|") if e.strip()]
+                        for e in raw_enum.split("|"):
+                            es = e.strip()
+                            if es and es not in enum_vals:
+                                enum_vals.append(es)
             elif not desc:
                 desc = js_tag
-        if desc:
-            prop["description"] = desc
-        if enum_vals:
-            prop["enum"] = enum_vals
 
-        properties[prop_name] = prop
-        if not is_ptr and not omitempty:
-            required.append(prop_name)
+        for idx_f, field_name in enumerate(field_names):
+            if not field_name or not field_name[0].isupper():
+                continue
+            prop_name = (
+                json_parts[0] if (idx_f == 0 and json_parts and json_parts[0]) else field_name
+            )
+            prop: dict[str, Any] = {}
+            if json_type is not None:
+                prop["type"] = json_type
+            if desc:
+                prop["description"] = desc
+            if enum_vals:
+                prop["enum"] = list(enum_vals)
+            properties[prop_name] = prop
+            if tag_required or (not is_ptr and not omitempty):
+                if prop_name not in required:
+                    required.append(prop_name)
     return properties, required
 
 
@@ -284,8 +383,22 @@ def _map_go_type(go_type: str) -> str | None:
     return "object"
 
 
+def _expand_multiline_backtick(src: str, rhs_start: int, rhs_text: str) -> str:
+    s = rhs_text.lstrip()
+    if not s.startswith("`"):
+        return rhs_text
+    tick_idx = src.find("`", rhs_start)
+    if tick_idx == -1:
+        return rhs_text
+    close_tick = src.find("`", tick_idx + 1)
+    if close_tick == -1:
+        return rhs_text
+    return src[tick_idx : close_tick + 1]
+
+
 def _collect_go_context(
     clean: str,
+    code_only: str,
 ) -> tuple[
     dict[str, str],
     dict[str, bool],
@@ -308,25 +421,27 @@ def _collect_go_context(
             bool_consts.setdefault(name, bval)
 
     for m in _GO_CONST_LINE_RE.finditer(clean):
-        _record_assign(m.group(1), m.group(2))
+        rhs = _expand_multiline_backtick(clean, m.start(2), m.group(2))
+        _record_assign(m.group(1), rhs)
     for m in _GO_SHORT_VAR_RE.finditer(clean):
-        _record_assign(m.group(1), m.group(2))
-    for m in _GO_CONST_BLOCK_RE.finditer(clean):
+        rhs = _expand_multiline_backtick(clean, m.start(2), m.group(2))
+        _record_assign(m.group(1), rhs)
+    for m in _GO_CONST_BLOCK_RE.finditer(code_only):
         open_idx = m.end() - 1
         close_idx = find_matching(clean, open_idx, "(", ")", mode=LexMode.GO)
         if close_idx == -1:
             continue
         block = clean[open_idx + 1 : close_idx]
-        for line in block.splitlines():
-            assign_m = re.match(
-                r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:[A-Za-z0-9_.*\[\]]+\s*)?=\s*(.+)",
-                line,
-            )
-            if assign_m:
-                _record_assign(assign_m.group(1), assign_m.group(2))
+        for assign_m in re.finditer(
+            r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)\s*(?:[A-Za-z0-9_.*\[\]]+\s*)?=\s*([^\n]+)",
+            block,
+            re.MULTILINE,
+        ):
+            rhs = _expand_multiline_backtick(block, assign_m.start(2), assign_m.group(2))
+            _record_assign(assign_m.group(1), rhs)
 
     structs: dict[str, dict[str, Any]] = {}
-    for m in _GO_STRUCT_RE.finditer(clean):
+    for m in _GO_STRUCT_RE.finditer(code_only):
         name = m.group(1)
         open_idx = m.end() - 1
         close_idx = find_matching(clean, open_idx, "{", "}", mode=LexMode.GO)
@@ -341,7 +456,7 @@ def _collect_go_context(
         }
 
     funcs: dict[str, tuple[str | None, str | None]] = {}
-    for m in _GO_FUNC_RE.finditer(clean):
+    for m in _GO_FUNC_RE.finditer(code_only):
         fname = m.group(1)
         open_idx = m.end() - 1
         close_idx = find_matching(clean, open_idx, "(", ")", mode=LexMode.GO)
@@ -351,7 +466,7 @@ def _collect_go_context(
         in_type, out_type = _parse_go_handler_sig(clean, close_idx, params_text)
         if in_type or out_type:
             funcs.setdefault(fname, (in_type, out_type))
-    for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)\s*func\s*\(", clean):
+    for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)\s*func\s*\(", code_only):
         fname = m.group(1)
         open_idx = m.end() - 1
         close_idx = find_matching(clean, open_idx, "(", ")", mode=LexMode.GO)
@@ -363,7 +478,7 @@ def _collect_go_context(
             funcs.setdefault(fname, (in_type, out_type))
 
     tool_vars: dict[str, str] = {}
-    for m in _GO_TOOL_VAR_RE.finditer(clean):
+    for m in _GO_TOOL_VAR_RE.finditer(code_only):
         var_name = m.group(1)
         open_idx = m.end() - 1
         close_idx = find_matching(clean, open_idx, "{", "}", mode=LexMode.GO)
@@ -373,36 +488,33 @@ def _collect_go_context(
     schema_vars: dict[str, dict[str, Any]] = {}
     for m in re.finditer(
         r"\b([A-Za-z_][A-Za-z0-9_]*)(?:\s*,\s*_?\w+)?\s*(?::=|=)\s*"
-        r"(?:jsonschema\.For\s*\[([^\]]+)\]|"
+        r"(jsonschema\.For\s*\[([^\]]+)\]|"
         r"json\.RawMessage\s*\(|"
         r"&?\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)?Schema\s*\{|"
         r"map\[string\](?:any|interface\{\})\s*\{)",
-        clean,
+        code_only,
     ):
         vname = m.group(1)
-        gen_type = m.group(2)
+        rhs_start = m.start(2)
+        gen_type = m.group(3)
         if gen_type:
             sch = _schema_from_go_type(gen_type, structs)
             if sch is not None:
                 schema_vars.setdefault(vname, sch)
             continue
-        match_txt = m.group(0)
+        match_txt = m.group(2)
         if match_txt.endswith("("):
             o_idx = m.end() - 1
             c_idx = find_matching(clean, o_idx, "(", ")", mode=LexMode.GO)
             if c_idx != -1:
-                parsed = _parse_go_raw_schema(
-                    clean[m.end() - len("json.RawMessage(") : c_idx + 1], str_consts
-                )
+                parsed = _parse_go_raw_schema(clean[rhs_start : c_idx + 1], str_consts)
                 if parsed is not None:
                     schema_vars.setdefault(vname, parsed)
         elif match_txt.endswith("{"):
             o_idx = m.end() - 1
             c_idx = find_matching(clean, o_idx, "{", "}", mode=LexMode.GO)
             if c_idx != -1:
-                start_expr = clean.rfind(" ", m.start(), m.end())
-                expr = clean[start_expr + 1 : c_idx + 1] if start_expr != -1 else ""
-                parsed = _parse_go_schema_expr(expr, str_consts, structs)
+                parsed = _parse_go_schema_expr(clean[rhs_start : c_idx + 1], str_consts, structs)
                 if parsed is not None:
                     schema_vars.setdefault(vname, parsed)
 
@@ -542,6 +654,30 @@ def _parse_go_raw_schema(expr: str, str_consts: dict[str, str]) -> dict[str, Any
     return None
 
 
+def _parse_go_str_slice(expr: str, str_consts: dict[str, str]) -> list[str]:
+    brace = expr.find("{")
+    if brace == -1:
+        return []
+    close = find_matching(expr, brace, "{", "}", mode=LexMode.GO)
+    if close == -1:
+        return []
+    out: list[str] = []
+    for item in split_top_level(expr[brace + 1 : close], sep=",", mode=LexMode.GO):
+        val = _eval_go_str(item, str_consts)
+        if val is not None:
+            out.append(val)
+    return out
+
+
+def _parse_go_additional_props(expr: str) -> bool | None:
+    s = expr.strip()
+    if s == "false" or s.endswith(".FalseSchema") or s == "FalseSchema":
+        return False
+    if s == "true" or s.endswith(".TrueSchema") or s == "TrueSchema":
+        return True
+    return None
+
+
 def _parse_go_schema_expr(
     expr: str | None,
     str_consts: dict[str, str],
@@ -579,6 +715,14 @@ def _parse_go_schema_expr(
                         sub = _parse_go_schema_expr(pv, str_consts, structs, _depth=_depth + 1)
                         props_map[pk] = sub if sub is not None else {}
                     out["properties"] = props_map
+            if "Required" in fields:
+                req_vals = _parse_go_str_slice(fields["Required"], str_consts)
+                if req_vals:
+                    out["required"] = req_vals
+            if "AdditionalProperties" in fields:
+                ap = _parse_go_additional_props(fields["AdditionalProperties"])
+                if ap is not None:
+                    out["additionalProperties"] = ap
             return out or None
     if re.match(r"^map\[string\](?:any|interface\{\})\s*\{", s):
         brace = s.find("{")
@@ -598,6 +742,14 @@ def _parse_go_schema_expr(
                             sub = _parse_go_schema_expr(pv, str_consts, structs, _depth=_depth + 1)
                             props_map[pk] = sub if sub is not None else {}
                         res["properties"] = props_map
+                if "required" in fields:
+                    req_vals = _parse_go_str_slice(fields["required"], str_consts)
+                    if req_vals:
+                        res["required"] = req_vals
+                if "additionalProperties" in fields:
+                    ap = _parse_go_additional_props(fields["additionalProperties"])
+                    if ap is not None:
+                        res["additionalProperties"] = ap
                 return res
     return None
 
@@ -638,6 +790,7 @@ def _parse_mcp_go_options(
     output_schema: Any = None
     properties: dict[str, Any] = {}
     required: list[str] = []
+    additional_props: bool | None = None
 
     for opt in opts:
         s = opt.strip()
@@ -671,6 +824,14 @@ def _parse_mcp_go_options(
             val = _eval_go_str(args[0], str_consts)
             if val is not None:
                 title = val
+        elif fn == "WithTitleAnnotation" and args:
+            val = _eval_go_str(args[0], str_consts)
+            if val is not None and title is None:
+                title = val
+        elif fn == "WithSchemaAdditionalProperties" and args:
+            bval = _eval_go_bool(args[0], bool_consts)
+            if bval is not None:
+                additional_props = bval
         elif fn in _GO_OPTION_ANNOTATION_MAP and args:
             bval = _eval_go_bool(args[0], bool_consts)
             if bval is not None:
@@ -730,10 +891,18 @@ def _parse_mcp_go_options(
 
     if input_schema is None:
         input_schema = {"type": "object", "properties": properties, "required": required}
+    if additional_props is not None and isinstance(input_schema, dict):
+        input_schema["additionalProperties"] = additional_props
     return desc, title, annotations, output_schema, input_schema
 
 
-def extract_go_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> list[ToolSpec]:
+def extract_go_tools(
+    raw: str,
+    rel_path: str,
+    *,
+    _clean: str | None = None,
+    _code_only: str | None = None,
+) -> list[ToolSpec]:
     """Extract ToolSpec definitions from a Go MCP server source string."""
     if not _GO_FILTER_RE.search(raw):
         return []
@@ -742,7 +911,10 @@ def extract_go_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> l
         if _clean is not None
         else mask_c_comments(raw.replace("\r\n", "\n"), mode=LexMode.GO)
     )
-    str_consts, bool_consts, structs, funcs, tool_vars, schema_vars = _collect_go_context(clean)
+    code_only = _code_only if _code_only is not None else mask_c_strings(clean, mode=LexMode.GO)
+    str_consts, bool_consts, structs, funcs, tool_vars, schema_vars = _collect_go_context(
+        clean, code_only
+    )
     tools: list[ToolSpec] = []
     seen: set[tuple[str, int]] = set()
 
@@ -753,8 +925,22 @@ def extract_go_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> l
             tools.append(spec)
 
     # 1. modelcontextprotocol/go-sdk: mcp.AddTool[In, Out](server, &mcp.Tool{...}, handler)
-    for m in _GO_ADD_TOOL_RE.finditer(clean):
-        open_idx = m.end() - 1
+    for m in _GO_ADD_TOOL_RE.finditer(code_only):
+        delim_idx = m.end() - 1
+        type_params: str | None = None
+        if code_only[delim_idx] == "[":
+            br_close = find_matching(code_only, delim_idx, "[", "]", mode=LexMode.GO)
+            if br_close == -1:
+                continue
+            type_params = clean[delim_idx + 1 : br_close]
+            p_pos = br_close + 1
+            while p_pos < len(code_only) and code_only[p_pos].isspace():
+                p_pos += 1
+            if p_pos >= len(code_only) or code_only[p_pos] != "(":
+                continue
+            open_idx = p_pos
+        else:
+            open_idx = delim_idx
         close_idx = find_matching(clean, open_idx, "(", ")", mode=LexMode.GO)
         if close_idx == -1:
             continue
@@ -791,7 +977,6 @@ def extract_go_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> l
 
         in_type: str | None = None
         out_type: str | None = None
-        type_params = m.group(1)
         if type_params:
             tparts = split_top_level(type_params, sep=",", mode=LexMode.GO)
             if tparts:
@@ -847,7 +1032,7 @@ def extract_go_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> l
         )
 
     # 2. mark3labs/mcp-go: mcp.NewTool(name, opts...)
-    for m in _GO_NEW_TOOL_RE.finditer(clean):
+    for m in _GO_NEW_TOOL_RE.finditer(code_only):
         open_idx = m.end() - 1
         close_idx = find_matching(clean, open_idx, "(", ")", mode=LexMode.GO)
         if close_idx == -1:
@@ -876,7 +1061,7 @@ def extract_go_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> l
         )
 
     # 3. mark3labs/mcp-go: mcp.NewToolWithRawSchema(name, description, rawSchema)
-    for m in _GO_NEW_TOOL_RAW_RE.finditer(clean):
+    for m in _GO_NEW_TOOL_RAW_RE.finditer(code_only):
         open_idx = m.end() - 1
         close_idx = find_matching(clean, open_idx, "(", ")", mode=LexMode.GO)
         if close_idx == -1:
@@ -938,13 +1123,14 @@ def scan_go_mcp_files(
             continue
 
         clean = mask_c_comments(normalized, mode=LexMode.GO)
+        code_only = mask_c_strings(clean, mode=LexMode.GO)
         sse_lines: list[int] = []
-        for match in _GO_SSE_CALL_RE.finditer(clean):
-            prefix = clean[max(0, match.start() - 12) : match.start()]
+        for match in _GO_SSE_CALL_RE.finditer(code_only):
+            prefix = code_only[max(0, match.start() - 12) : match.start()]
             if _GO_DEF_SSE_RE.search(prefix + match.group(0)):
                 continue
             sse_lines.append(line_of(clean, match.start()))
-        for match in _GO_SSE_HANDLER_RE.finditer(clean):
+        for match in _GO_SSE_HANDLER_RE.finditer(code_only):
             sse_lines.append(line_of(clean, match.start()))
         if sse_lines:
             findings.append(
@@ -961,7 +1147,7 @@ def scan_go_mcp_files(
                     suggestion="Migrate from SSE transport to Streamable HTTP.",
                 )
             )
-        tools.extend(extract_go_tools(normalized, rel_path, _clean=clean))
+        tools.extend(extract_go_tools(normalized, rel_path, _clean=clean, _code_only=code_only))
 
     return tools, findings
 

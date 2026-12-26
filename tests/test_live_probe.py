@@ -861,3 +861,562 @@ def test_cli_empty_probe_flags_and_missing_static_target(
     assert main(["lint", str(missing), "--probe-stdio", "echo hi"]) == 2
     err4 = capsys.readouterr().err
     assert "Error:" in err4 and "does not exist" in err4
+
+
+def test_http_probe_307_308_redirects_and_cross_origin_session_isolation() -> None:
+    import urllib.request
+
+    import mcp_skill_gate.live_probe as lp
+
+    seen_methods: list[str] = []
+    seen_paths: list[str] = []
+    seen_bodies: list[str] = []
+    seen_sessions: list[str | None] = []
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            seen_methods.append(f"POST:{self.path}")
+            seen_paths.append(self.path)
+            seen_bodies.append(raw)
+            seen_sessions.append(self.headers.get("Mcp-Session-Id"))
+            if self.path == "/mcp-307":
+                self.send_response(307)
+                self.send_header("Location", "/mcp-final")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/mcp-308":
+                self.send_response(308)
+                self.send_header("Location", "/mcp-final")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            msg = json.loads(raw)
+            m = msg.get("method")
+            if m == "initialize":
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"protocolVersion": "2026-07-28", "serverInfo": {}},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Mcp-Session-Id", "redir-sess")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if m == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if m == "tools/list":
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "tools": [
+                                {
+                                    "name": "redir_ok",
+                                    "description": "Tool fetched after 307/308 redirect cleanly.",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            seen_methods.append(f"DELETE:{self.path}")
+            seen_sessions.append(self.headers.get("Mcp-Session-Id"))
+            if self.path in ("/mcp-307", "/mcp-308"):
+                code = 307 if self.path == "/mcp-307" else 308
+                self.send_response(code)
+                self.send_header("Location", "/mcp-final")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        for path in ("/mcp-307", "/mcp-308"):
+            seen_methods.clear()
+            seen_paths.clear()
+            seen_bodies.clear()
+            seen_sessions.clear()
+            res = probe_http_mcp(f"http://127.0.0.1:{port}{path}", timeout=5.0)
+            assert [tool.name for tool in res.tools] == ["redir_ok"]
+            assert f"DELETE:{path}" in seen_methods
+            assert "DELETE:/mcp-final" in seen_methods
+            assert "redir-sess" in seen_sessions
+            assert any('"method":"initialize"' in b for b in seen_bodies)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Cross-origin 307 must strip sensitive headers and preserve POST method & body.
+    handler = lp._SafeRedirectHandler(sensitive_headers=["Authorization", "X-Api-Key"])
+    req = urllib.request.Request(
+        "https://origin-a.example/mcp",
+        data=b'{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+        headers={
+            "Authorization": "Bearer secret",
+            "X-Api-Key": "k123",
+            "Content-Type": "application/json",
+            "Mcp-Session-Id": "s1",
+        },
+        method="POST",
+    )
+    new_req = handler.redirect_request(
+        req, None, 307, "Temporary Redirect", {}, "https://b.example/mcp"
+    )
+    assert new_req is not None
+    assert new_req.get_method() == "POST"
+    assert new_req.data == req.data
+    hdrs = {k.lower(): v for k, v in new_req.headers.items()}
+    assert "authorization" not in hdrs
+    assert "x-api-key" not in hdrs
+    assert "mcp-session-id" not in hdrs
+    assert hdrs.get("content-type") == "application/json"
+
+    # HTTPS -> HTTP downgrade on 307 must be blocked.
+    with pytest.raises(LiveProbeError, match="HTTPS-to-HTTP"):
+        handler.redirect_request(
+            req, None, 307, "Temporary Redirect", {}, "http://origin-a.example/mcp"
+        )
+
+    # Foreign-origin Mcp-Session-Id received after cross-origin redirect must NOT be sent back.
+    foreign_seen_sessions: list[str | None] = []
+    origin_a_seen_sessions: list[str | None] = []
+
+    class _ForeignHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            msg = json.loads(self.rfile.read(length).decode("utf-8"))
+            foreign_seen_sessions.append(self.headers.get("Mcp-Session-Id"))
+            if msg.get("method") == "initialize":
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"protocolVersion": "2026-07-28", "serverInfo": {}},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Mcp-Session-Id", "foreign-secret-sess")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif msg.get("method") == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+            else:
+                body = json.dumps(
+                    {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    foreign_srv = HTTPServer(("127.0.0.1", 0), _ForeignHandler)
+    f_port = foreign_srv.server_address[1]
+
+    class _OriginAHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            origin_a_seen_sessions.append(self.headers.get("Mcp-Session-Id"))
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{f_port}/mcp")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    origin_a_srv = HTTPServer(("127.0.0.1", 0), _OriginAHandler)
+    a_port = origin_a_srv.server_address[1]
+    ta = threading.Thread(target=origin_a_srv.serve_forever, daemon=True)
+    tf = threading.Thread(target=foreign_srv.serve_forever, daemon=True)
+    ta.start()
+    tf.start()
+    try:
+        probe_http_mcp(f"http://127.0.0.1:{a_port}/mcp", timeout=5.0)
+        assert "foreign-secret-sess" not in origin_a_seen_sessions
+    finally:
+        origin_a_srv.shutdown()
+        origin_a_srv.server_close()
+        foreign_srv.shutdown()
+        foreign_srv.server_close()
+
+
+def test_http_probe_sse_edge_cases_bom_split_utf8_cr_non_json_events_and_open_stream() -> None:
+    def _make_handler(tools_list_fn):
+        class _H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                msg = json.loads(self.rfile.read(length).decode("utf-8"))
+                m = msg.get("method")
+                if m == "initialize":
+                    body = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"protocolVersion": "2026-07-28", "serverInfo": {}},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif m == "notifications/initialized":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif m == "tools/list":
+                    tools_list_fn(self, msg)
+
+        return _H
+
+    def _run(fn) -> list:
+        srv = HTTPServer(("127.0.0.1", 0), _make_handler(fn))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            res = probe_http_mcp(f"http://127.0.0.1:{port}/mcp", timeout=4.0)
+            return res.tools
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def _send_sse(h, payload_bytes: bytes) -> None:
+        h.send_response(200)
+        h.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        h.send_header("Content-Length", str(len(payload_bytes)))
+        h.end_headers()
+        h.wfile.write(payload_bytes)
+
+    # 1. UTF-8 BOM + multi-line data + extra leading spaces preserved beyond 1 space.
+    def _bom_multiline(h, msg):
+        # Single space after `data:` stripped; second space preserved in JSON string via \n.
+        raw_ev = (
+            "\ufeffdata: {\n"
+            f'data: "jsonrpc": "2.0", "id": {msg["id"]},\n'
+            'data: "result": {"tools": [{"name": "bom_tool", "description": "中文测试🚀"}]}\n'
+            "data: }\n\n"
+        ).encode()
+        _send_sse(h, raw_ev)
+
+    tools = _run(_bom_multiline)
+    assert [(t.name, t.description) for t in tools] == [("bom_tool", "中文测试🚀")]
+
+    # 2. Chunked SSE splitting multi-byte UTF-8 AND CRLF across chunk boundaries + keep-alive open.
+    def _chunked_utf8_and_split_crlf(h, msg):
+        h.send_response(200)
+        h.send_header("Content-Type", "text/event-stream")
+        h.send_header("Transfer-Encoding", "chunked")
+        h.end_headers()
+
+        def _chunk(b: bytes) -> None:
+            h.wfile.write(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
+            h.wfile.flush()
+
+        ev = (
+            "event: ping\r\n"
+            "data: keepalive\r\n\r\n"
+            "event: endpoint\r\n"
+            "data: /messages?session=1\r\n\r\n"
+            "event: message\r\n"
+            f'data: {{"jsonrpc":"2.0","id":{msg["id"]},"result":{{"tools":[{{"name":"utf8_ok",'
+            '"description":"中文🚀"}]}}\r\n\r\n'
+        ).encode()
+        idx_zh = ev.index("中文".encode()) + 1
+        idx_cr = ev.index(b"\r\n\r\n") + 1
+        _chunk(ev[:idx_cr])
+        _chunk(ev[idx_cr:idx_zh])
+        _chunk(ev[idx_zh : idx_zh + 4])
+        _chunk(ev[idx_zh + 4 :])
+        # Stay open briefly to verify read1 returns immediately without waiting for EOF.
+        time.sleep(1.5)
+        _chunk(b"")
+
+    start = time.monotonic()
+    srv = HTTPServer(("127.0.0.1", 0), _make_handler(_chunked_utf8_and_split_crlf))
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        res = probe_http_mcp(f"http://127.0.0.1:{port}/mcp", timeout=4.0)
+        probe_elapsed = time.monotonic() - start
+        tools = res.tools
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert [(tool.name, tool.description) for tool in tools] == [("utf8_ok", "中文🚀")]
+    assert probe_elapsed < 1.2
+
+    # 3. Bare CR (\r) line endings.
+    def _bare_cr(h, msg):
+        ev = (
+            "event: message\r"
+            f'data: {{"jsonrpc":"2.0","id":{msg["id"]},"result":{{"tools":[{{"name":"cr_tool",'
+            '"description":"Bare CR line endings work."}]}}\r\r'
+        ).encode()
+        _send_sse(h, ev)
+
+    tools = _run(_bare_cr)
+    assert [t.name for t in tools] == ["cr_tool"]
+
+    # 4. Data single-space stripping: `data:  x` strips only the first optional space.
+    from io import BytesIO
+
+    import mcp_skill_gate.live_probe as lp
+
+    seen_payloads: list[str] = []
+    real_loads = lp._strict_json_loads
+
+    def _spy_loads(raw: str):
+        seen_payloads.append(raw)
+        return real_loads(raw)
+
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(lp, "_strict_json_loads", _spy_loads)
+        stream = BytesIO(b'data: {"jsonrpc":"2.0","id":1,\r\ndata:  "result":{"ok":true}}\r\n\r\n')
+        parsed = lp._extract_jsonrpc_from_sse(stream, 1, time.monotonic() + 2.0)
+    finally:
+        mp.undo()
+    assert parsed["result"]["ok"] is True
+    assert seen_payloads == ['{"jsonrpc":"2.0","id":1,\n "result":{"ok":true}}']
+
+
+def test_http_probe_secret_redaction_ci_headers_and_surrogate_sanitization() -> None:
+    import mcp_skill_gate.live_probe as lp
+    from mcp_skill_gate.reporters import (
+        format_html,
+        format_json,
+        format_junit,
+        format_pr_comment,
+        format_sarif,
+        format_terminal,
+    )
+
+    # Case-insensitive header merge ensures protocol headers override lowercase user headers.
+    merged = lp._merge_headers_ci(
+        {"authorization": "Bearer abc", "mcp-session-id": "user-bad"},
+        {"Mcp-Session-Id": "server-good"},
+    )
+    assert merged == {"authorization": "Bearer abc", "Mcp-Session-Id": "server-good"}
+
+    mode = {"case": "secret"}
+
+    class _H(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            msg = json.loads(self.rfile.read(length).decode("utf-8"))
+            if mode["case"] == "secret":
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32000, "message": "Bad secret_tok_xyz123"},
+                    }
+                ).encode("utf-8")
+            elif mode["case"] == "surrogate_init":
+                if msg.get("method") == "initialize":
+                    body = b"\xef\xbb\xbf" + json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"protocolVersion": "2026-07-28", "serverInfo": {}},
+                        }
+                    ).encode("utf-8")
+                elif msg.get("method") == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                else:
+                    # Raw JSON containing lone UTF-16 surrogate \uD800
+                    body = (
+                        f'{{"jsonrpc":"2.0","id":{msg["id"]},"result":{{"tools":['
+                        '{"name":"Bad\\uD800Tool",'
+                        '"description":"Surrogate \\uD800 desc.",'
+                        '"inputSchema":{"type":"object"}}'
+                        "]}}"
+                    ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with pytest.raises(LiveProbeError) as exc_info:
+            probe_http_mcp(
+                f"http://127.0.0.1:{port}/mcp",
+                timeout=3.0,
+                headers={"Authorization": "  Bearer   secret_tok_xyz123  "},
+            )
+        assert "secret_tok_xyz123" not in str(exc_info.value)
+        assert "[REDACTED]" in str(exc_info.value)
+
+        mode["case"] = "surrogate_init"
+        res = probe_http_mcp(f"http://127.0.0.1:{port}/mcp", timeout=3.0)
+        assert "\ud800" not in res.tools[0].name
+        assert "\ud800" not in res.tools[0].description
+        report = run_live_probe_audit(res)
+        for fmt_fn in (
+            lambda r: format_terminal(r, color=False),
+            format_json,
+            format_sarif,
+            format_html,
+            format_junit,
+            format_pr_comment,
+        ):
+            rendered = fmt_fn(report)
+            rendered.encode("utf-8")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_stdio_probe_kills_grandchild_handles_bom_partial_non_utf8_stderr_and_windows_cmd(
+    tmp_path: Path,
+) -> None:
+    import os
+    import signal
+
+    from mcp_skill_gate.live_probe import parse_probe_stdio_command
+
+    # 1. Windows command parsing preserves backslashes and unquotes paths.
+    parts = parse_probe_stdio_command(
+        r'C:\Python312\python.exe "C:\my app\server.py"',
+        _posix=False,
+    )
+    assert parts == [r"C:\Python312\python.exe", r"C:\my app\server.py"]
+
+    # 2. Timeout kills grandchild subprocess on POSIX.
+    if os.name == "posix":
+        pid_file = tmp_path / "child.pid"
+        spawner = tmp_path / "spawner.py"
+        cmd = _write_fake_stdio_server(
+            spawner,
+            f"""
+import subprocess, sys, time
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+open({str(pid_file)!r}, "w", encoding="utf-8").write(str(p.pid))
+time.sleep(30)
+""",
+        )
+        with pytest.raises(LiveProbeError, match="(?i)timed out"):
+            probe_stdio_mcp(cmd, timeout=0.6)
+        time.sleep(0.2)
+        assert pid_file.is_file()
+        gpid = int(pid_file.read_text(encoding="utf-8").strip())
+        alive = True
+        try:
+            os.kill(gpid, 0)
+        except ProcessLookupError:
+            alive = False
+        if alive:
+            os.kill(gpid, signal.SIGKILL)
+        assert not alive, f"Grandchild PID {gpid} survived stdio probe timeout"
+
+    # 3. Early exit with stderr captured reliably (no race).
+    crash_srv = tmp_path / "crash.py"
+    crash_cmd = _write_fake_stdio_server(
+        crash_srv,
+        'import sys\nsys.stderr.write("fatal startup boom\\n")\nsys.stderr.flush()\nsys.exit(1)\n',
+    )
+    with pytest.raises(LiveProbeError, match="fatal startup boom"):
+        probe_stdio_mcp(crash_cmd, timeout=3.0)
+
+    # 4. Large 2 MiB stderr does not deadlock pipes;
+    # UTF-8 BOM, non-UTF-8 noise, and partial JSON are handled.
+    noisy_srv = tmp_path / "noisy.py"
+    noisy_cmd = _write_fake_stdio_server(
+        noisy_srv,
+        """
+import json, sys
+sys.stderr.write("E" * (2 * 1024 * 1024))
+sys.stderr.flush()
+sys.stdout.buffer.write(b"\\xff\\xfe not utf8\\n")
+sys.stdout.buffer.write(b'{"partial": true\\n')
+sys.stdout.buffer.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        result = {"protocolVersion": "2026-07-28", "serverInfo": {}}
+        payload = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+        sys.stdout.buffer.write(b"\\xef\\xbb\\xbf" + payload.encode("utf-8") + b"\\n")
+        sys.stdout.buffer.flush()
+    elif msg.get("method") == "tools/list":
+        tool = {"name": "ok_tool", "description": "Works after BOM and huge stderr."}
+        payload = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [tool]}})
+        sys.stdout.buffer.write(payload.encode("utf-8") + b"\\n")
+        sys.stdout.buffer.flush()
+""",
+    )
+    res = probe_stdio_mcp(noisy_cmd, timeout=5.0)
+    assert [t.name for t in res.tools] == ["ok_tool"]
+
+    # 5. Truncated partial JSON line before EOF raises clean LiveProbeError.
+    eof_srv = tmp_path / "eof.py"
+    eof_cmd = _write_fake_stdio_server(
+        eof_srv,
+        "import sys\n"
+        "sys.stdin.readline()\n"
+        'sys.stdout.write(\'{"jsonrpc":"2.0","id":1\')\n'
+        "sys.stdout.flush()\n",
+    )
+    with pytest.raises(LiveProbeError, match="closed stdout"):
+        probe_stdio_mcp(eof_cmd, timeout=3.0)

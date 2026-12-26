@@ -11,6 +11,7 @@ from mcp_skill_gate.models import Report, _effective_confidence
 from mcp_skill_gate.reporters._common import (
     _clean_demo_label,
     _format_finding_loc,
+    _sanitize_utf8,
     _sort_findings,
 )
 
@@ -60,7 +61,7 @@ _SHARED_CSS = """
 
 def _html_shell(title: str, body: str) -> str:
     esc = html.escape
-    return (
+    return _sanitize_utf8(
         "<!doctype html>\n"
         '<html lang="en">\n'
         "<head>\n"

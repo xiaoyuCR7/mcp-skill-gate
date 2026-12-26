@@ -11,7 +11,7 @@ from mcp_skill_gate.config import finding_fingerprint
 from mcp_skill_gate.diff import DiffReport
 from mcp_skill_gate.evaluator import EvalReport
 from mcp_skill_gate.models import Report, Severity
-from mcp_skill_gate.reporters._common import _sarif_uri
+from mcp_skill_gate.reporters._common import _sanitize_utf8, _sarif_uri
 from mcp_skill_gate.rules import SARIF_PRECISION, get_rule, rule_help_uri
 
 
@@ -101,7 +101,7 @@ def format_eval_sarif(report: EvalReport) -> str:
         if r.passed:
             continue
         fp = hashlib.sha256(
-            f"EVAL_CASE_FAILED|{report.suite_name}|{r.case.id}".encode()
+            _sanitize_utf8(f"EVAL_CASE_FAILED|{report.suite_name}|{r.case.id}").encode()
         ).hexdigest()[:24]
         results.append(
             {

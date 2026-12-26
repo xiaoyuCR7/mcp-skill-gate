@@ -721,11 +721,11 @@ def diff_report_files(
     if not c_path.is_file():
         raise FileNotFoundError(f"Candidate report not found: {c_path}")
     try:
-        baseline = json.loads(b_path.read_text(encoding="utf-8"))
+        baseline = json.loads(b_path.read_text(encoding="utf-8-sig"))
     except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
         raise ValueError(f"Cannot read baseline report {b_path}: {exc}") from exc
     try:
-        candidate = json.loads(c_path.read_text(encoding="utf-8"))
+        candidate = json.loads(c_path.read_text(encoding="utf-8-sig"))
     except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
         raise ValueError(f"Cannot read candidate report {c_path}: {exc}") from exc
     if not isinstance(baseline, dict) or not isinstance(candidate, dict):

@@ -331,3 +331,177 @@ def test_rust_corrupt_escapes_qualified_params_nesting_decoy_and_lifetime_ignore
     for fmt in ("terminal", "json", "sarif", "html", "junit", "pr-comment"):
         rc = main(["lint", str(corrupt_dir), "--format", fmt, "--fail-on", "none", "--no-color"])
         assert rc == 0
+
+
+def test_rust_string_masking_raw_consts_concat_raw_ident_structs_json_and_builders(
+    tmp_path: Path,
+) -> None:
+    from mcp_skill_gate.inline_ignore import _parse_file_directives
+
+    src = """
+use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router, Json};
+use rmcp::model::{Tool, ToolAnnotations};
+use serde_json::json;
+
+pub(crate) const RAW_DESC: &str = r#"Quote "inside" raw const."#;
+const CONT_DESC: &str = "Line one \\
+    line two\\0end";
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FirstArgs {
+    pub first_field: String,
+}
+
+pub struct SecondArgs {
+    pub snake_field: Option<HashMap<String, String>>,
+    pub label: Cow<'static, str>,
+}
+
+pub struct OutWrap<T> {
+    pub inner: T,
+}
+
+#[tool_router]
+impl AdvSrv {
+    fn fake_strings(&self) {
+        let _s = r#"
+            #[tool(description = "Must not be extracted from raw string.")]
+            fn fake_in_raw() {}
+            SseServer::serve("127.0.0.1:1")
+        "#;
+        let _c = cr#"#[tool(description = "Fake in C raw string")] fn fake_c() {}"#;
+        let _cfg = "#[cfg(test)] mod nope { fn x() {} }";
+    }
+
+    #[tool(description = concat!("Part A ", "Part B"))]
+    async fn concat_tool(&self) -> String { String::new() }
+
+    #[tool(description = RAW_DESC)]
+    async fn r#move(&self) -> String { String::new() }
+
+    #[tool(description = CONT_DESC)]
+    async fn cont_tool(&self) -> String { String::new() }
+
+    #[tool]
+    /// Doc comment below tool attribute.
+    async fn doc_below_tool(&self) -> String { String::new() }
+
+    #[tool(description = "Generic fn with nested angle brackets and bracket attr.")]
+    async fn generic_tool<T: Into<String>>(
+        &self,
+        #[schemars(description = "range [0..n]")] items: Vec<T>,
+        Parameters(s): rmcp::handler::server::wrapper::Parameters<SecondArgs>,
+    ) -> Result<Json<OutWrap<String>>, String> {
+        let _ = (items, s);
+        Ok(Json(OutWrap { inner: String::new() }))
+    }
+
+    #[tool(description = "Single param using Parameters with struct containing HashMap.")]
+    async fn map_tool(
+        &self,
+        Parameters(s): Parameters<SecondArgs>,
+    ) -> Result<Json<OutWrap<String>>, String> {
+        let _ = s;
+        Ok(Json(OutWrap { inner: String::new() }))
+    }
+}
+
+fn build_manual() -> Vec<Tool> {
+    let t1 = Tool::new(
+        "brace_json",
+        "Tool using json!{} with comma inside string.",
+        json!{
+            "type": "object",
+            "properties": {
+                "msg": {"type": "string", "description": "a, } b"},
+            },
+        },
+    )
+    .with_icons(vec![])
+    .with_input_schema::<FirstArgs>()
+    .with_output_schema::<OutWrap<String>>()
+    .annotate(ToolAnnotations::new().read_only(true));
+
+    let t2 = Tool::new(
+        "helper_schema",
+        "Tool using schema_for_type helper cleanly.",
+        schema_for_type::<FirstArgs>(),
+    );
+    vec![t1, t2]
+}
+"""
+    (tmp_path / "adv.rs").write_text(src, encoding="utf-8")
+    tools, findings = scan_rust_mcp_files(tmp_path)
+    by_name = {t.name: t for t in tools}
+
+    # Pseudo-tools and SSE inside raw/C-raw strings must be ignored.
+    assert "fake_in_raw" not in by_name
+    assert "fake_c" not in by_name
+    assert not any(f.rule_id == "MCP_DEPRECATED_SSE_TRANSPORT" for f in findings)
+
+    # concat!, raw string const with quotes, raw identifier fn r#move,
+    # line continuation, and doc comment below #[tool].
+    assert by_name["concat_tool"].description == "Part A Part B"
+    assert "move" in by_name and "r#move" not in by_name
+    assert by_name["move"].description == 'Quote "inside" raw const.'
+    assert by_name["cont_tool"].description == "Line one line two\x00end"
+    assert by_name["doc_below_tool"].description == "Doc comment below tool attribute."
+
+    # Generic fn with nested angle brackets and bracket inside parameter attr.
+    gt = by_name["generic_tool"]
+    assert gt.input_schema is not None
+    assert "items" in gt.input_schema["properties"]
+    assert gt.input_schema["properties"]["items"]["description"] == "range [0..n]"
+    assert gt.output_schema is not None
+    assert "inner" in gt.output_schema["properties"]
+
+    # Struct rename_all must NOT leak from FirstArgs to SecondArgs;
+    # HashMap<String, String> must not be truncated.
+    mt = by_name["map_tool"]
+    assert mt.input_schema is not None
+    assert "snake_field" in mt.input_schema["properties"]
+    assert "snakeField" not in mt.input_schema["properties"]
+    assert mt.input_schema["properties"]["snake_field"]["type"] == "object"
+    assert mt.input_schema["properties"]["label"]["type"] == "string"
+    assert "snake_field" not in mt.input_schema["required"]
+    assert "label" in mt.input_schema["required"]
+
+    # Tool::new chained builders past .with_icons() + .annotate()
+    # + .with_input_schema::<T>() + .with_output_schema::<T>().
+    bj = by_name["brace_json"]
+    assert bj.annotations == {"readOnlyHint": True}
+    assert bj.input_schema is not None
+    assert "firstField" in bj.input_schema["properties"]
+    assert bj.output_schema is not None
+    assert "inner" in bj.output_schema["properties"]
+
+    hs = by_name["helper_schema"]
+    assert hs.input_schema is not None
+    assert "firstField" in hs.input_schema["properties"]
+
+    # json!{} with comma inside string parses cleanly.
+    from mcp_skill_gate.scanners.rust_mcp import _parse_json_macro
+
+    parsed = _parse_json_macro('json!{ "type": "object", "note": "a, }", }')
+    assert parsed == {"type": "object", "note": "a, }"}
+
+    # Inline ignore on #[tool] or fn header line suppresses findings on the attached tool.
+    rs_ign = tmp_path / "ign.rs"
+    rs_ign.write_text(
+        "use rmcp::{tool, tool_router};\n"
+        "#[tool_router]\n"
+        "impl S {\n"
+        "    // mcp-skill-gate-disable-next-line MCP_SHORT_DESCRIPTION\n"
+        '    #[tool(description = "Short.")]\n'
+        "    async fn f1(&self) {}\n"
+        '    #[tool(description = "Short.")]\n'
+        "    async fn f2(&self) {} // mcp-skill-gate: ignore[MCP_SHORT_DESCRIPTION]\n"
+        '    let _x = "// mcp-skill-gate: ignore[MCP_INVALID_NAME]";\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    dirs = _parse_file_directives(rs_ign)
+    assert dirs.is_ignored("MCP_SHORT_DESCRIPTION", 5)
+    assert dirs.is_ignored("MCP_SHORT_DESCRIPTION", 7)
+    assert not dirs.is_ignored("MCP_INVALID_NAME", 9)

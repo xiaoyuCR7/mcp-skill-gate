@@ -22,6 +22,7 @@ from mcp_skill_gate.scanners.c_syntax import (
     LexMode,
     find_matching,
     mask_c_comments,
+    mask_c_strings,
     split_top_level,
 )
 from mcp_skill_gate.scanners.ts_schema import (
@@ -102,7 +103,13 @@ def _is_zero_arg_handler(raw: str) -> bool:
     return bool(_ZERO_ARG_HANDLER_RE.match(raw.strip()))
 
 
-def extract_ts_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> list[ToolSpec]:
+def extract_ts_tools(
+    raw: str,
+    rel_path: str,
+    *,
+    _clean: str | None = None,
+    _code_only: str | None = None,
+) -> list[ToolSpec]:
     """Extract ToolSpec definitions from a TypeScript/JavaScript source string."""
     if not _TOOL_NAME_FILTER_RE.search(raw):
         return []
@@ -112,6 +119,7 @@ def extract_ts_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> l
         if _clean is not None
         else mask_c_comments(raw.replace("\r\n", "\n"), mode=LexMode.TS)
     )
+    code_only = _code_only if _code_only is not None else mask_c_strings(clean, mode=LexMode.TS)
     str_consts, obj_consts, zod_consts, arr_consts, obj_raw_consts = collect_local_consts(clean)
     tools: list[ToolSpec] = []
     seen_keys: set[tuple[str, int]] = set()
@@ -123,7 +131,7 @@ def extract_ts_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> l
             tools.append(spec)
 
     # 1. server.registerTool(name, config, handler)
-    for m in _REGISTER_TOOL_RE.finditer(clean):
+    for m in _REGISTER_TOOL_RE.finditer(code_only):
         open_idx = m.end() - 1
         close_idx = find_matching(clean, open_idx, "(", ")", mode=LexMode.TS)
         if close_idx == -1:
@@ -180,7 +188,7 @@ def extract_ts_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> l
         )
 
     # 2. server.tool(name, [desc,] [zodShape,] [annotations,] handler)
-    for m in _TOOL_CALL_RE.finditer(clean):
+    for m in _TOOL_CALL_RE.finditer(code_only):
         if m.group(1).lower() in _NON_TOOL_RECEIVERS:
             continue
         open_idx = m.end() - 1
@@ -233,7 +241,7 @@ def extract_ts_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> l
         )
 
     # 3. server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...] | TOOLS }))
-    for m in _LIST_TOOLS_HANDLER_RE.finditer(clean):
+    for m in _LIST_TOOLS_HANDLER_RE.finditer(code_only):
         open_idx = clean.find("(", m.start())
         close_idx = find_matching(clean, open_idx, "(", ")", mode=LexMode.TS)
         if close_idx == -1:
@@ -335,7 +343,8 @@ def scan_ts_js_mcp_files(
         assert raw is not None
 
         clean = mask_c_comments(raw.replace("\r\n", "\n"), mode=LexMode.TS)
-        sse_match = _DEPRECATED_TS_SSE_RE.search(clean)
+        code_only = mask_c_strings(clean, mode=LexMode.TS)
+        sse_match = _DEPRECATED_TS_SSE_RE.search(code_only)
         if sse_match:
             sse_line = line_of(clean, sse_match.start())
             findings.append(
@@ -353,7 +362,7 @@ def scan_ts_js_mcp_files(
                 )
             )
 
-        tools.extend(extract_ts_tools(raw, rel_path, _clean=clean))
+        tools.extend(extract_ts_tools(raw, rel_path, _clean=clean, _code_only=code_only))
 
     return tools, findings
 

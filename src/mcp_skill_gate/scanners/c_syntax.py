@@ -92,13 +92,13 @@ def _skip_regex_literal(src: str, start: int) -> int:
 
 
 def _match_rust_raw_string_end(src: str, idx: int) -> int:
-    """If a Rust raw string (r\"...\", r#\"...\"#, br#\"...\"#) starts at idx, return end index."""
+    """If a Rust raw string (r"...", r#"..."#, br#"..."#, cr#"..."#) starts at idx, return end."""
     n = len(src)
     # Check preceding char so identifier endings like foo_r"..." are ignored.
     if idx > 0 and (src[idx - 1].isalnum() or src[idx - 1] == "_"):
         return -1
     pos = idx
-    if pos < n and src[pos] == "b":
+    if pos < n and src[pos] in ("b", "c"):
         pos += 1
     if pos >= n or src[pos] != "r":
         return -1
@@ -119,11 +119,11 @@ def _skip_string_literal(src: str, idx: int, mode: LexMode) -> int:
     n = len(src)
     ch = src[idx]
     if mode == LexMode.RUST:
-        if ch in ("r", "b"):
+        if ch in ("r", "b", "c"):
             raw_end = _match_rust_raw_string_end(src, idx)
             if raw_end != -1:
                 return raw_end
-            if ch == "b" and idx + 1 < n and src[idx + 1] == '"':
+            if ch in ("b", "c") and idx + 1 < n and src[idx + 1] == '"':
                 if idx > 0 and (src[idx - 1].isalnum() or src[idx - 1] == "_"):
                     return -1
                 return _skip_quoted(src, idx + 1, '"', allow_escape=True)
@@ -205,6 +205,30 @@ def mask_c_comments(src: str, *, mode: LexMode = LexMode.TS) -> str:
                 i += 1
             continue
         # Regex literal (TS/JS only)
+        if mode == LexMode.TS and ch == "/" and _can_start_regex(src, i):
+            end = _skip_regex_literal(src, i)
+            if end != -1:
+                out.append(src[i:end])
+                i = end
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def mask_c_strings(src: str, *, mode: LexMode = LexMode.TS) -> str:
+    """Replace string/char literals with spaces while preserving offsets and newlines."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    while i < n:
+        str_end = _skip_string_literal(src, i, mode)
+        if str_end != -1:
+            segment = src[i:str_end]
+            out.append("".join("\n" if ch == "\n" else " " for ch in segment))
+            i = str_end
+            continue
+        ch = src[i]
         if mode == LexMode.TS and ch == "/" and _can_start_regex(src, i):
             end = _skip_regex_literal(src, i)
             if end != -1:

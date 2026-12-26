@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import codecs
 import http.client
 import json
 import math
 import os
 import queue
+import re
 import shlex
+import signal
 import subprocess
 import threading
 import time
@@ -72,22 +75,55 @@ def _origin_tuple(parsed: urllib.parse.SplitResult) -> tuple[str, str, int]:
     return (scheme, host, port)
 
 
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _sanitize_surrogates(value: Any) -> Any:
+    if isinstance(value, str):
+        return _SURROGATE_RE.sub("\ufffd", value)
+    if isinstance(value, list):
+        return [_sanitize_surrogates(item) for item in value]
+    if isinstance(value, dict):
+        return {_sanitize_surrogates(k): _sanitize_surrogates(v) for k, v in value.items()}
+    return value
+
+
+def _merge_headers_ci(base: dict[str, str], *overrides: dict[str, str]) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    key_map: dict[str, str] = {}
+    for mapping in (base, *overrides):
+        for k, v in mapping.items():
+            lk = k.lower()
+            prev = key_map.get(lk)
+            if prev is not None and prev != k:
+                merged.pop(prev, None)
+            merged[k] = v
+            key_map[lk] = k
+    return merged
+
+
 def _redact_secrets(text: str, secrets: Iterable[str]) -> str:
     tokens: set[str] = set()
     for raw in secrets:
         if not raw:
             continue
         tokens.add(raw)
-        lower = raw.lower()
-        for prefix in ("bearer ", "basic ", "token "):
-            if lower.startswith(prefix):
-                suffix = raw[len(prefix) :].strip()
-                if len(suffix) >= 4:
-                    tokens.add(suffix)
+        stripped = raw.strip()
+        if stripped:
+            tokens.add(stripped)
+            lower = stripped.lower()
+            for prefix in ("bearer ", "basic ", "token ", "apikey ", "api-key "):
+                if lower.startswith(prefix):
+                    suffix = stripped[len(prefix) :].strip()
+                    if len(suffix) >= 4:
+                        tokens.add(suffix)
+            parts = stripped.split()
+            if len(parts) == 2 and len(parts[1]) >= 6:
+                tokens.add(parts[1])
     if not tokens:
         return text
     out = text
-    for tok in sorted(tokens, key=len, reverse=True):
+    for tok in sorted(tokens, key=lambda t: (-len(t), t)):
         out = out.replace(tok, "[REDACTED]")
     return out
 
@@ -108,9 +144,12 @@ def _reject_non_finite_constant(token: str) -> Any:
 
 def _strict_json_loads(raw: str) -> Any:
     try:
-        return json.loads(raw, parse_constant=_reject_non_finite_constant)
+        parsed = json.loads(raw, parse_constant=_reject_non_finite_constant)
     except json.JSONDecodeError as exc:
         raise LiveProbeError(f"Invalid JSON from MCP server: {exc.msg}.") from exc
+    if "\\u" in raw or any(0xD800 <= ord(c) <= 0xDFFF for c in raw):
+        return _sanitize_surrogates(parsed)
+    return parsed
 
 
 def _validate_timeout(timeout: float) -> float:
@@ -139,7 +178,7 @@ def _validate_header_map(headers: dict[str, str] | None) -> dict[str, str]:
         k = key.strip()
         if not k or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch == ":" for ch in k):
             raise LiveProbeError("Invalid HTTP header name.")
-        clean[k] = _validate_header_value_safe(val, k)
+        clean = _merge_headers_ci(clean, {k: _validate_header_value_safe(val, k)})
     return clean
 
 
@@ -294,23 +333,48 @@ def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
             proc.stdin.close()
     except OSError:
         pass
-    if proc.poll() is not None:
-        return
     try:
-        proc.terminate()
-    except OSError:
-        return
-    try:
-        proc.wait(timeout=1.0)
-    except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=2.0)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+        if proc.poll() is None:
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+            else:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                else:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=2.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                if pipe is not None and not pipe.closed:
+                    pipe.close()
+            except OSError:
+                pass
 
 
 def probe_stdio_mcp(
@@ -333,6 +397,9 @@ def probe_stdio_mcp(
     if env:
         proc_env.update(env)
 
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
     try:
         proc = subprocess.Popen(
             cmd_list,
@@ -342,11 +409,13 @@ def probe_stdio_mcp(
             shell=False,
             cwd=str(cwd) if cwd is not None else None,
             env=proc_env,
+            **popen_kwargs,
         )
     except OSError as exc:
         raise LiveProbeError(f"Failed to start stdio MCP server '{target_label}': {exc}") from exc
 
     stdout_q: queue.Queue[bytes | Exception | None] = queue.Queue()
+    stderr_lock = threading.Lock()
     stderr_chunks: list[bytes] = []
     stderr_len = 0
 
@@ -358,10 +427,11 @@ def probe_stdio_mcp(
                 chunk = proc.stderr.read(4096)
                 if not chunk:
                     break
-                if stderr_len < MAX_STDERR_BYTES:
-                    keep = chunk[: MAX_STDERR_BYTES - stderr_len]
-                    stderr_chunks.append(keep)
-                    stderr_len += len(keep)
+                with stderr_lock:
+                    if stderr_len < MAX_STDERR_BYTES:
+                        keep = chunk[: MAX_STDERR_BYTES - stderr_len]
+                        stderr_chunks.append(keep)
+                        stderr_len += len(keep)
         except OSError:
             pass
 
@@ -435,14 +505,16 @@ def probe_stdio_mcp(
                     f"Live MCP stdio probe timed out waiting for {method}."
                 ) from exc
             if item is None:
-                err_tail = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+                t_err.join(timeout=min(0.2, max(0.0, deadline - time.monotonic())))
+                with stderr_lock:
+                    err_tail = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
                 suffix = f" ({err_tail[:240]})" if err_tail else ""
                 raise LiveProbeError(
                     f"MCP stdio server closed stdout before replying to {method}{suffix}."
                 )
             if isinstance(item, Exception):
                 raise item
-            line = item.decode("utf-8", errors="replace").strip()
+            line = item.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
             if not line:
                 continue
             try:
@@ -542,6 +614,8 @@ def probe_stdio_mcp(
         )
     finally:
         _terminate_process(proc)
+        t_out.join(timeout=0.5)
+        t_err.join(timeout=0.5)
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -578,7 +652,18 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise LiveProbeError("Blocked redirect to URL with embedded credentials.")
         if old_scheme == "https" and new_scheme == "http":
             raise LiveProbeError("Blocked insecure HTTPS-to-HTTP redirect.")
-        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if code in (307, 308) and req.get_method() in ("POST", "DELETE"):
+            new_req = urllib.request.Request(
+                newurl,
+                data=req.data,
+                headers=dict(req.headers),
+                origin_req_host=req.origin_req_host,
+                unverifiable=True,
+                method=req.get_method(),
+            )
+            new_req.unredirected_hdrs = dict(req.unredirected_hdrs)
+        else:
+            new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None and _origin_tuple(old_parsed) != _origin_tuple(new_parsed):
             new_req.headers = {
                 k: v for k, v in new_req.headers.items() if k.lower() not in self._sensitive_headers
@@ -614,12 +699,23 @@ def _extract_jsonrpc_from_sse(
 ) -> dict[str, Any]:
     total = 0
     data_lines: list[str] = []
+    event_type = ""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    read_fn = getattr(resp, "read1", resp.read)
+    buf = ""
+    pending_cr = False
+    first_chunk = True
 
     def _flush_event() -> dict[str, Any] | None:
+        nonlocal event_type
+        cur_event = event_type
+        event_type = ""
         if not data_lines:
             return None
         payload_text = "\n".join(data_lines).strip()
         data_lines.clear()
+        if cur_event and cur_event != "message":
+            return None
         if not payload_text or payload_text == "[DONE]":
             return None
         parsed = _strict_json_loads(payload_text)
@@ -633,24 +729,84 @@ def _extract_jsonrpc_from_sse(
                 return cand
         return None
 
+    def _process_line(line: str) -> dict[str, Any] | None:
+        nonlocal event_type
+        if line == "":
+            return _flush_event()
+        if line.startswith("event:"):
+            val = line[6:]
+            event_type = val[1:] if val.startswith(" ") else val
+        elif line.startswith("data:"):
+            val = line[5:]
+            data_lines.append(val[1:] if val.startswith(" ") else val)
+        return None
+
+    def _consume_text(text: str, *, final: bool = False) -> dict[str, Any] | None:
+        nonlocal buf, pending_cr, first_chunk
+        if first_chunk and text:
+            if text.startswith("\ufeff"):
+                text = text[1:]
+            first_chunk = False
+        if pending_cr:
+            if text.startswith("\n"):
+                text = text[1:]
+            pending_cr = False
+        buf += text
+        i = 0
+        n = len(buf)
+        line_start = 0
+        while i < n:
+            ch = buf[i]
+            if ch == "\n":
+                found = _process_line(buf[line_start:i])
+                if found is not None:
+                    return found
+                i += 1
+                line_start = i
+            elif ch == "\r":
+                found = _process_line(buf[line_start:i])
+                if found is not None:
+                    return found
+                if i + 1 < n:
+                    if buf[i + 1] == "\n":
+                        i += 2
+                    else:
+                        i += 1
+                    line_start = i
+                else:
+                    if not final:
+                        pending_cr = True
+                    i += 1
+                    line_start = i
+            else:
+                i += 1
+        buf = buf[line_start:]
+        if final:
+            if buf:
+                found = _process_line(buf)
+                buf = ""
+                if found is not None:
+                    return found
+            return _flush_event()
+        return None
+
     while True:
         _remaining_time(deadline)
-        raw_line = resp.readline(max_bytes - total + 1)
-        if not raw_line:
-            found = _flush_event()
+        chunk = read_fn(min(65536, max_bytes - total + 1))
+        if not chunk:
+            tail = decoder.decode(b"", final=True)
+            found = _consume_text(tail, final=True)
             if found is not None:
                 return found
             raise LiveProbeError("SSE stream closed before returning matching JSON-RPC response.")
-        total += len(raw_line)
+        total += len(chunk)
         if total > max_bytes:
             raise LiveProbeError(f"MCP HTTP SSE response exceeded {max_bytes} byte limit.")
-        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-        if line == "":
-            found = _flush_event()
+        decoded = decoder.decode(chunk, final=False)
+        if decoded:
+            found = _consume_text(decoded, final=False)
             if found is not None:
                 return found
-        elif line.startswith("data:"):
-            data_lines.append(line[5:].lstrip(" "))
 
 
 def probe_http_mcp(
@@ -662,7 +818,7 @@ def probe_http_mcp(
 ) -> ProbeResult:
     """Connect to a Streamable HTTP MCP endpoint and perform read-only `tools/list`."""
     eff_timeout = _validate_timeout(timeout)
-    _validate_http_url(url)
+    orig_origin = _origin_tuple(_validate_http_url(url))
     extra_headers = _validate_header_map(headers)
     secret_values = list(extra_headers.values())
     target_label = (
@@ -689,16 +845,16 @@ def probe_http_mcp(
         nonlocal session_id
         method = str(payload.get("method") or "")
         _assert_method_allowed(method)
-        req_headers = {
+        proto_headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "User-Agent": f"mcp-skill-gate/{__version__}",
-            **extra_headers,
         }
         if session_id:
-            req_headers["Mcp-Session-Id"] = session_id
+            proto_headers["Mcp-Session-Id"] = session_id
         if protocol_version:
-            req_headers["MCP-Protocol-Version"] = protocol_version
+            proto_headers["MCP-Protocol-Version"] = protocol_version
+        req_headers = _merge_headers_ci(extra_headers, proto_headers)
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         req = urllib.request.Request(url.strip(), data=body, headers=req_headers, method="POST")
         opener = _make_opener()
@@ -706,7 +862,12 @@ def probe_http_mcp(
             with opener.open(req, timeout=_remaining_time(deadline)) as resp:
                 status = getattr(resp, "status", 200)
                 resp_session = resp.headers.get("Mcp-Session-Id")
-                if resp_session and not session_id:
+                final_url = resp.geturl() if hasattr(resp, "geturl") else url.strip()
+                if (
+                    resp_session
+                    and not session_id
+                    and _origin_tuple(urllib.parse.urlsplit(final_url)) == orig_origin
+                ):
                     session_id = _validate_header_value_safe(resp_session.strip(), "Mcp-Session-Id")
                 if not expect_reply:
                     if status not in (200, 202, 204):
@@ -719,7 +880,11 @@ def probe_http_mcp(
                     assert req_id is not None
                     msg = _extract_jsonrpc_from_sse(resp, req_id, deadline)
                     return _validate_jsonrpc_result(msg, method)
-                raw = _read_bounded_bytes(resp, deadline).decode("utf-8", errors="replace")
+                raw = (
+                    _read_bounded_bytes(resp, deadline)
+                    .decode("utf-8", errors="replace")
+                    .lstrip("\ufeff")
+                )
                 if not raw.strip():
                     raise LiveProbeError(f"MCP server returned empty body for {method}.")
                 parsed = _strict_json_loads(raw)
@@ -831,13 +996,13 @@ def probe_http_mcp(
     finally:
         if session_id:
             try:
-                del_headers = {
+                proto_del_headers: dict[str, str] = {
                     "Mcp-Session-Id": session_id,
                     "User-Agent": f"mcp-skill-gate/{__version__}",
-                    **extra_headers,
                 }
                 if protocol_version:
-                    del_headers["MCP-Protocol-Version"] = protocol_version
+                    proto_del_headers["MCP-Protocol-Version"] = protocol_version
+                del_headers = _merge_headers_ci(extra_headers, proto_del_headers)
                 del_req = urllib.request.Request(url.strip(), headers=del_headers, method="DELETE")
                 rem = min(2.0, max(0.5, deadline - time.monotonic()))
                 with _make_opener().open(del_req, timeout=rem):
@@ -846,12 +1011,20 @@ def probe_http_mcp(
                 pass
 
 
-def parse_probe_stdio_command(command_str: str) -> list[str]:
+def parse_probe_stdio_command(command_str: str, *, _posix: bool | None = None) -> list[str]:
     """Parse a `--probe-stdio` command string safely without shell execution."""
+    posix = (os.name != "nt") if _posix is None else _posix
     try:
-        parts = shlex.split(command_str)
+        parts = shlex.split(command_str, posix=posix)
     except ValueError as exc:
         raise LiveProbeError(f"Invalid --probe-stdio command syntax: {exc}") from exc
+    if not posix:
+        cleaned: list[str] = []
+        for part in parts:
+            if len(part) >= 2 and part[0] == part[-1] and part[0] in ('"', "'"):
+                part = part[1:-1]
+            cleaned.append(part)
+        parts = cleaned
     if not parts:
         raise LiveProbeError("--probe-stdio command must not be empty.")
     return parts

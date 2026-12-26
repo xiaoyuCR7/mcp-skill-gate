@@ -83,6 +83,19 @@ _HEADER_SECRET_SEGMENTS = frozenset(
 )
 _AUTH_SCHEME_RE = re.compile(r"^(?:Bearer|Token|Basic)\s+", re.IGNORECASE)
 _JSONC_CONFIG_NAMES = frozenset({".mcp.json", "mcp.json", "settings.json", "mcp_config.json"})
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _sanitize_json_surrogates(value: Any) -> Any:
+    if isinstance(value, str):
+        return _SURROGATE_RE.sub("\ufffd", value)
+    if isinstance(value, list):
+        return [_sanitize_json_surrogates(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _sanitize_json_surrogates(k): _sanitize_json_surrogates(v) for k, v in value.items()
+        }
+    return value
 
 
 def _strip_jsonc(raw: str) -> str:
@@ -478,7 +491,9 @@ def _audit_mcp_servers_config(data: dict[str, Any], rel_path: str, findings: lis
             if not isinstance(proj_servers, dict):
                 continue
             audited_blocks += 1
-            proj_hash = hashlib.sha256(str(proj_path).encode("utf-8")).hexdigest()[:8]
+            proj_hash = hashlib.sha256(
+                str(proj_path).encode("utf-8", errors="replace")
+            ).hexdigest()[:8]
             for server_name, cfg in sorted(proj_servers.items(), key=lambda kv: str(kv[0])):
                 _audit_server_entry(
                     str(server_name),
@@ -580,6 +595,9 @@ class JsonConfigMCPScanner:
                             )
                         )
                     continue
+
+            if "\\u" in raw:
+                data = _sanitize_json_surrogates(data)
 
             if isinstance(data, dict):
                 audited_blocks = _audit_mcp_servers_config(data, rel_path, findings)

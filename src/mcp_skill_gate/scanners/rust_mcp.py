@@ -24,6 +24,7 @@ from mcp_skill_gate.scanners.c_syntax import (
     LexMode,
     find_matching,
     mask_c_comments,
+    mask_c_strings,
     split_top_level,
 )
 
@@ -37,8 +38,8 @@ _RUST_SSE_RE = re.compile(r"\b(?:SseServer::serve|SseServerConfig|transport::sse
 _RUST_SSE_DEF_RE = re.compile(r"\b(?:struct|mod)\s+(?:SseServerConfig|sse_server)\b")
 _RUST_CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 _RUST_CONST_STR_RE = re.compile(
-    r"\b(?:pub\s+)?const\s+([A-Z_][A-Z0-9_]*)\s*:\s*(?:&(?:\'static\s+)?str|String)\s*=\s*"
-    r'(r#*".*?"#*|"[^"\\]*(?:\\.[^"\\]*)*")\s*;',
+    r"\b(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Z_][A-Z0-9_]*)\s*:\s*(?:&(?:\'static\s+)?str|String)\s*=\s*"
+    r'(r(#*)".*?"\3|"[^"\\]*(?:\\.[^"\\]*)*")\s*;',
     re.DOTALL,
 )
 _RUST_STRUCT_RE = re.compile(
@@ -49,8 +50,18 @@ _RUST_TOOL_ATTR_RE = re.compile(r"#\s*\[\s*(?:rmcp\s*::\s*)?tool\s*(?:\(|\]\s*)"
 _RUST_TOOL_NEW_RE = re.compile(r"\b(?:[A-Za-z0-9_:]+::)?Tool::(new|new_with_raw)\s*\(")
 _RUST_TOOL_STRUCT_RE = re.compile(r"\b(?:[A-Za-z0-9_:]+::)?Tool\s*\{")
 _RUST_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_RUST_ESCAPE_RE = re.compile(r"\\(?:(u\{[0-9a-fA-F_]+\})|(x[0-9a-fA-F]{2})|([nrt\\\"']))")
-_RUST_SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
+_RUST_ESCAPE_RE = re.compile(
+    r"\\(?:(\r?\n[ \t]*)|(u\{[0-9a-fA-F_]+\})|(x[0-9a-fA-F]{2})|([nrt0\\\"']))"
+)
+_RUST_SIMPLE_ESCAPES = {
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "0": "\x00",
+    "\\": "\\",
+    '"': '"',
+    "'": "'",
+}
 _RUST_INT_TYPES = frozenset(
     {
         "i8",
@@ -97,17 +108,18 @@ def iter_rust_files(root: Path) -> list[Path]:
     )
 
 
-def _strip_cfg_test_blocks(clean: str) -> str:
+def _strip_cfg_test_blocks(clean: str, code_only: str | None = None) -> str:
     """Replace `#[cfg(test)] mod/fn ... { ... }` bodies with spaces while keeping line numbers."""
+    scan = code_only if code_only is not None else clean
     chars = list(clean)
-    n = len(clean)
-    for m in _RUST_CFG_TEST_RE.finditer(clean):
+    n = len(scan)
+    for m in _RUST_CFG_TEST_RE.finditer(scan):
         pos = m.end()
         while pos < n:
-            while pos < n and clean[pos].isspace():
+            while pos < n and scan[pos].isspace():
                 pos += 1
-            if pos < n and clean[pos] == "#":
-                bracket = clean.find("[", pos)
+            if pos < n and scan[pos] == "#":
+                bracket = scan.find("[", pos)
                 if bracket == -1:
                     break
                 b_end = find_matching(clean, bracket, "[", "]", mode=LexMode.RUST)
@@ -116,8 +128,8 @@ def _strip_cfg_test_blocks(clean: str) -> str:
                 pos = b_end + 1
                 continue
             break
-        brace = clean.find("{", pos)
-        semi = clean.find(";", pos)
+        brace = scan.find("{", pos)
+        semi = scan.find(";", pos)
         if brace == -1 or (semi != -1 and semi < brace):
             continue
         end = find_matching(clean, brace, "{", "}", mode=LexMode.RUST)
@@ -131,8 +143,10 @@ def _strip_cfg_test_blocks(clean: str) -> str:
 
 def _unescape_rust_string(raw: str) -> str:
     def _repl(match: re.Match[str]) -> str:
-        if match.group(1):
-            digits = match.group(1)[2:-1].replace("_", "")
+        if match.group(1) is not None:
+            return ""
+        if match.group(2):
+            digits = match.group(2)[2:-1].replace("_", "")
             if not digits:
                 return match.group(0)
             cp = int(digits, 16)
@@ -141,9 +155,9 @@ def _unescape_rust_string(raw: str) -> str:
                 if (0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF))
                 else match.group(0)
             )
-        if match.group(2):
-            return chr(int(match.group(2)[1:], 16))
-        return _RUST_SIMPLE_ESCAPES.get(match.group(3), match.group(0))
+        if match.group(3):
+            return chr(int(match.group(3)[1:], 16))
+        return _RUST_SIMPLE_ESCAPES.get(match.group(4), match.group(0))
 
     return _RUST_ESCAPE_RE.sub(_repl, raw)
 
@@ -156,6 +170,15 @@ def _eval_rust_str(
     s = expr.strip()
     if not s:
         return None
+    if s.startswith("concat!(") and s.endswith(")"):
+        parts = split_top_level(s[8:-1], sep=",", mode=LexMode.RUST)
+        out: list[str] = []
+        for part in parts:
+            val = _eval_rust_str(part, str_consts, _depth=_depth + 1)
+            if val is None:
+                return None
+            out.append(val)
+        return "".join(out)
     for suffix in (".into()", ".to_string()", ".to_owned()", ".as_str()"):
         if s.endswith(suffix):
             return _eval_rust_str(s[: -len(suffix)], str_consts, _depth=_depth + 1)
@@ -261,16 +284,45 @@ def _extract_leading_doc_comments(raw_lines: list[str], target_line_1based: int)
     return " ".join(d for d in docs if d).strip()
 
 
-def _collect_rust_structs(clean: str, raw_lines: list[str]) -> dict[str, dict[str, Any]]:
+def _extract_doc_attrs_between(raw_slice: str) -> str:
+    docs: list[str] = []
+    for line in raw_slice.splitlines():
+        s = line.strip()
+        if s.startswith("///"):
+            docs.append(s[3:].strip())
+            continue
+        doc_m = re.search(r'#\s*\[\s*doc\s*=\s*"([^"]*)"\s*\]', s)
+        if doc_m:
+            docs.append(doc_m.group(1).strip())
+    return " ".join(d for d in docs if d).strip()
+
+
+def _collect_rust_structs(
+    clean: str, code_only: str, raw_lines: list[str]
+) -> dict[str, dict[str, Any]]:
     structs: dict[str, dict[str, Any]] = {}
-    for m in _RUST_STRUCT_RE.finditer(clean):
+    for m in _RUST_STRUCT_RE.finditer(code_only):
         name = m.group(1)
         open_idx = m.end() - 1
         close_idx = find_matching(clean, open_idx, "{", "}", mode=LexMode.RUST)
         if close_idx == -1:
             continue
-        header_start_line = max(0, line_of(clean, m.start()) - 10)
-        header_text = "\n".join(raw_lines[header_start_line : line_of(clean, m.start())])
+        # Only inspect contiguous attributes/comments directly above `struct`.
+        struct_line = line_of(clean, m.start())
+        header_lines: list[str] = []
+        h_idx = struct_line - 2
+        while h_idx >= 0:
+            hs = raw_lines[h_idx].strip()
+            if not hs:
+                h_idx -= 1
+                continue
+            if hs.startswith(("#[", "///", "//")):
+                header_lines.append(hs)
+                h_idx -= 1
+                continue
+            break
+        header_lines.reverse()
+        header_text = "\n".join(header_lines)
         rename_m = re.search(r'rename_all\s*=\s*"([A-Za-z_-]+)"', header_text)
         rename_all = rename_m.group(1) if rename_m else None
 
@@ -286,33 +338,90 @@ def _collect_rust_structs(clean: str, raw_lines: list[str]) -> dict[str, dict[st
 
         properties: dict[str, dict[str, Any]] = {}
         required: list[str] = []
-        pending_attrs: list[str] = []
-        pending_docs: list[str] = []
-        for line in inner_raw.splitlines():
-            s = line.strip()
-            if not s:
+        # Split top-level struct fields respecting <...>, (...), [...], {...}, and strings.
+        entries: list[str] = []
+        cur_start = 0
+        dp = db = dk = da = 0
+        i = 0
+        n_inner = len(inner_raw)
+        while i < n_inner:
+            ch = inner_raw[i]
+            if ch == "/" and i + 1 < n_inner and inner_raw[i + 1] == "/":
+                nl = inner_raw.find("\n", i)
+                if nl == -1:
+                    break
+                i = nl + 1
                 continue
-            if s.startswith("///"):
-                pending_docs.append(s[3:].strip())
+            if ch == '"':
+                i += 1
+                while i < n_inner:
+                    if inner_raw[i] == "\\" and i + 1 < n_inner:
+                        i += 2
+                        continue
+                    i += 1
+                    if inner_raw[i - 1] == '"':
+                        break
                 continue
-            if s.startswith("//"):
+            if ch == "(":
+                dp += 1
+            elif ch == ")":
+                dp = max(0, dp - 1)
+            elif ch == "{":
+                db += 1
+            elif ch == "}":
+                db = max(0, db - 1)
+            elif ch == "[":
+                dk += 1
+            elif ch == "]":
+                dk = max(0, dk - 1)
+            elif ch == "<":
+                da += 1
+            elif ch == ">":
+                da = max(0, da - 1)
+            elif ch == "," and dp == 0 and db == 0 and dk == 0 and da == 0:
+                entries.append(inner_raw[cur_start:i])
+                cur_start = i + 1
+            i += 1
+        if cur_start < n_inner:
+            entries.append(inner_raw[cur_start:])
+
+        for entry in entries:
+            pending_attrs: list[str] = []
+            pending_docs: list[str] = []
+            decl_lines: list[str] = []
+            for line in entry.splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                if s.startswith("///"):
+                    pending_docs.append(s[3:].strip())
+                    continue
+                if s.startswith("//"):
+                    continue
+                if s.startswith("#["):
+                    pending_attrs.append(s)
+                    continue
+                decl_lines.append(s)
+            decl = " ".join(decl_lines).strip()
+            if not decl:
                 continue
-            if s.startswith("#["):
-                pending_attrs.append(s)
-                continue
+            # Also handle trailing inline attribute placed before field on same line.
+            while decl.startswith("#["):
+                b_close = find_matching(decl, 1, "[", "]", mode=LexMode.RUST)
+                if b_close == -1:
+                    break
+                pending_attrs.append(decl[: b_close + 1])
+                decl = decl[b_close + 1 :].strip()
             fm = re.match(
-                r"^(?:pub(?:\([^)]*\))?\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,}]+)",
-                s,
+                r"^(?:pub(?:\([^)]*\))?\s+)?(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$",
+                decl,
+                re.DOTALL,
             )
             if not fm:
-                pending_attrs.clear()
-                pending_docs.clear()
                 continue
             fname, ftype = fm.group(1), fm.group(2).strip().rstrip(",").strip()
             attr_blob = " ".join(pending_attrs)
             if re.search(r"\bskip\b|\bskip_deserializing\b", attr_blob):
-                pending_attrs.clear()
-                pending_docs.clear()
                 continue
             ren_m = re.search(r'rename\s*=\s*"([^"]+)"', attr_blob)
             prop_name = ren_m.group(1) if ren_m else _rename_field(fname, rename_all)
@@ -334,8 +443,6 @@ def _collect_rust_structs(clean: str, raw_lines: list[str]) -> dict[str, dict[st
             properties[prop_name] = prop
             if not is_opt and not has_default:
                 required.append(prop_name)
-            pending_attrs.clear()
-            pending_docs.clear()
 
         structs[name] = {
             "type": "object",
@@ -345,20 +452,91 @@ def _collect_rust_structs(clean: str, raw_lines: list[str]) -> dict[str, dict[st
     return structs
 
 
-def _parse_json_macro(expr: str) -> dict[str, Any] | None:
-    """Safely parse a `serde_json::json!({ ... })` macro literal into a Python dict."""
-    m = re.search(r"\bjson!\s*\(", expr)
+def _strip_json_trailing_commas(text: str) -> str:
+    """Remove trailing commas before `}` or `]` outside double-quoted JSON strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+            if j < n and text[j] in ("}", "]"):
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _schema_from_rust_type_expr(
+    type_name: str,
+    structs: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    cleaned = type_name.strip()
+    if not cleaned:
+        return None
+    short = cleaned.split("<", 1)[0].strip().rsplit("::", 1)[-1]
+    if short in structs:
+        return json.loads(json.dumps(structs[short]))
+    jtype, _ = _map_rust_type(cleaned)
+    if jtype is not None:
+        return {"type": jtype}
+    return None
+
+
+def _parse_json_macro(
+    expr: str,
+    structs: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Safely parse `serde_json::json!({ ... })` / `json!{ ... }` or schema helper calls."""
+    if structs:
+        m_helper = re.search(
+            r"\b(?:cached_schema_for_type|schema_for_type)\s*::\s*<(.+)>\s*\(\s*\)",
+            expr,
+            re.DOTALL,
+        )
+        if m_helper:
+            return _schema_from_rust_type_expr(m_helper.group(1), structs)
+        m_mac = re.search(r"\bschema_for!\s*\(\s*([^)]+)\s*\)", expr)
+        if m_mac:
+            return _schema_from_rust_type_expr(m_mac.group(1), structs)
+    m = re.search(r"\bjson!\s*([({])", expr)
     if not m:
         return None
+    delim = m.group(1)
     open_idx = m.end() - 1
-    close_idx = find_matching(expr, open_idx, "(", ")", mode=LexMode.RUST)
-    if close_idx == -1:
-        return None
-    inner = expr[open_idx + 1 : close_idx].strip()
+    if delim == "(":
+        close_idx = find_matching(expr, open_idx, "(", ")", mode=LexMode.RUST)
+        if close_idx == -1:
+            return None
+        inner = expr[open_idx + 1 : close_idx].strip()
+    else:
+        close_idx = find_matching(expr, open_idx, "{", "}", mode=LexMode.RUST)
+        if close_idx == -1:
+            return None
+        inner = expr[open_idx : close_idx + 1].strip()
     if not inner.startswith("{"):
         return None
-    # Strip trailing commas before } or ] outside strings for strict JSON parsing.
-    cleaned = re.sub(r",(\s*[}\]])", r"\1", inner)
+    cleaned = _strip_json_trailing_commas(inner)
     try:
         parsed = json.loads(cleaned)
         return parsed if isinstance(parsed, dict) else None
@@ -419,6 +597,25 @@ def _parse_rust_annotations_expr(expr: str) -> dict[str, Any]:
     return out
 
 
+def _strip_rust_param_attrs(p: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(p)
+    while i < n:
+        if p[i] == "#":
+            j = i + 1
+            while j < n and p[j].isspace():
+                j += 1
+            if j < n and p[j] == "[":
+                b_close = find_matching(p, j, "[", "]", mode=LexMode.RUST)
+                if b_close != -1:
+                    i = b_close + 1
+                    continue
+        out.append(p[i])
+        i += 1
+    return "".join(out).strip()
+
+
 def _split_rust_param(p_clean: str) -> tuple[str, str] | None:
     """Split a Rust function parameter on the top-level single ':' (ignoring '::')."""
     dp = db = dk = da = 0
@@ -466,7 +663,7 @@ def _infer_rust_fn_schemas(
             continue
         desc_m = re.search(r'schemars\s*\(\s*description\s*=\s*"([^"]+)"', p)
         p_desc = desc_m.group(1) if desc_m else None
-        p_clean = re.sub(r"#\[[^\]]*\]", "", p).strip()
+        p_clean = _strip_rust_param_attrs(p)
         split_res = _split_rust_param(p_clean)
         if split_res is None:
             continue
@@ -478,8 +675,8 @@ def _infer_rust_fn_schemas(
     input_schema: dict[str, Any]
     if not tool_params:
         input_schema = {"type": "object", "properties": {}, "additionalProperties": False}
-    elif len(tool_params) == 1 and "Parameters<" in tool_params[0][1]:
-        inner_m = re.search(r"Parameters\s*<(.+)>\s*$", tool_params[0][1], re.DOTALL)
+    elif len(tool_params) == 1 and re.search(r"\bParameters\s*<", tool_params[0][1]):
+        inner_m = re.search(r"\bParameters\s*<(.+)>\s*$", tool_params[0][1], re.DOTALL)
         inner_t = inner_m.group(1).strip() if inner_m else ""
         short = inner_t.split("<", 1)[0].strip().rsplit("::", 1)[-1]
         if short in ("JsonObject", "Map", "HashMap", "BTreeMap"):
@@ -501,24 +698,27 @@ def _infer_rust_fn_schemas(
                 prop["type"] = jtype
             if pdesc:
                 prop["description"] = pdesc
-            clean_name = pname.split()[-1]
+            clean_name = pname.split()[-1].removeprefix("r#")
             props[clean_name] = prop
             if not is_opt:
                 req.append(clean_name)
         input_schema = {"type": "object", "properties": props, "required": req}
 
     output_schema: Any = None
-    json_ret_m = re.search(r"\bJson\s*<([^>,]+)>", ret_text)
+    json_ret_m = re.search(r"\bJson\s*<", ret_text)
     if json_ret_m:
-        ret_short = json_ret_m.group(1).strip().rsplit("::", 1)[-1]
+        a_open = json_ret_m.end() - 1
+        a_close = find_matching(ret_text, a_open, "<", ">", mode=LexMode.RUST)
+        ret_inner = ret_text[a_open + 1 : a_close].strip() if a_close != -1 else ""
+        ret_short = ret_inner.split("<", 1)[0].strip().rsplit("::", 1)[-1]
         if ret_short in structs:
             output_schema = json.loads(json.dumps(structs[ret_short]))
-        else:
+        elif ret_short:
             output_schema = {"type": "object"}
     return input_schema, output_schema
 
 
-def _skip_rust_attrs_to_fn(clean: str, start: int) -> tuple[re.Match[str], int] | None:
+def _skip_rust_attrs_to_fn(clean: str, start: int) -> tuple[str, int] | None:
     """Advance past trailing #[...] attributes to match `fn <name>` (returning None for impl)."""
     pos = start
     n = len(clean)
@@ -538,27 +738,48 @@ def _skip_rust_attrs_to_fn(clean: str, start: int) -> tuple[re.Match[str], int] 
     if re.match(r"impl\b", clean[pos:]):
         return None
     fn_m = re.match(
-        r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(",
+        r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*",
         clean[pos:],
     )
-    return (fn_m, pos) if fn_m is not None else None
+    if fn_m is None:
+        return None
+    fn_name = fn_m.group(1)
+    cursor = pos + fn_m.end()
+    if cursor < n and clean[cursor] == "<":
+        g_close = find_matching(clean, cursor, "<", ">", mode=LexMode.RUST)
+        if g_close == -1:
+            return None
+        cursor = g_close + 1
+        while cursor < n and clean[cursor].isspace():
+            cursor += 1
+    if cursor >= n or clean[cursor] != "(":
+        return None
+    return fn_name, cursor
 
 
-def extract_rust_tools(raw: str, rel_path: str, *, _clean: str | None = None) -> list[ToolSpec]:
+def extract_rust_tools(
+    raw: str,
+    rel_path: str,
+    *,
+    _clean: str | None = None,
+    _code_only: str | None = None,
+) -> list[ToolSpec]:
     """Extract ToolSpec definitions from a Rust MCP server source string."""
     normalized = raw.replace("\r\n", "\n")
     raw_lines = normalized.splitlines()
     clean = _clean if _clean is not None else mask_c_comments(normalized, mode=LexMode.RUST)
-    if not _RUST_MCP_CONTEXT_RE.search(clean):
+    code_only = _code_only if _code_only is not None else mask_c_strings(clean, mode=LexMode.RUST)
+    if not _RUST_MCP_CONTEXT_RE.search(code_only):
         return []
-    clean = _strip_cfg_test_blocks(clean)
+    clean = _strip_cfg_test_blocks(clean, code_only=code_only)
+    code_only = _strip_cfg_test_blocks(code_only, code_only=code_only)
 
     str_consts: dict[str, str] = {}
     for m in _RUST_CONST_STR_RE.finditer(clean):
         val = _eval_rust_str(m.group(2))
         if val is not None:
             str_consts.setdefault(m.group(1), val)
-    structs = _collect_rust_structs(clean, raw_lines)
+    structs = _collect_rust_structs(clean, code_only, raw_lines)
 
     tools: list[ToolSpec] = []
     seen: set[tuple[str, int]] = set()
@@ -570,7 +791,7 @@ def extract_rust_tools(raw: str, rel_path: str, *, _clean: str | None = None) ->
             tools.append(spec)
 
     # 1. rmcp #[tool(...)] and bare #[tool] attribute macros on functions
-    for m in _RUST_TOOL_ATTR_RE.finditer(clean):
+    for m in _RUST_TOOL_ATTR_RE.finditer(code_only):
         matched_text = m.group(0)
         if "(" in matched_text:
             open_idx = m.end() - 1
@@ -588,17 +809,15 @@ def extract_rust_tools(raw: str, rel_path: str, *, _clean: str | None = None) ->
             attr_body = ""
         if attr_body in ("tool_box", "tool_router"):
             continue
-        fn_hit = _skip_rust_attrs_to_fn(clean, bracket_close + 1)
+        fn_hit = _skip_rust_attrs_to_fn(code_only, bracket_close + 1)
         if not fn_hit:
             continue
-        fn_m, fn_abs_offset = fn_hit
-        fn_name = fn_m.group(1)
-        p_open = fn_abs_offset + len(fn_m.group(0)) - 1
+        fn_name, p_open = fn_hit
         p_close = find_matching(clean, p_open, "(", ")", mode=LexMode.RUST)
         params_text = clean[p_open + 1 : p_close] if p_close != -1 else ""
         ret_text = ""
         if p_close != -1:
-            body_brace = clean.find("{", p_close + 1)
+            body_brace = code_only.find("{", p_close + 1)
             ret_text = clean[p_close + 1 : body_brace] if body_brace != -1 else ""
 
         kv, annotations = _parse_rust_attr_args(attr_body, str_consts)
@@ -608,13 +827,18 @@ def extract_rust_tools(raw: str, rel_path: str, *, _clean: str | None = None) ->
         if not desc:
             attr_line = line_of(clean, m.start())
             desc = _extract_leading_doc_comments(raw_lines, attr_line)
+        if not desc:
+            between_start = line_of(clean, bracket_close + 1)
+            fn_line = line_of(clean, p_open)
+            between_raw = "\n".join(raw_lines[between_start - 1 : fn_line])
+            desc = _extract_doc_attrs_between(between_raw)
 
         input_schema: dict[str, Any] | None = None
         output_schema: Any = None
         if "input_schema" in kv:
-            input_schema = _parse_json_macro(kv["input_schema"])
+            input_schema = _parse_json_macro(kv["input_schema"], structs)
         if "output_schema" in kv:
-            output_schema = _parse_json_macro(kv["output_schema"])
+            output_schema = _parse_json_macro(kv["output_schema"], structs)
         inf_in, inf_out = _infer_rust_fn_schemas(params_text, ret_text, structs)
         if input_schema is None:
             input_schema = inf_in
@@ -636,7 +860,7 @@ def extract_rust_tools(raw: str, rel_path: str, *, _clean: str | None = None) ->
         )
 
     # 2. Manual Tool::new(...) / Tool::new_with_raw(...) + chained builders
-    for m in _RUST_TOOL_NEW_RE.finditer(clean):
+    for m in _RUST_TOOL_NEW_RE.finditer(code_only):
         open_idx = m.end() - 1
         close_idx = find_matching(clean, open_idx, "(", ")", mode=LexMode.RUST)
         if close_idx == -1:
@@ -648,35 +872,66 @@ def extract_rust_tools(raw: str, rel_path: str, *, _clean: str | None = None) ->
         if not tool_name:
             continue
         desc = _eval_rust_str(args[1], str_consts) or ""
-        input_schema = _parse_json_macro(args[2])
+        input_schema = _parse_json_macro(args[2], structs)
         title: str | None = None
         annotations: dict[str, Any] = {}
         output_schema: Any = None
 
-        # Scan chained `.with_*(...)` calls after Tool::new(...)
+        # Scan chained `.with_*(...)` / `.annotate(...)` calls after Tool::new(...)
         tail_pos = close_idx + 1
-        while tail_pos < len(clean):
+        while tail_pos < len(code_only):
             ws_pos = tail_pos
-            while ws_pos < len(clean) and clean[ws_pos].isspace():
+            while ws_pos < len(code_only) and code_only[ws_pos].isspace():
                 ws_pos += 1
             cm = re.match(
-                r"\.(with_title|with_annotations|with_output_schema|with_raw_output_schema)\s*\(",
-                clean[ws_pos:],
+                r"\.(with_title|with_annotations|annotate|with_input_schema|"
+                r"with_output_schema|with_raw_output_schema|with_icons|with_meta)\s*",
+                code_only[ws_pos:],
             )
             if not cm:
                 break
-            c_open = ws_pos + cm.end() - 1
+            meth = cm.group(1)
+            cursor = ws_pos + cm.end()
+            turbo_type: str | None = None
+            if cursor + 2 <= len(code_only) and code_only[cursor : cursor + 2] == "::":
+                t_pos = cursor + 2
+                while t_pos < len(code_only) and code_only[t_pos].isspace():
+                    t_pos += 1
+                if t_pos < len(code_only) and code_only[t_pos] == "<":
+                    t_close = find_matching(code_only, t_pos, "<", ">", mode=LexMode.RUST)
+                    if t_close == -1:
+                        break
+                    turbo_type = clean[t_pos + 1 : t_close].strip()
+                    cursor = t_close + 1
+                    while cursor < len(code_only) and code_only[cursor].isspace():
+                        cursor += 1
+            if cursor >= len(code_only) or code_only[cursor] != "(":
+                break
+            c_open = cursor
             c_close = find_matching(clean, c_open, "(", ")", mode=LexMode.RUST)
             if c_close == -1:
                 break
             inner = clean[c_open + 1 : c_close].strip()
-            meth = cm.group(1)
             if meth == "with_title":
                 title = _eval_rust_str(inner, str_consts)
-            elif meth == "with_annotations":
+            elif meth in ("with_annotations", "annotate"):
                 annotations.update(_parse_rust_annotations_expr(inner))
+            elif meth == "with_input_schema":
+                if turbo_type:
+                    sch = _schema_from_rust_type_expr(turbo_type, structs)
+                    if sch is not None:
+                        input_schema = sch
+                else:
+                    parsed = _parse_json_macro(inner, structs)
+                    if parsed is not None:
+                        input_schema = parsed
             elif meth in ("with_output_schema", "with_raw_output_schema"):
-                output_schema = _parse_json_macro(inner)
+                if turbo_type:
+                    sch = _schema_from_rust_type_expr(turbo_type, structs)
+                    if sch is not None:
+                        output_schema = sch
+                else:
+                    output_schema = _parse_json_macro(inner, structs)
             tail_pos = c_close + 1
 
         _append(
@@ -694,7 +949,7 @@ def extract_rust_tools(raw: str, rel_path: str, *, _clean: str | None = None) ->
         )
 
     # 3. Manual Tool { ... } struct literals
-    for m in _RUST_TOOL_STRUCT_RE.finditer(clean):
+    for m in _RUST_TOOL_STRUCT_RE.finditer(code_only):
         open_idx = m.end() - 1
         close_idx = find_matching(clean, open_idx, "{", "}", mode=LexMode.RUST)
         if close_idx == -1:
@@ -714,10 +969,12 @@ def extract_rust_tools(raw: str, rel_path: str, *, _clean: str | None = None) ->
         title = _eval_rust_str(fields.get("title", ""), str_consts)
         desc = _eval_rust_str(fields.get("description", ""), str_consts) or ""
         input_schema = (
-            _parse_json_macro(fields["input_schema"]) if "input_schema" in fields else None
+            _parse_json_macro(fields["input_schema"], structs) if "input_schema" in fields else None
         )
         output_schema = (
-            _parse_json_macro(fields["output_schema"]) if "output_schema" in fields else None
+            _parse_json_macro(fields["output_schema"], structs)
+            if "output_schema" in fields
+            else None
         )
         annotations = (
             _parse_rust_annotations_expr(fields["annotations"]) if "annotations" in fields else {}
@@ -768,15 +1025,16 @@ def scan_rust_mcp_files(
         assert raw is not None
         normalized = raw.replace("\r\n", "\n")
         clean = mask_c_comments(normalized, mode=LexMode.RUST)
-        if not _RUST_MCP_CONTEXT_RE.search(clean) and not _RUST_SSE_RE.search(clean):
+        code_only = mask_c_strings(clean, mode=LexMode.RUST)
+        if not _RUST_MCP_CONTEXT_RE.search(code_only) and not _RUST_SSE_RE.search(code_only):
             continue
-        clean_no_tests = _strip_cfg_test_blocks(clean)
+        code_no_tests = _strip_cfg_test_blocks(code_only, code_only=code_only)
         sse_lines: list[int] = []
-        for match in _RUST_SSE_RE.finditer(clean_no_tests):
-            prefix = clean_no_tests[max(0, match.start() - 16) : match.start()]
+        for match in _RUST_SSE_RE.finditer(code_no_tests):
+            prefix = code_no_tests[max(0, match.start() - 16) : match.start()]
             if _RUST_SSE_DEF_RE.search(prefix + match.group(0)):
                 continue
-            sse_lines.append(line_of(clean_no_tests, match.start()))
+            sse_lines.append(line_of(code_no_tests, match.start()))
         if sse_lines:
             findings.append(
                 Finding(
@@ -792,7 +1050,7 @@ def scan_rust_mcp_files(
                     suggestion="Migrate from SSE transport to Streamable HTTP.",
                 )
             )
-        tools.extend(extract_rust_tools(normalized, rel_path, _clean=clean))
+        tools.extend(extract_rust_tools(normalized, rel_path, _clean=clean, _code_only=code_only))
 
     return tools, findings
 

@@ -15,6 +15,7 @@ from mcp_skill_gate.reporters._common import (
     _format_cost_delta,
     _format_finding_loc,
     _paint,
+    _sanitize_utf8,
     _sort_findings,
 )
 
@@ -116,7 +117,7 @@ def format_terminal(
         else:
             lines.append(_paint("No static issues detected.", _GREEN, color))
 
-    return "\n".join(lines)
+    return _sanitize_utf8("\n".join(lines))
 
 
 def format_eval_terminal(report: EvalReport, *, color: bool = True) -> str:
@@ -171,7 +172,7 @@ def format_eval_terminal(report: EvalReport, *, color: bool = True) -> str:
         )
         for msg in r.failures:
             lines.append(_paint(f"  -> {msg}", _RED, color))
-    return "\n".join(lines)
+    return _sanitize_utf8("\n".join(lines))
 
 
 def format_diff_terminal(report: DiffReport, *, color: bool = True) -> str:
@@ -289,4 +290,4 @@ def format_diff_terminal(report: DiffReport, *, color: bool = True) -> str:
             lines.append(
                 f"  ~ {am.case_id} ({am.tool}): {am.baseline_args!r} -> {am.candidate_args!r}"
             )
-    return "\n".join(lines)
+    return _sanitize_utf8("\n".join(lines))

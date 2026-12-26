@@ -8,6 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from mcp_skill_gate.models import Finding
+from mcp_skill_gate.scanners.c_syntax import (
+    LexMode,
+    _can_start_regex,
+    _skip_regex_literal,
+    _skip_string_literal,
+)
 
 _TS_JS_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"})
 _C_STYLE_SUFFIXES = _TS_JS_SUFFIXES | frozenset({".go", ".rs"})
@@ -157,6 +163,42 @@ class _FileDirectives:
                     scan = found_dec - 1
                     continue
                 break
+        # For Rust, walk upward across contiguous attributes/comments, and when line is
+        # an attribute (e.g. #[tool(...)]), also check the directly attached `fn` header line.
+        if self.suffix == ".rs" and 1 <= line <= len(self.lines):
+            idx = line - 1
+            scan = idx - 1
+            while scan >= 0:
+                stripped = self.lines[scan].strip()
+                if not stripped:
+                    break
+                if stripped.startswith(("#[", "///")):
+                    if self._line_matches(scan + 1, rid):
+                        return True
+                    scan -= 1
+                    continue
+                if stripped.startswith("//"):
+                    direct = self.line_ignores.get(scan + 1)
+                    if direct and self._matches_set(direct, rid):
+                        return True
+                    scan -= 1
+                    continue
+                break
+            if self.lines[idx].strip().startswith("#["):
+                scan = idx + 1
+                while scan < len(self.lines):
+                    stripped = self.lines[scan].strip()
+                    if not stripped:
+                        break
+                    if stripped.startswith(("#[", "///")):
+                        if self._line_matches(scan + 1, rid):
+                            return True
+                        scan += 1
+                        continue
+                    if re.match(r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\b", stripped):
+                        if self._line_matches(scan + 1, rid):
+                            return True
+                    break
         return False
 
 
@@ -272,6 +314,77 @@ def _extract_code_comment(line: str, marker: str, *, suffix: str = "") -> tuple[
     return None, False
 
 
+def _extract_c_style_comments(src: str, mode: LexMode) -> list[tuple[int, str, bool]]:
+    """Return (line_no, comment_text, is_comment_only) outside strings, raw strings, and regexes."""
+    results: list[tuple[int, str, bool]] = []
+    n = len(src)
+    i = 0
+    line_no = 1
+    line_start = 0
+
+    def _is_prefix_blank(pos: int) -> bool:
+        return src[line_start:pos].strip() == ""
+
+    while i < n:
+        str_end = _skip_string_literal(src, i, mode)
+        if str_end != -1:
+            segment = src[i:str_end]
+            nl_count = segment.count("\n")
+            if nl_count:
+                line_no += nl_count
+                line_start = i + segment.rfind("\n") + 1
+            i = str_end
+            continue
+        ch = src[i]
+        if ch == "\n":
+            line_no += 1
+            i += 1
+            line_start = i
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            c_start = i
+            c_line = line_no
+            comment_only = _is_prefix_blank(c_start)
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            results.append((c_line, src[c_start:i], comment_only))
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            c_start = i
+            c_line = line_no
+            comment_only_start = _is_prefix_blank(c_start)
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                c = src[i]
+                if c == "\n":
+                    line_no += 1
+                    i += 1
+                    line_start = i
+                    continue
+                if mode == LexMode.RUST and c == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                    continue
+                if c == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                    continue
+                i += 1
+            end_nl = src.find("\n", i)
+            suffix_blank = (src[i:end_nl] if end_nl != -1 else src[i:]).strip() == ""
+            results.append((c_line, src[c_start:i], comment_only_start and suffix_blank))
+            continue
+        if mode == LexMode.TS and ch == "/" and _can_start_regex(src, i):
+            r_end = _skip_regex_literal(src, i)
+            if r_end != -1:
+                i = r_end
+                continue
+        i += 1
+    return results
+
+
 def _parse_file_directives(path: Path) -> _FileDirectives:
     suffix = path.suffix.lower()
     if suffix not in _MD_SUFFIXES and suffix != ".py" and suffix not in _C_STYLE_SUFFIXES:
@@ -281,7 +394,8 @@ def _parse_file_directives(path: Path) -> _FileDirectives:
     except (OSError, UnicodeDecodeError):
         return _FileDirectives(suffix=suffix)
 
-    lines = raw.replace("\r\n", "\n").splitlines()
+    normalized = raw.replace("\r\n", "\n")
+    lines = normalized.splitlines()
     parsed = _FileDirectives(suffix=suffix, lines=lines)
     # Track open disable blocks: list of (start_line, rules_set)
     open_disables: list[tuple[int, frozenset[str]]] = []
@@ -329,50 +443,12 @@ def _parse_file_directives(path: Path) -> _FileDirectives:
                         remaining.append((start_l, leftover))
             open_disables[:] = remaining
 
-    md_fence: tuple[str, int] | None = None
-    for idx, line in enumerate(lines):
-        line_no = idx + 1
-        if suffix in _MD_SUFFIXES:
-            fence_match = _FENCE_OPEN_RE.match(line)
-            if md_fence is None:
-                if fence_match:
-                    ticks, info = fence_match.group(1), fence_match.group(2)
-                    if not (ticks[0] == "`" and "`" in info):
-                        md_fence = (ticks[0], len(ticks))
-                        continue
-            else:
-                fence_char, fence_len = md_fence
-                if (
-                    fence_match
-                    and fence_match.group(1)[0] == fence_char
-                    and len(fence_match.group(1)) >= fence_len
-                    and not fence_match.group(2).strip()
-                ):
-                    md_fence = None
-                continue
-            only_m = _MD_ONLY_COMMENT_RE.match(line)
-            if only_m:
-                directive = _parse_directive(only_m.group(1))
-                if directive:
-                    _apply_directive(line_no, directive[0], directive[1], comment_only=True)
-                    continue
-            for m in _MD_COMMENT_RE.finditer(line):
-                directive = _parse_directive(m.group(1))
-                if directive:
-                    _apply_directive(line_no, directive[0], directive[1], comment_only=False)
-        elif suffix == ".py":
-            comment, comment_only = _extract_code_comment(line, "#", suffix=suffix)
-            if comment is not None:
-                m = _PY_DIRECTIVE_RE.search(comment)
-                if m:
-                    directive = _parse_directive(m.group(1))
-                    if directive:
-                        _apply_directive(
-                            line_no, directive[0], directive[1], comment_only=comment_only
-                        )
-        elif suffix in _C_STYLE_SUFFIXES:
-            comment, comment_only = _extract_code_comment(line, "//", suffix=suffix)
-            if comment is not None:
+    if suffix in _C_STYLE_SUFFIXES:
+        lex_mode = (
+            LexMode.GO if suffix == ".go" else (LexMode.RUST if suffix == ".rs" else LexMode.TS)
+        )
+        for line_no, comment, comment_only in _extract_c_style_comments(normalized, lex_mode):
+            if comment.startswith("//"):
                 m = _JS_LINE_DIRECTIVE_RE.search(comment)
                 if m:
                     directive = _parse_directive(m.group(1))
@@ -380,13 +456,53 @@ def _parse_file_directives(path: Path) -> _FileDirectives:
                         _apply_directive(
                             line_no, directive[0], directive[1], comment_only=comment_only
                         )
-                        continue
-            stripped = line.strip()
-            for bm in _JS_BLOCK_COMMENT_RE.finditer(line):
-                directive = _parse_directive(bm.group(1))
+            elif comment.startswith("/*"):
+                body = comment[2:-2] if comment.endswith("*/") else comment[2:]
+                directive = _parse_directive(body.strip())
                 if directive:
-                    block_only = stripped == bm.group(0)
-                    _apply_directive(line_no, directive[0], directive[1], comment_only=block_only)
+                    _apply_directive(line_no, directive[0], directive[1], comment_only=comment_only)
+    else:
+        md_fence: tuple[str, int] | None = None
+        for idx, line in enumerate(lines):
+            line_no = idx + 1
+            if suffix in _MD_SUFFIXES:
+                fence_match = _FENCE_OPEN_RE.match(line)
+                if md_fence is None:
+                    if fence_match:
+                        ticks, info = fence_match.group(1), fence_match.group(2)
+                        if not (ticks[0] == "`" and "`" in info):
+                            md_fence = (ticks[0], len(ticks))
+                            continue
+                else:
+                    fence_char, fence_len = md_fence
+                    if (
+                        fence_match
+                        and fence_match.group(1)[0] == fence_char
+                        and len(fence_match.group(1)) >= fence_len
+                        and not fence_match.group(2).strip()
+                    ):
+                        md_fence = None
+                    continue
+                only_m = _MD_ONLY_COMMENT_RE.match(line)
+                if only_m:
+                    directive = _parse_directive(only_m.group(1))
+                    if directive:
+                        _apply_directive(line_no, directive[0], directive[1], comment_only=True)
+                        continue
+                for m in _MD_COMMENT_RE.finditer(line):
+                    directive = _parse_directive(m.group(1))
+                    if directive:
+                        _apply_directive(line_no, directive[0], directive[1], comment_only=False)
+            elif suffix == ".py":
+                comment, comment_only = _extract_code_comment(line, "#", suffix=suffix)
+                if comment is not None:
+                    m = _PY_DIRECTIVE_RE.search(comment)
+                    if m:
+                        directive = _parse_directive(m.group(1))
+                        if directive:
+                            _apply_directive(
+                                line_no, directive[0], directive[1], comment_only=comment_only
+                            )
 
     total_lines = len(lines)
     for start_l, active_rules in open_disables:
