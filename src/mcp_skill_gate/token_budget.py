@@ -83,9 +83,7 @@ def audit_token_budget(
         bucket = scope_stats.setdefault(scope, {"tools": 0, "skills": 0, "tokens": 0})
         bucket["tools"] += 1
         bucket["tokens"] += tok
-        ranked_items.append(
-            {"kind": "tool", "name": tool.name, "path": tool.path, "tokens": tok}
-        )
+        ranked_items.append({"kind": "tool", "name": tool.name, "path": tool.path, "tokens": tok})
         if tok > tool_warn_threshold:
             findings.append(
                 Finding(
@@ -130,9 +128,7 @@ def audit_token_budget(
             "skills": stats["skills"],
             "tokens": stats["tokens"],
         }
-        for scope, stats in sorted(
-            scope_stats.items(), key=lambda kv: (-kv[1]["tokens"], kv[0])
-        )
+        for scope, stats in sorted(scope_stats.items(), key=lambda kv: (-kv[1]["tokens"], kv[0]))
     ]
 
     for entry in by_scope:

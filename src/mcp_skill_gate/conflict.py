@@ -101,9 +101,7 @@ def tokenize(text: str) -> list[str]:
     spaced = CAMEL_SPLIT_RE.sub(r"\1 \2", text)
     raw_tokens = TOKEN_SPLIT_RE.split(spaced.lower())
     tokens = [
-        tok
-        for tok in raw_tokens
-        if len(tok) >= 2 and not tok.isdigit() and tok not in STOPWORDS
+        tok for tok in raw_tokens if len(tok) >= 2 and not tok.isdigit() and tok not in STOPWORDS
     ]
     for run in _CJK_RUN_RE.findall(text):
         if len(run) >= 2:
@@ -177,29 +175,75 @@ _CRUD_VERB_FAMILIES: dict[str, str] = {
     **{
         v: "read"
         for v in (
-            "get", "list", "read", "fetch", "find", "search", "query",
-            "show", "describe", "inspect", "view", "check", "count", "head", "stat",
+            "get",
+            "list",
+            "read",
+            "fetch",
+            "find",
+            "search",
+            "query",
+            "show",
+            "describe",
+            "inspect",
+            "view",
+            "check",
+            "count",
+            "head",
+            "stat",
         )
     },
     **{
         v: "create"
         for v in (
-            "create", "add", "insert", "new", "post", "register",
-            "open", "start", "init", "mkdir", "make", "generate",
+            "create",
+            "add",
+            "insert",
+            "new",
+            "post",
+            "register",
+            "open",
+            "start",
+            "init",
+            "mkdir",
+            "make",
+            "generate",
         )
     },
     **{
         v: "update"
         for v in (
-            "update", "edit", "modify", "patch", "set", "put",
-            "rename", "move", "append", "replace", "upsert", "save", "write",
+            "update",
+            "edit",
+            "modify",
+            "patch",
+            "set",
+            "put",
+            "rename",
+            "move",
+            "append",
+            "replace",
+            "upsert",
+            "save",
+            "write",
         )
     },
     **{
         v: "delete"
         for v in (
-            "delete", "remove", "drop", "destroy", "purge", "wipe",
-            "clear", "close", "cancel", "archive", "revoke", "stop", "kill", "unlink",
+            "delete",
+            "remove",
+            "drop",
+            "destroy",
+            "purge",
+            "wipe",
+            "clear",
+            "close",
+            "cancel",
+            "archive",
+            "revoke",
+            "stop",
+            "kill",
+            "unlink",
         )
     },
 }

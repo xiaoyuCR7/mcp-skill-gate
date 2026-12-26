@@ -191,28 +191,25 @@ def test_autofix_single_file_guard_untargeted_scope_and_bom(tmp_path: Path) -> N
     target = tmp_path / "tools.json"
     other = tmp_path / "other.json"
     other.write_text("{}", encoding="utf-8")
-    raw = (
-        b"\xef\xbb\xbf"
-        + json.dumps(
-            {
-                "tools": [
-                    {
-                        "name": "tool_a",
-                        "description": "First valid tool with clean schema.",
-                        "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
-                        "outputSchema": None,
-                    },
-                    {
-                        "name": "tool_b",
-                        "description": "Second tool with null outputSchema.",
-                        "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
-                        "outputSchema": None,
-                    },
-                ]
-            },
-            indent=2,
-        ).encode("utf-8")
-    )
+    raw = b"\xef\xbb\xbf" + json.dumps(
+        {
+            "tools": [
+                {
+                    "name": "tool_a",
+                    "description": "First valid tool with clean schema.",
+                    "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    "outputSchema": None,
+                },
+                {
+                    "name": "tool_b",
+                    "description": "Second tool with null outputSchema.",
+                    "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    "outputSchema": None,
+                },
+            ]
+        },
+        indent=2,
+    ).encode("utf-8")
     target.write_bytes(raw)
     assert _resolve_safe_path(target, "other.json") is None
     assert _resolve_safe_path(target, "tools.json") == target.resolve()
@@ -469,10 +466,7 @@ def test_ts_mcp_scanner_const_jsx_unescape_server_tool_annotations_header_bom(
     assert "ts_read_tool" in by_name
     assert by_name["ts_read_tool"].annotations.get("readOnlyHint") is True
     assert by_name["ts_read_tool"].input_schema is not None
-    assert (
-        by_name["ts_uni_tool"].input_schema["properties"]["hdr"]["x-mcp-header"]
-        == "X-Tenant-Id"
-    )
+    assert by_name["ts_uni_tool"].input_schema["properties"]["hdr"]["x-mcp-header"] == "X-Tenant-Id"
     assert "ts_uni_tool" in by_name
     assert "\u202e" in (by_name["ts_uni_tool"].title or "")
     assert "line one\nline two" == by_name["ts_uni_tool"].description
@@ -820,9 +814,7 @@ def test_live_backends_retries_pricing_array_items_url_and_anthropic_two_stage()
     assert [c.name for c in trace.called_tools] == ["do_thing"]
     assert [t["name"] for t in captured[0]["tools"]] == ["select_skill"]
     assert all(t["name"] != "select_skill" for t in captured[1]["tools"])
-    assert any(
-        "USE IT" in json.dumps(m.get("content")) for m in captured[1]["messages"]
-    )
+    assert any("USE IT" in json.dumps(m.get("content")) for m in captured[1]["messages"])
 
 
 def test_reporters_xml_sanitizer_junit_sarif_markdown_diff_html_and_demo_html() -> None:
@@ -976,9 +968,7 @@ def test_spec_strict_validation() -> None:
         parse_eval_suite(
             {
                 **base,
-                "cases": [
-                    {"id": "c1", "prompt": "hi", "negative": True, "expected_skill": "s"}
-                ],
+                "cases": [{"id": "c1", "prompt": "hi", "negative": True, "expected_skill": "s"}],
             }
         )
     with pytest.raises(SpecValidationError, match="finite"):

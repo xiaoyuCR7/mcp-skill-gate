@@ -158,9 +158,7 @@ def test_jsonc_and_vscode_claude_codex_configs(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     _, vscode_findings = scan_mcp_tools(vscode_cfg)
-    assert any(
-        f.rule_id == "MCP_CONFIG_UNPINNED_NPX" and f.target == "gh" for f in vscode_findings
-    )
+    assert any(f.rule_id == "MCP_CONFIG_UNPINNED_NPX" and f.target == "gh" for f in vscode_findings)
 
     # Claude ~/.claude.json projects.*.mcpServers
     claude_cfg = tmp_path / ".claude.json"
@@ -339,9 +337,7 @@ def test_installed_symlink_dedup_cycle_isolation_and_config_scope(
     assert not any(f.rule_id == "SKILL_DUPLICATE_NAME" for f in rep_home_cfg.findings)
 
 
-def test_cli_category_min_severity_fail_on_empty_and_write_baseline(
-    tmp_path: Path, capsys
-) -> None:
+def test_cli_category_min_severity_fail_on_empty_and_write_baseline(tmp_path: Path, capsys) -> None:
     empty_dir = tmp_path / "empty"
     empty_dir.mkdir()
     rc_empty = main(["lint", str(empty_dir), "--fail-on-empty", "--no-color"])
@@ -357,17 +353,13 @@ def test_cli_category_min_severity_fail_on_empty_and_write_baseline(
         "---\n[bad](./missing.md)\n",
         encoding="utf-8",
     )
-    rc_cat = main(
-        ["lint", str(proj), "--category", "security", "--format", "json", "--no-color"]
-    )
+    rc_cat = main(["lint", str(proj), "--category", "security", "--format", "json", "--no-color"])
     assert rc_cat == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["findings"]
     assert all(f["category"] == "security" for f in payload["findings"])
 
-    rc_sev = main(
-        ["lint", str(proj), "--min-severity", "error", "--format", "json", "--no-color"]
-    )
+    rc_sev = main(["lint", str(proj), "--min-severity", "error", "--format", "json", "--no-color"])
     assert rc_sev == 1
     sev_payload = json.loads(capsys.readouterr().out)
     assert sev_payload["findings"]
@@ -647,4 +639,3 @@ def test_skill_scoping_in_examples_container_and_opposing_verb_pairs(tmp_path: P
     )
     cols_same, _ = detect_collisions([], [t3, t4])
     assert len(cols_same) == 1
-

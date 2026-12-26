@@ -156,14 +156,8 @@ def diff_eval_reports(
     c_cases_raw = candidate.get("cases", [])
     if not isinstance(b_cases_raw, list) or not isinstance(c_cases_raw, list):
         raise ValueError("Malformed eval report: 'cases' must be a list.")
-    base_cases = {
-        str(c["id"]): c for c in b_cases_raw
-        if isinstance(c, dict) and "id" in c
-    }
-    cand_cases = {
-        str(c["id"]): c for c in c_cases_raw
-        if isinstance(c, dict) and "id" in c
-    }
+    base_cases = {str(c["id"]): c for c in b_cases_raw if isinstance(c, dict) and "id" in c}
+    cand_cases = {str(c["id"]): c for c in c_cases_raw if isinstance(c, dict) and "id" in c}
 
     new_failures: list[str] = []
     new_passes: list[str] = []
@@ -396,24 +390,16 @@ def _diff_catalog_changes(
     c_skills_raw = candidate.get("skills") if isinstance(candidate.get("skills"), list) else []
 
     b_tool_names = {
-        str(t.get("name") or "")
-        for t in b_tools_raw
-        if isinstance(t, dict) and t.get("name")
+        str(t.get("name") or "") for t in b_tools_raw if isinstance(t, dict) and t.get("name")
     }
     c_tool_names = {
-        str(t.get("name") or "")
-        for t in c_tools_raw
-        if isinstance(t, dict) and t.get("name")
+        str(t.get("name") or "") for t in c_tools_raw if isinstance(t, dict) and t.get("name")
     }
     b_skill_names = {
-        str(s.get("name") or "")
-        for s in b_skills_raw
-        if isinstance(s, dict) and s.get("name")
+        str(s.get("name") or "") for s in b_skills_raw if isinstance(s, dict) and s.get("name")
     }
     c_skill_names = {
-        str(s.get("name") or "")
-        for s in c_skills_raw
-        if isinstance(s, dict) and s.get("name")
+        str(s.get("name") or "") for s in c_skills_raw if isinstance(s, dict) and s.get("name")
     }
 
     added_tools = sorted(c_tool_names - b_tool_names)
@@ -544,8 +530,7 @@ def _diff_catalog_changes(
                             "kind": "param_default_removed",
                             "severity": "warning",
                             "detail": (
-                                f"Default value {bp['default']!r} removed on "
-                                f"`{tname}.{pname}`."
+                                f"Default value {bp['default']!r} removed on `{tname}.{pname}`."
                             ),
                         }
                     )
@@ -673,9 +658,7 @@ def diff_lint_reports(
             reasons.append(f"{len(breaking_hits)} breaking schema change(s)")
             for c in breaking_hits:
                 target_ref = f"{c['tool']}.{c['param']}" if c.get("param") else str(c["tool"])
-                new_regressions.append(
-                    f"{c['severity']}:{c['kind']}:{c['path']}:{target_ref}"
-                )
+                new_regressions.append(f"{c['severity']}:{c['kind']}:{c['path']}:{target_ref}")
 
     verdict = "REGRESSION" if reasons else "PASS"
     return DiffReport(

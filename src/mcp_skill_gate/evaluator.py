@@ -20,6 +20,7 @@ from mcp_skill_gate.spec import ARG_MATCHER_OPS, EvalCase, EvalSuite
 class BackendExecutionError(RuntimeError):
     """Raised when an eval backend fails to execute a single case."""
 
+
 _STOPWORDS = frozenset(
     {
         "a",
@@ -61,9 +62,7 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 def _tokenize(text: str) -> set[str]:
     tokens = {
-        tok
-        for tok in _TOKEN_RE.findall(text.lower())
-        if len(tok) > 1 and tok not in _STOPWORDS
+        tok for tok in _TOKEN_RE.findall(text.lower()) if len(tok) > 1 and tok not in _STOPWORDS
     }
     for run in _CJK_RUN_RE.findall(text):
         if len(run) >= 2:

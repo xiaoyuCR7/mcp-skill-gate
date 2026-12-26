@@ -179,10 +179,7 @@ class Report:
     @property
     def is_empty_scan(self) -> bool:
         return (
-            not self.skills
-            and not self.tools
-            and self.configs_scanned == 0
-            and not self.findings
+            not self.skills and not self.tools and self.configs_scanned == 0 and not self.findings
         )
 
     @property

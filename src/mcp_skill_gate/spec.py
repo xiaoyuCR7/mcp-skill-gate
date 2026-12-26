@@ -221,9 +221,7 @@ def _validate_case(raw: Any, index: int) -> EvalCase:
     max_steps = raw.get("max_steps")
     if max_steps is not None:
         if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
-            raise SpecValidationError(
-                f"Case '{case_id}': 'max_steps' must be a positive integer."
-            )
+            raise SpecValidationError(f"Case '{case_id}': 'max_steps' must be a positive integer.")
 
     max_cost_usd = raw.get("max_cost_usd")
     if max_cost_usd is not None:

@@ -31,9 +31,7 @@ def get_examples_dir() -> Path:
     candidate = repo_root / "examples"
     if candidate.is_dir():
         return candidate
-    raise FileNotFoundError(
-        f"Demo fixtures directory not found at {bundled} or {candidate}."
-    )
+    raise FileNotFoundError(f"Demo fixtures directory not found at {bundled} or {candidate}.")
 
 
 def get_demo_fixtures_dir() -> Path:

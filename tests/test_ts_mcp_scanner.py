@@ -110,7 +110,7 @@ def test_ts_scanner_skips_ignored_dirs_and_generated_files(tmp_path: Path) -> No
     sample_tool = (
         'server.registerTool("real_tool", '
         '{ description: "Real tool with sufficient description.", '
-        'inputSchema: z.object({ q: z.string() }) }, async () => ({}));'
+        "inputSchema: z.object({ q: z.string() }) }, async () => ({}));"
     )
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "server.ts").write_text(sample_tool, encoding="utf-8")
@@ -139,8 +139,8 @@ def test_ts_scanner_flags_deprecated_sse_and_package_scoping(tmp_path: Path) -> 
             'import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";\n'
             'server.registerTool("ping", {\n'
             '  description: "Checks server liveness and returns pong.",\n'
-            '  inputSchema: z.object({}),\n'
-            '}, async () => ({}));\n',
+            "  inputSchema: z.object({}),\n"
+            "}, async () => ({}));\n",
             encoding="utf-8",
         )
 

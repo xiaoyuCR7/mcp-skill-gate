@@ -152,14 +152,14 @@ def test_config_rejects_unknown_keys_and_inverted_thresholds(tmp_path: Path) -> 
 def test_ignore_paths_before_duplicate_check_and_ignore_collision_rules(tmp_path: Path) -> None:
     prod = tmp_path / "server.py"
     prod.write_text(
-        '@mcp.tool()\ndef greet_user(name: str) -> str:\n'
+        "@mcp.tool()\ndef greet_user(name: str) -> str:\n"
         '    """Greet a customer by full name cleanly."""\n    return name\n',
         encoding="utf-8",
     )
     ignored = tmp_path / "vendor"
     ignored.mkdir()
     (ignored / "dup.py").write_text(
-        '@mcp.tool()\ndef greet_user(name: str) -> str:\n'
+        "@mcp.tool()\ndef greet_user(name: str) -> str:\n"
         '    """Greet a customer by full name cleanly."""\n    return name\n',
         encoding="utf-8",
     )
@@ -327,8 +327,7 @@ def list_tools():
     assert "bad_dict_ann" in risky_targets
 
     assert any(
-        f.rule_id == "MCP_CONFLICTING_ANNOTATIONS" and f.target == "bad_dict_ann"
-        for f in findings
+        f.rule_id == "MCP_CONFLICTING_ANNOTATIONS" and f.target == "bad_dict_ann" for f in findings
     )
     assert not any(f.rule_id == "MCP_DEPRECATED_SSE_TRANSPORT" for f in findings)
 
@@ -381,8 +380,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }))
         for f in findings
     )
     assert any(
-        f.rule_id == "MCP_INVALID_OUTPUT_SCHEMA" and f.target == "regex_safe_tool"
-        for f in findings
+        f.rule_id == "MCP_INVALID_OUTPUT_SCHEMA" and f.target == "regex_safe_tool" for f in findings
     )
     assert len(extract_ts_tools(ts_file.read_text(encoding="utf-8"), "server.ts")) == 2
 
@@ -646,7 +644,9 @@ def test_cli_output_mkdir_and_reporter_fixes(tmp_path: Path) -> None:
     )
     eval_sarif = json.loads(format_eval_sarif(eval_rep))
     assert (
-        eval_sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        eval_sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"][
+            "uri"
+        ]
         == "evals/my-suite.yaml"
     )
 
@@ -663,7 +663,7 @@ def test_oss_false_positive_fixes(tmp_path: Path) -> None:
     # 1. Python low-level types.Tool referencing module-level schema dict constant
     py_file = tmp_path / "lowlevel.py"
     py_file.write_text(
-        '''
+        """
 from typing import Any
 
 GREET_INPUT_SCHEMA: dict[str, Any] = {
@@ -680,7 +680,7 @@ def list_tools():
             input_schema=GREET_INPUT_SCHEMA,
         )
     ]
-''',
+""",
         encoding="utf-8",
     )
     py_tools, py_findings = scan_mcp_tools(py_file)
@@ -712,9 +712,8 @@ server.registerTool(name, { ...config, annotations: { readOnlyHint: true } }, as
     t = ts_tools[0]
     assert t.name == "get_env"
     assert t.title == "Print Environment"
-    assert '<redacted>' in t.description
+    assert "<redacted>" in t.description
     assert t.input_schema == {"type": "object", "additionalProperties": False}
     assert t.annotations == {"readOnlyHint": True}
     assert not any(f.rule_id == "MCP_MISSING_DESCRIPTION" for f in ts_findings)
     assert not any(f.rule_id == "MCP_MISSING_SCHEMA" for f in ts_findings)
-

@@ -94,9 +94,7 @@ def test_eval_replay_diff_edge_cases(tmp_path: Path, capsys) -> None:
 
     dup_suite = tmp_path / "dup.yaml"
     dup_suite.write_text(
-        "name: dup\ncases:\n"
-        "  - id: same\n    prompt: hello\n"
-        "  - id: same\n    prompt: world\n",
+        "name: dup\ncases:\n  - id: same\n    prompt: hello\n  - id: same\n    prompt: world\n",
         encoding="utf-8",
     )
     with pytest.raises(SpecValidationError, match="Duplicate"):

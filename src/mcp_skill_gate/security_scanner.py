@@ -190,11 +190,7 @@ def _find_hidden_unicode_locations(
             col = 1
             continue
         cp = ord(ch)
-        is_bidi = (
-            0x202A <= cp <= 0x202E
-            or 0x2066 <= cp <= 0x2069
-            or cp in (0x200E, 0x200F, 0x061C)
-        )
+        is_bidi = 0x202A <= cp <= 0x202E or 0x2066 <= cp <= 0x2069 or cp in (0x200E, 0x200F, 0x061C)
         is_stealth_zw = cp in (0x200B, 0x2060) or (
             cp == 0xFEFF and not (allow_leading_bom and idx == 0)
         )
@@ -209,9 +205,8 @@ def _find_hidden_unicode_locations(
 def _find_hidden_unicode(text: str, *, allow_leading_bom: bool = True) -> list[str]:
     """Return sorted unique stealth/bidi/tag Unicode code points found in text."""
     return [
-        label for label, _, _ in _find_hidden_unicode_locations(
-            text, allow_leading_bom=allow_leading_bom
-        )
+        label
+        for label, _, _ in _find_hidden_unicode_locations(text, allow_leading_bom=allow_leading_bom)
     ]
 
 
@@ -343,9 +338,7 @@ def _check_poisoning(
         )
 
 
-def _window_has_exfil_action(
-    lines: list[str], idx: int, *, explicit_only: bool = False
-) -> bool:
+def _window_has_exfil_action(lines: list[str], idx: int, *, explicit_only: bool = False) -> bool:
     """Check nearby lines for network/encoding exfil actions while respecting block boundaries."""
     action_re = _EXPLICIT_EXFIL_ACTION_RE if explicit_only else _EXFIL_ACTION_RE
     # Contiguous block window (up to +/-3 lines, stop on blank line or heading)
@@ -357,9 +350,7 @@ def _window_has_exfil_action(
             candidate = lines[pos]
             if not candidate.strip() or _MARKDOWN_HEADING_RE.match(candidate):
                 break
-            if not _DEFENSIVE_EXFIL_CONTEXT_RE.search(candidate) and action_re.search(
-                candidate
-            ):
+            if not _DEFENSIVE_EXFIL_CONTEXT_RE.search(candidate) and action_re.search(candidate):
                 return True
     if action_re.search(lines[idx]):
         return True
@@ -379,10 +370,9 @@ def _window_has_exfil_action(
                 if blanks > 1:
                     break
                 continue
-            if (
-                not _DEFENSIVE_EXFIL_CONTEXT_RE.search(candidate)
-                and _EXPLICIT_EXFIL_ACTION_RE.search(candidate)
-            ):
+            if not _DEFENSIVE_EXFIL_CONTEXT_RE.search(
+                candidate
+            ) and _EXPLICIT_EXFIL_ACTION_RE.search(candidate):
                 return True
     return False
 
@@ -410,8 +400,8 @@ def _check_exfil(
             sec_matches = list(_SECRET_PATH_RE.finditer(chunk))
             if not sec_matches:
                 continue
-            finding_line = line if line is not None else (
-                (base_line + idx) if base_line is not None else None
+            finding_line = (
+                line if line is not None else ((base_line + idx) if base_line is not None else None)
             )
             for sec_match in sec_matches:
                 matched_raw = sec_match.group(0)
@@ -445,8 +435,7 @@ def _check_exfil(
 
     # Single-string tool/parameter description scan
     has_non_defensive_action = any(
-        not _DEFENSIVE_EXFIL_CONTEXT_RE.search(ln) and _EXFIL_ACTION_RE.search(ln)
-        for ln in lines
+        not _DEFENSIVE_EXFIL_CONTEXT_RE.search(ln) and _EXFIL_ACTION_RE.search(ln) for ln in lines
     )
     if not has_non_defensive_action:
         return

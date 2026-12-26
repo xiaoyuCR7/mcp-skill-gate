@@ -15,9 +15,7 @@ def test_cli_lint_demo_fixtures_exit_1_and_outputs(tmp_path: Path, capsys) -> No
     html_path = tmp_path / "report.html"
     sarif_path = tmp_path / "results.sarif"
 
-    code = main(
-        ["lint", "examples/demo_skills", "--json", "--html", str(html_path), "--no-color"]
-    )
+    code = main(["lint", "examples/demo_skills", "--json", "--html", str(html_path), "--no-color"])
     assert code == 1
     captured = capsys.readouterr()
     payload = json.loads(captured.out)

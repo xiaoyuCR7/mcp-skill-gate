@@ -138,14 +138,11 @@ def _require_threshold(raw: Any, key: str) -> float:
 
 def _require_confidence(raw: Any, key: str) -> str:
     if not isinstance(raw, str):
-        raise ConfigError(
-            f"Config '{key}' must be one of: {', '.join(CONFIDENCE_LEVELS)}."
-        )
+        raise ConfigError(f"Config '{key}' must be one of: {', '.join(CONFIDENCE_LEVELS)}.")
     normalized = raw.strip().lower()
     if normalized not in CONFIDENCE_RANK:
         raise ConfigError(
-            f"Invalid value '{raw}' for config '{key}'. "
-            f"Use one of: {', '.join(CONFIDENCE_LEVELS)}."
+            f"Invalid value '{raw}' for config '{key}'. Use one of: {', '.join(CONFIDENCE_LEVELS)}."
         )
     return normalized
 
@@ -436,9 +433,7 @@ def load_baseline(path: str | Path) -> set[str]:
     entries = data.get("entries")
     if isinstance(entries, list):
         return {
-            str(e["fingerprint"])
-            for e in entries
-            if isinstance(e, dict) and e.get("fingerprint")
+            str(e["fingerprint"]) for e in entries if isinstance(e, dict) and e.get("fingerprint")
         }
     raise ConfigError(f"Baseline {bl_path} is missing 'fingerprints' list.")
 

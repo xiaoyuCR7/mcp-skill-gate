@@ -659,4 +659,3 @@ def test_action_yml_extended_inputs_and_summary_behavior(tmp_path: Path) -> None
     assert "Stage 1: Layer 0 Static Audit" in html_text
     assert "Stage 2: Offline Eval Suite" in html_text
     assert "Stage 3: Regression Diff" in html_text
-

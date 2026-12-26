@@ -308,18 +308,14 @@ def _post_json(
                 pass
             if exc.code in _RETRYABLE_HTTP_STATUS and attempt < max_retries:
                 time.sleep(
-                    _retry_delay_seconds(
-                        exc, attempt, backoff_base=backoff_base, timeout=timeout
-                    )
+                    _retry_delay_seconds(exc, attempt, backoff_base=backoff_base, timeout=timeout)
                 )
                 continue
             raise LiveBackendError(f"HTTP {exc.code} from {url}: {detail}") from exc
         except urllib.error.URLError as exc:
             if attempt < max_retries:
                 time.sleep(
-                    _retry_delay_seconds(
-                        None, attempt, backoff_base=backoff_base, timeout=timeout
-                    )
+                    _retry_delay_seconds(None, attempt, backoff_base=backoff_base, timeout=timeout)
                 )
                 continue
             raise LiveBackendError(f"Network error calling {url}: {exc.reason}") from exc
@@ -336,9 +332,7 @@ def _post_json(
             )
             if transient and attempt < max_retries:
                 time.sleep(
-                    _retry_delay_seconds(
-                        None, attempt, backoff_base=backoff_base, timeout=timeout
-                    )
+                    _retry_delay_seconds(None, attempt, backoff_base=backoff_base, timeout=timeout)
                 )
                 continue
             raise LiveBackendError(f"Request error calling {url}: {exc}") from exc
@@ -467,14 +461,10 @@ class OpenAICompatibleBackend:
         skills: list[SkillSpec],
         tools: list[ToolSpec],
     ) -> CaseTrace:
-        api_key = _read_api_key(
-            self.api_key_env, allow_empty=_is_local_base_url(self.base_url)
-        )
+        api_key = _read_api_key(self.api_key_env, allow_empty=_is_local_base_url(self.base_url))
         url = _build_endpoint_url(self.base_url, "/chat/completions", ensure_v1=False)
         use_two_stage = self.two_stage and bool(skills)
-        sys_prompt = (
-            _two_stage_router_prompt(skills) if use_two_stage else _system_prompt(skills)
-        )
+        sys_prompt = _two_stage_router_prompt(skills) if use_two_stage else _system_prompt(skills)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": case.prompt},
@@ -624,9 +614,7 @@ class AnthropicCompatibleBackend:
         skills: list[SkillSpec],
         tools: list[ToolSpec],
     ) -> CaseTrace:
-        api_key = _read_api_key(
-            self.api_key_env, allow_empty=_is_local_base_url(self.base_url)
-        )
+        api_key = _read_api_key(self.api_key_env, allow_empty=_is_local_base_url(self.base_url))
         url = _build_endpoint_url(self.base_url, "/messages", ensure_v1=True)
         use_two_stage = self.two_stage and bool(skills)
         system_text = _two_stage_router_prompt(skills) if use_two_stage else _system_prompt(skills)
@@ -710,9 +698,7 @@ class AnthropicCompatibleBackend:
             t2_start = time.perf_counter()
             data2 = _post_json(url, headers, stage2_body, timeout=self.timeout)
             elapsed_ms += (time.perf_counter() - t2_start) * 1000.0
-            _, _, stage2_tools, stage2_texts = _parse_anthropic_blocks(
-                data2.get("content") or []
-            )
+            _, _, stage2_tools, stage2_texts = _parse_anthropic_blocks(data2.get("content") or [])
             called_tools.extend(stage2_tools)
             text_parts.extend(stage2_texts)
             usage2 = data2.get("usage") if isinstance(data2.get("usage"), dict) else {}

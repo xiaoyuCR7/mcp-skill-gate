@@ -138,12 +138,12 @@ def test_server_scope_ignores_container_pyproject_and_separates_examples(tmp_pat
     # A container pyproject.toml at examples/snippets/ must NOT merge unrelated snippets.
     (snippets / "pyproject.toml").write_text("[project]\nname = 'snippets'\n", encoding="utf-8")
     (snippets / "a.py").write_text(
-        '@mcp.tool()\ndef get_weather(city: str) -> str:\n'
+        "@mcp.tool()\ndef get_weather(city: str) -> str:\n"
         '    """Fetch weather forecast for a city."""\n    return city\n',
         encoding="utf-8",
     )
     (snippets / "b.py").write_text(
-        '@mcp.tool()\ndef get_weather(city: str) -> str:\n'
+        "@mcp.tool()\ndef get_weather(city: str) -> str:\n"
         '    """Fetch weather forecast for a city."""\n    return city\n',
         encoding="utf-8",
     )

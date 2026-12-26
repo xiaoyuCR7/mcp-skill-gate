@@ -40,16 +40,18 @@ MAX_SKILL_NAME_CHARS = 64
 MAX_DESCRIPTION_CHARS = 1024
 MAX_COMPATIBILITY_CHARS = 500
 
-PLACEHOLDER_LINKS = frozenset({
-    "url",
-    "href",
-    "link",
-    "example",
-    "target",
-    "path",
-    "file",
-    "...",
-})
+PLACEHOLDER_LINKS = frozenset(
+    {
+        "url",
+        "href",
+        "link",
+        "example",
+        "target",
+        "path",
+        "file",
+        "...",
+    }
+)
 
 VAGUE_PHRASES = (
     "helps with anything",
@@ -237,9 +239,8 @@ def _extract_relative_links_with_lines(body: str) -> list[tuple[str, int]]:
         for raw_target in MARKDOWN_LINK_RE.findall(line_no_code):
             stripped_raw = raw_target.strip()
             # Skip angle-bracket or brace template placeholders like <url> or {path}
-            if (
-                (stripped_raw.startswith("<") and stripped_raw.endswith(">"))
-                or (stripped_raw.startswith("{") and stripped_raw.endswith("}"))
+            if (stripped_raw.startswith("<") and stripped_raw.endswith(">")) or (
+                stripped_raw.startswith("{") and stripped_raw.endswith("}")
             ):
                 continue
             target = stripped_raw.strip("<>")
@@ -423,8 +424,7 @@ def scan_skills(
                         severity=Severity.WARNING,
                         category="skill",
                         message=(
-                            f"Skill name `{name}` should use lowercase letters, "
-                            "digits, '-' or '_'."
+                            f"Skill name `{name}` should use lowercase letters, digits, '-' or '_'."
                         ),
                         path=rel_path,
                         line=1,
@@ -621,9 +621,7 @@ def scan_skills(
                     ),
                     path=rel_path,
                     target=name or None,
-                    suggestion=(
-                        "Add a brief boundary section specifying when NOT to trigger."
-                    ),
+                    suggestion=("Add a brief boundary section specifying when NOT to trigger."),
                 )
             )
 

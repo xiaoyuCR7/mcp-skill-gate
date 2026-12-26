@@ -133,9 +133,7 @@ class Cassette:
             prior = self._by_case_id.get(entry.case_id)
             self._by_case_id[entry.case_id] = entry
             if prior is not None and prior.fingerprint != entry.fingerprint:
-                if not any(
-                    e.fingerprint == prior.fingerprint for e in self._by_case_id.values()
-                ):
+                if not any(e.fingerprint == prior.fingerprint for e in self._by_case_id.values()):
                     self._by_fingerprint.pop(prior.fingerprint, None)
             self._by_fingerprint[entry.fingerprint] = entry
 
@@ -171,9 +169,7 @@ class Cassette:
         if prior is not None:
             old_fp = prior.fingerprint
             self._by_case_id[case_id] = entry
-            if old_fp != fp and not any(
-                e.fingerprint == old_fp for e in self._by_case_id.values()
-            ):
+            if old_fp != fp and not any(e.fingerprint == old_fp for e in self._by_case_id.values()):
                 self._by_fingerprint.pop(old_fp, None)
             self._by_fingerprint[fp] = entry
             self._rewrite()

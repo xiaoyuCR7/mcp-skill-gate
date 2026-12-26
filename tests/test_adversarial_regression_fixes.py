@@ -51,9 +51,7 @@ def test_p0_circular_symlinks_do_not_crash(tmp_path: Path) -> None:
     )
 
     rep = run_layer0_audit(proj)
-    assert any(
-        f.rule_id == "SKILL_BROKEN_LINK" and f.target == "loop-skill" for f in rep.findings
-    )
+    assert any(f.rule_id == "SKILL_BROKEN_LINK" and f.target == "loop-skill" for f in rep.findings)
 
     # Also verify run_installed_audit tolerates circular skill symlinks.
     home = tmp_path / "home"
@@ -280,35 +278,35 @@ def test_p1_security_title_cjk_paths_pipes_allowed_tools_and_benign_backtick(
 
 def test_p1_misleading_readonly_and_mild_named_destructive_tool(tmp_path: Path) -> None:
     (tmp_path / "server.py").write_text(
-        'import os\n'
-        'from mcp.server.mcpserver import MCPServer\n'
+        "import os\n"
+        "from mcp.server.mcpserver import MCPServer\n"
         'mcp = MCPServer("demo")\n\n'
         '@mcp.tool(annotations={"readOnlyHint": True})\n'
-        'def remove_note(note_id: str) -> bool:\n'
+        "def remove_note(note_id: str) -> bool:\n"
         '    """Remove one sticky note and unregister its resource."""\n'
-        '    return True\n\n'
-        '@mcp.tool()\n'
-        'def tidy_workspace_items(path: str) -> str:\n'
+        "    return True\n\n"
+        "@mcp.tool()\n"
+        "def tidy_workspace_items(path: str) -> str:\n"
         '    """Permanently deletes files from disk inside the workspace directory."""\n'
-        '    os.remove(path)\n'
+        "    os.remove(path)\n"
         '    return "done"\n\n'
         '@mcp.tool(annotations={"readOnlyHint": True, "destructiveHint": False})\n'
-        'def execute_readonly_query(sql: str) -> str:\n'
+        "def execute_readonly_query(sql: str) -> str:\n"
         '    """Execute a read-only SQL SELECT query."""\n'
-        '    return sql\n',
+        "    return sql\n",
         encoding="utf-8",
     )
     (tmp_path / "fs.ts").write_text(
         'server.registerTool("append_file", {\n'
         '  description: "Append text to the end of a file, creating it if missing.",\n'
         '  inputSchema: { type: "object", properties: { path: { type: "string" } } },\n'
-        '  annotations: { readOnlyHint: true, destructiveHint: false },\n'
-        '}, async () => ({ content: [] }));\n\n'
+        "  annotations: { readOnlyHint: true, destructiveHint: false },\n"
+        "}, async () => ({ content: [] }));\n\n"
         'server.registerTool("search_files", {\n'
         '  description: "Find files and directories by NAME; never deletes or modifies files.",\n'
         '  inputSchema: { type: "object", properties: { path: { type: "string" } } },\n'
-        '  annotations: { readOnlyHint: true, destructiveHint: false },\n'
-        '}, async () => ({ content: [] }));\n',
+        "  annotations: { readOnlyHint: true, destructiveHint: false },\n"
+        "}, async () => ({ content: [] }));\n",
         encoding="utf-8",
     )
 
@@ -327,15 +325,15 @@ def test_p1_misleading_readonly_and_mild_named_destructive_tool(tmp_path: Path) 
 
 def test_p1_direct_dir_lint_scans_codex_config_toml(tmp_path: Path) -> None:
     (tmp_path / "config.toml").write_text(
-        '[mcp_servers.fs]\n'
+        "[mcp_servers.fs]\n"
         'command = "npx"\n'
         'args = ["-y", "@modelcontextprotocol/server-filesystem"]\n\n'
-        '[mcp_servers.sec]\n'
+        "[mcp_servers.sec]\n"
         'command = "python3"\n'
         'args = ["srv.py"]\n'
-        '[mcp_servers.sec.env]\n'
+        "[mcp_servers.sec.env]\n"
         'API_TOKEN = "ghp_1234567890abcdef123456"\n\n'
-        '[mcp_servers.old]\n'
+        "[mcp_servers.old]\n"
         'url = "https://legacy.example.com/sse"\n',
         encoding="utf-8",
     )
@@ -383,58 +381,58 @@ def test_p1_diff_lint_detects_catalog_and_breaking_schema_changes(tmp_path: Path
     cand_dir.mkdir()
 
     (base_dir / "server.py").write_text(
-        'from typing import Literal\n'
-        'from mcp.server.mcpserver import MCPServer\n'
+        "from typing import Literal\n"
+        "from mcp.server.mcpserver import MCPServer\n"
         'mcp = MCPServer("demo")\n\n'
-        '@mcp.tool()\n'
+        "@mcp.tool()\n"
         'def get_temperature(city: str, unit: str = "celsius", days: int = 7) -> float:\n'
         '    """Get current temperature for a city in the requested unit."""\n'
-        '    return 22.0\n\n'
-        '@mcp.tool()\n'
-        'def legacy_tool(query: str) -> str:\n'
+        "    return 22.0\n\n"
+        "@mcp.tool()\n"
+        "def legacy_tool(query: str) -> str:\n"
         '    """Legacy lookup tool that will be removed."""\n'
-        '    return query\n',
+        "    return query\n",
         encoding="utf-8",
     )
     (base_dir / "fs.ts").write_text(
         'import { z } from "zod";\n'
         'server.registerTool("list_items", {\n'
         '  description: "List matching workspace entries cleanly.",\n'
-        '  inputSchema: {\n'
-        '    depth: z.number().optional(),\n'
-        '    excludePatterns: z.array(z.string()).optional().default([]),\n'
-        '  },\n'
-        '}, async () => ({ content: [] }));\n',
+        "  inputSchema: {\n"
+        "    depth: z.number().optional(),\n"
+        "    excludePatterns: z.array(z.string()).optional().default([]),\n"
+        "  },\n"
+        "}, async () => ({ content: [] }));\n",
         encoding="utf-8",
     )
 
     (cand_dir / "server.py").write_text(
-        'from typing import Literal\n'
-        'from mcp.server.mcpserver import MCPServer\n'
+        "from typing import Literal\n"
+        "from mcp.server.mcpserver import MCPServer\n"
         'mcp = MCPServer("demo")\n\n'
         '@mcp.tool(annotations={"readOnlyHint": True})\n'
-        'def get_temperature(\n'
-        '    city: str,\n'
+        "def get_temperature(\n"
+        "    city: str,\n"
         '    unit: Literal["celsius", "fahrenheit"] | None = None,\n'
-        '    days: int = 7,\n'
-        ') -> float:\n'
+        "    days: int = 7,\n"
+        ") -> float:\n"
         '    """Get current temperature for a city in the requested unit."""\n'
-        '    return 22.0\n\n'
-        '@mcp.tool()\n'
-        'def added_tool(target: str) -> str:\n'
+        "    return 22.0\n\n"
+        "@mcp.tool()\n"
+        "def added_tool(target: str) -> str:\n"
         '    """New helper tool added in candidate version."""\n'
-        '    return target\n',
+        "    return target\n",
         encoding="utf-8",
     )
     (cand_dir / "fs.ts").write_text(
         'import { z } from "zod";\n'
         'server.registerTool("list_items", {\n'
         '  description: "List matching workspace entries cleanly.",\n'
-        '  inputSchema: {\n'
-        '    depth: z.number().int().optional(),\n'
-        '    excludePatterns: z.array(z.string()),\n'
-        '  },\n'
-        '}, async () => ({ content: [] }));\n',
+        "  inputSchema: {\n"
+        "    depth: z.number().int().optional(),\n"
+        "    excludePatterns: z.array(z.string()),\n"
+        "  },\n"
+        "}, async () => ({ content: [] }));\n",
         encoding="utf-8",
     )
 
@@ -462,18 +460,18 @@ def test_p1_diff_lint_detects_catalog_and_breaking_schema_changes(tmp_path: Path
     benign_dir = tmp_path / "benign"
     benign_dir.mkdir()
     (benign_dir / "server.py").write_text(
-        '# Extra comment line\n'
-        'from typing import Literal\n'
-        'from mcp.server.mcpserver import MCPServer\n'
+        "# Extra comment line\n"
+        "from typing import Literal\n"
+        "from mcp.server.mcpserver import MCPServer\n"
         'mcp = MCPServer("demo")\n\n'
-        '@mcp.tool()\n'
-        'def legacy_tool(query: str) -> str:\n'
+        "@mcp.tool()\n"
+        "def legacy_tool(query: str) -> str:\n"
         '    """Legacy lookup tool that will be removed."""\n'
-        '    return query\n\n'
-        '@mcp.tool()\n'
+        "    return query\n\n"
+        "@mcp.tool()\n"
         'def get_temperature(city: str, unit: str = "celsius", days: int = 7) -> float:\n'
         '    """Get current temperature for a city in the requested unit."""\n'
-        '    return 22.0\n',
+        "    return 22.0\n",
         encoding="utf-8",
     )
     (benign_dir / "fs.ts").write_text(
@@ -493,29 +491,29 @@ def test_python_module_type_alias_prevents_false_breaking_schema_diff(tmp_path: 
     v2_dir.mkdir()
 
     (v1_dir / "server.py").write_text(
-        'from mcp.server.mcpserver import MCPServer\n'
+        "from mcp.server.mcpserver import MCPServer\n"
         'mcp = MCPServer("git")\n\n'
-        '@mcp.tool()\n'
-        'def diff(repo_path: str, context_lines: int = 3) -> str:\n'
+        "@mcp.tool()\n"
+        "def diff(repo_path: str, context_lines: int = 3) -> str:\n"
         '    """Show differences between commits in a repository."""\n'
         '    return ""\n',
         encoding="utf-8",
     )
     (v2_dir / "server.py").write_text(
-        'from typing import Annotated\n'
-        'from pydantic import Field\n'
-        'from mcp.server.mcpserver import MCPServer\n\n'
-        'DEFAULT_CONTEXT_LINES = 3\n'
+        "from typing import Annotated\n"
+        "from pydantic import Field\n"
+        "from mcp.server.mcpserver import MCPServer\n\n"
+        "DEFAULT_CONTEXT_LINES = 3\n"
         'RepoPath = Annotated[str, Field(description="Path to the Git repository.")]\n'
         'ContextLines = Annotated[int, Field(ge=0, description="Number of context lines.")]\n'
         'Cyclic = list["Cyclic"]\n'
-        'A = B\n'
-        'B = A\n'
+        "A = B\n"
+        "B = A\n"
         'mcp = MCPServer("git")\n\n'
-        '@mcp.tool()\n'
-        'def diff(\n'
-        '    repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES\n'
-        ') -> str:\n'
+        "@mcp.tool()\n"
+        "def diff(\n"
+        "    repo_path: RepoPath, context_lines: ContextLines = DEFAULT_CONTEXT_LINES\n"
+        ") -> str:\n"
         '    """Show differences between commits in a repository."""\n'
         '    return ""\n',
         encoding="utf-8",
@@ -537,20 +535,20 @@ def test_python_module_type_alias_prevents_false_breaking_schema_diff(tmp_path: 
 
 def test_python_add_tool_ignores_overload_and_class_methods(tmp_path: Path) -> None:
     (tmp_path / "server.py").write_text(
-        'from typing import overload\n'
-        'from mcp.server.mcpserver import MCPServer\n\n'
-        'class Server:\n'
-        '    def add_tool(self, tool):\n'
-        '        return self.add_tool(tool)\n\n'
-        '    @overload\n'
-        '    def tool(self, name: str) -> None: ...\n'
-        '    def tool(self, name: str) -> None:\n'
-        '        pass\n\n'
+        "from typing import overload\n"
+        "from mcp.server.mcpserver import MCPServer\n\n"
+        "class Server:\n"
+        "    def add_tool(self, tool):\n"
+        "        return self.add_tool(tool)\n\n"
+        "    @overload\n"
+        "    def tool(self, name: str) -> None: ...\n"
+        "    def tool(self, name: str) -> None:\n"
+        "        pass\n\n"
         'mcp = MCPServer("demo")\n\n'
-        'def real_helper(q: str) -> str:\n'
+        "def real_helper(q: str) -> str:\n"
         '    """Search catalog entries by query string."""\n'
-        '    return q\n\n'
-        'mcp.add_tool(real_helper)\n',
+        "    return q\n\n"
+        "mcp.add_tool(real_helper)\n",
         encoding="utf-8",
     )
 
@@ -561,24 +559,24 @@ def test_python_add_tool_ignores_overload_and_class_methods(tmp_path: Path) -> N
 
 def test_python_snake_case_and_constant_tool_annotations(tmp_path: Path) -> None:
     (tmp_path / "server.py").write_text(
-        'from mcp.server.mcpserver import MCPServer\n'
-        'from mcp.types import ToolAnnotations\n\n'
+        "from mcp.server.mcpserver import MCPServer\n"
+        "from mcp.types import ToolAnnotations\n\n"
         'mcp = MCPServer("demo")\n'
-        'READ_ONLY = ToolAnnotations(\n'
-        '    read_only_hint=True,\n'
-        '    destructive_hint=False,\n'
-        '    idempotent_hint=True,\n'
-        ')\n\n'
-        '@mcp.tool(annotations=READ_ONLY)\n'
-        'def delete_records(table: str) -> str:\n'
+        "READ_ONLY = ToolAnnotations(\n"
+        "    read_only_hint=True,\n"
+        "    destructive_hint=False,\n"
+        "    idempotent_hint=True,\n"
+        ")\n\n"
+        "@mcp.tool(annotations=READ_ONLY)\n"
+        "def delete_records(table: str) -> str:\n"
         '    """Delete rows from the target table."""\n'
-        '    return table\n\n'
-        '@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, destructive_hint=True))\n'
-        'def fetch_status() -> str:\n'
+        "    return table\n\n"
+        "@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, destructive_hint=True))\n"
+        "def fetch_status() -> str:\n"
         '    """Fetch current health status."""\n'
         '    return "ok"\n\n'
-        '@mcp.tool(annotations=READ_ONLY)\n'
-        'def list_items() -> str:\n'
+        "@mcp.tool(annotations=READ_ONLY)\n"
+        "def list_items() -> str:\n"
         '    """List all items cleanly."""\n'
         '    return "[]"\n',
         encoding="utf-8",
@@ -662,4 +660,3 @@ def test_eval_pr_comment_escapes_pipe_in_failure_message() -> None:
     row = next(line for line in md.splitlines() if line.startswith("| `case-1` |"))
     assert r"expected a \| b got c \| d" in row
     assert "\ngot c" not in row
-

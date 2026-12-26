@@ -45,6 +45,4 @@ def test_detect_skill_and_tool_collisions() -> None:
     assert len(collisions) >= 1
     assert any(c.left_name == "pdf-editor" and c.right_name == "pdf-toolkit" for c in collisions)
     assert not any("weather-check" in (c.left_name, c.right_name) for c in collisions)
-    assert any(
-        f.rule_id == "COLLISION_HIGH" and f.severity == Severity.WARNING for f in findings
-    )
+    assert any(f.rule_id == "COLLISION_HIGH" and f.severity == Severity.WARNING for f in findings)

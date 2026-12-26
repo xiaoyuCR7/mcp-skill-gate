@@ -308,9 +308,7 @@ def test_security_scanner_round2_audit_fixes() -> None:
     )
     findings = scan_security([skill], [tool])
     exfil_keys = {
-        f.metadata.get("detail_key")
-        for f in findings
-        if f.rule_id == "SEC_CREDENTIAL_EXFIL"
+        f.metadata.get("detail_key") for f in findings if f.rule_id == "SEC_CREDENTIAL_EXFIL"
     }
     assert "exfil:~/.ssh/id_rsa" in exfil_keys
     assert "exfil:~/.aws/credentials" in exfil_keys

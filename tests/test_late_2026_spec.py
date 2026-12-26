@@ -135,9 +135,7 @@ def test_mcp_2026_07_28_invalid_output_schema_header_and_annotations(tmp_path: P
                         "description": "Fetch a single record from the remote service safely.",
                         "inputSchema": {
                             "type": "object",
-                            "properties": {
-                                "tenant_id": {"type": "string", "x-mcp-header": "   "}
-                            },
+                            "properties": {"tenant_id": {"type": "string", "x-mcp-header": "   "}},
                         },
                         "outputSchema": None,
                         "annotations": {"readOnlyHint": True, "destructiveHint": True},
