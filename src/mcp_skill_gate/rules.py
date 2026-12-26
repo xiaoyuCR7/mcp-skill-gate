@@ -44,33 +44,37 @@ CONFIDENCE_RANK: dict[str, int] = {"heuristic": 1, "medium": 2, "high": 3}
 # SARIF `precision` values used by GitHub Code Scanning.
 SARIF_PRECISION: dict[str, str] = {"high": "high", "medium": "medium", "heuristic": "low"}
 
-_MEDIUM_CONFIDENCE_RULES = frozenset({
-    "SEC_UNSAFE_SHELL_PIPE",
-    "SEC_BROAD_ALLOWED_TOOLS",
-    "MCP_CONFIG_HARDCODED_SECRET",
-    "MCP_CONFIG_UNPINNED_NPX",
-    "MCP_MISSING_DESCRIPTION",
-    "MCP_MISSING_SCHEMA",
-    "MCP_LOOSE_OBJECT_SCHEMA",
-    "MCP_UNTYPED_SCHEMA",
-    "MCP_DEPRECATED_SSE_TRANSPORT",
-    "MCP_BLOATED_TOOL_SCHEMA",
-    "MCP_SERVER_TOKEN_BLOAT",
-    "SKILL_OVERSIZED",
-    "SKILL_BROKEN_LINK",
-})
+_MEDIUM_CONFIDENCE_RULES = frozenset(
+    {
+        "SEC_UNSAFE_SHELL_PIPE",
+        "SEC_BROAD_ALLOWED_TOOLS",
+        "MCP_CONFIG_HARDCODED_SECRET",
+        "MCP_CONFIG_UNPINNED_NPX",
+        "MCP_MISSING_DESCRIPTION",
+        "MCP_MISSING_SCHEMA",
+        "MCP_LOOSE_OBJECT_SCHEMA",
+        "MCP_UNTYPED_SCHEMA",
+        "MCP_DEPRECATED_SSE_TRANSPORT",
+        "MCP_BLOATED_TOOL_SCHEMA",
+        "MCP_SERVER_TOKEN_BLOAT",
+        "SKILL_OVERSIZED",
+        "SKILL_BROKEN_LINK",
+    }
+)
 
-_HEURISTIC_RULES = frozenset({
-    "SEC_TOOL_POISONING",
-    "SEC_CREDENTIAL_EXFIL",
-    "MCP_RISKY_TOOL_NO_GUARDRAIL",
-    "MCP_SHORT_DESCRIPTION",
-    "MCP_PREFIX_CROWDING",
-    "SKILL_VAGUE_DESCRIPTION",
-    "SKILL_MISSING_BOUNDARIES",
-    "COLLISION_HIGH",
-    "COLLISION_MODERATE",
-})
+_HEURISTIC_RULES = frozenset(
+    {
+        "SEC_TOOL_POISONING",
+        "SEC_CREDENTIAL_EXFIL",
+        "MCP_RISKY_TOOL_NO_GUARDRAIL",
+        "MCP_SHORT_DESCRIPTION",
+        "MCP_PREFIX_CROWDING",
+        "SKILL_VAGUE_DESCRIPTION",
+        "SKILL_MISSING_BOUNDARIES",
+        "COLLISION_HIGH",
+        "COLLISION_MODERATE",
+    }
+)
 
 
 def _confidence_for(rule_id: str) -> str:
@@ -184,7 +188,9 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         default_severity=Severity.ERROR,
         category="mcp",
         title="Invalid UTF-8 encoding in MCP source file",
-        description="A JSON, Python, or TypeScript/JavaScript source file could not be decoded.",
+        description=(
+            "A JSON, Python, TypeScript/JavaScript, Go, or Rust source file could not be decoded."
+        ),
         fix="Re-save the file using valid UTF-8 encoding.",
         spec_ref="MCP 2026-07-28",
     ),
@@ -278,7 +284,7 @@ _RULE_LIST: tuple[RuleDef, ...] = (
             "A parameter lacks explicit JSON Schema `type`, `anyOf`, `oneOf`, `allOf`, `$ref`, "
             "`const`, or `enum`."
         ),
-        fix="Add an explicit JSON Schema `type` or typed Python/Zod parameter annotation.",
+        fix="Add an explicit JSON Schema `type` or typed Python/Zod/Go/Rust parameter annotation.",
         spec_ref="MCP 2026-07-28",
     ),
     RuleDef(
@@ -380,10 +386,10 @@ _RULE_LIST: tuple[RuleDef, ...] = (
         title="Deprecated SSE endpoint in MCP config",
         description=(
             "An `mcpServers`, VS Code `servers`, or Codex `config.toml` "
-            "`[mcp_servers.<name>]` entry uses `type: \"sse\"` or a "
+            '`[mcp_servers.<name>]` entry uses `type: "sse"` or a '
             "`url`/`serverUrl`/`httpUrl` whose path ends with `/sse` (including query parameters)."
         ),
-        fix="Switch to a Streamable HTTP endpoint (`type: \"http\"` / `/mcp`).",
+        fix='Switch to a Streamable HTTP endpoint (`type: "http"` / `/mcp`).',
         spec_ref="MCP 2026-07-28",
     ),
     # Skill (21)
@@ -740,9 +746,7 @@ def render_rules_terminal(rules: list[RuleDef], *, color: bool = True) -> str:
             badge = badge_raw
             rid = r.rule_id
             fix = f"          Fix: {r.fix}"
-        lines.append(
-            f"  {badge} {rid}  [{r.category}]  (confidence: {r.confidence})  {r.title}"
-        )
+        lines.append(f"  {badge} {rid}  [{r.category}]  (confidence: {r.confidence})  {r.title}")
         lines.append(f"          {r.description}")
         lines.append(fix)
     return "\n".join(lines)

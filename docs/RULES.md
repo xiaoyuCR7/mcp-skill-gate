@@ -193,7 +193,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Confidence:** `high`
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
-- **Description:** A JSON, Python, or TypeScript/JavaScript source file could not be decoded.
+- **Description:** A JSON, Python, TypeScript/JavaScript, Go, or Rust source file could not be decoded.
 - **How to fix:** Re-save the file using valid UTF-8 encoding.
 
 ### MCP_INVALID_HEADER_HINT
@@ -302,7 +302,7 @@ List rules by tier with `mcp-skill-gate rules --confidence heuristic`. SARIF out
 - **Category:** `mcp`
 - **Spec / source:** MCP 2026-07-28
 - **Description:** A parameter lacks explicit JSON Schema `type`, `anyOf`, `oneOf`, `allOf`, `$ref`, `const`, or `enum`.
-- **How to fix:** Add an explicit JSON Schema `type` or typed Python/Zod parameter annotation.
+- **How to fix:** Add an explicit JSON Schema `type` or typed Python/Zod/Go/Rust parameter annotation.
 
 ## Skill Rules
 

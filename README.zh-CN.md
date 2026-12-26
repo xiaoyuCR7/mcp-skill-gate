@@ -104,7 +104,7 @@ mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
 | 领域 | 示例 | 规则 |
 | :--- | :--- | :--- |
 | **Agent Skills**（`SKILL.md`，agentskills.io） | `name`/`description` 缺失或不合法、名称与目录不一致、相对链接失效、描述过于模糊、缺少"何时不要使用"的边界说明 | `SKILL_*` |
-| **MCP 工具**（Python、TS/JS、JSON/JSONC、`server.json`） | 缺少描述、Schema 无类型或过于宽松、`outputSchema` 非法、`readOnlyHint`/`destructiveHint` 冲突或误标、温和命名破坏性工具缺少防护、使用已废弃的 HTTP+SSE（支持 Zod `.int()`/`.enum()`/`.default()`、Valibot、ArkType、TypeBox、`Annotated`/`Field`、Python 类型别名与 snake_case/常量 `ToolAnnotations`） | `MCP_*` |
+| **MCP 工具**（Python、TS/JS、Go、Rust、JSON/JSONC、`server.json`、可选实时探测） | 缺少描述、Schema 无类型或过于宽松、`outputSchema` 非法、`readOnlyHint`/`destructiveHint` 冲突或误标、温和命名破坏性工具缺少防护、使用已废弃的 HTTP+SSE（支持 Zod `.int()`/`.enum()`/`.default()`、Valibot、ArkType、TypeBox、`Annotated`/`Field`、Python 类型别名与 snake_case/常量 `ToolAnnotations`、Go `go-sdk`/`mcp-go` 与 Rust `rmcp` 宏/构造器） | `MCP_*` |
 | **安全** | 隐藏/双向 Unicode、`<IMPORTANT>` 式工具投毒（忽略裸行内代码引用）、密钥外泄诱导（含 `$HOME/.ssh`、工具标题、中英文模式）、`curl \| sh` / `bash <(curl ...)`、过宽 `allowed-tools`（`*`、`Bash(*:*)`、`Bash(**)`）、`mcpServers` / 直连 Codex `config.toml` 中的明文密钥和未锁版本的 `npx`/`uvx` | `SEC_*`、`MCP_CONFIG_*` |
 | **触发冲突** | 描述重叠到足以干扰路由的技能/工具（Jaccard + TF-IDF，支持中英文，自动区分反义动词，按规范化顺序保证指纹稳定） | `COLLISION_*` |
 | **上下文预算** | 单个工具和单个 Server 的 Token 占用，可用 `--max-catalog-tokens` 设门禁 | `MCP_*_BLOAT` |
@@ -184,7 +184,7 @@ Routing Changes:
 
 ---
 
-## 配置文件、基线抑制与实时录制
+## 配置文件、基线抑制、实时探测与实时录制
 
 ### `.mcp-skill-gate.yaml`（扫描根目录及上级目录自动发现，或通过 `--config <path>` 指定）
 
@@ -219,6 +219,26 @@ mcp-skill-gate lint . --write-baseline .mcp-skill-gate-baseline.json
 # 2. CI 仅对新增问题返回非零退出码
 mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
 ```
+
+### 实时只读 MCP 探测（显式启用）
+
+当你需要审计本地 stdio 或 Streamable HTTP MCP Server 运行时实际暴露的 `tools/list` 目录（例如动态注册的工具或暂无静态解析器的语言），可显式传入 `--probe-stdio` 或 `--probe-http`。适配器完全基于 Python 标准库实现，不引入任何额外运行时依赖，且严格白名单只发送 `initialize`、`notifications/initialized` 与分页 `tools/list`——**绝不**执行 `tools/call` 或未知方法。
+
+```bash
+# 探测本地 stdio MCP Server（禁止 Shell 展开，shell=False）
+mcp-skill-gate lint --probe-stdio "python my_server.py" --probe-timeout 15
+
+# 探测 Streamable HTTP MCP Server（认证头仅从环境变量名读取）
+export MCP_TOKEN="..."
+mcp-skill-gate lint --probe-http "https://example.com/mcp" \
+  --probe-header-env "Authorization=MCP_TOKEN" --format sarif
+
+# 将实时工具目录与本地 SKILL.md 及基线门禁合并检查
+mcp-skill-gate lint ./skills --probe-stdio "node dist/index.js" \
+  --baseline .mcp-skill-gate-baseline.json --fail-on error
+```
+
+安全边界包含：有限超时（`0 < timeout <= 300`，默认 `15.0` 秒）、4 MiB 响应上限、2000 工具上限、20 页与游标循环检测、有界 stderr/噪声捕获、退出时强制回收子进程、拒绝非有限 JSON（`NaN`/`Infinity`）、拒绝 URL 内嵌 userinfo，以及阻止 `https`→`http` 重定向降级（最多 3 次重定向）。`--probe-header-env` 仅接受 `Header=ENV_VAR` 引用，避免密钥出现在命令行或报告中。
 
 ### 实时录制评测（`eval --mode record | update`）
 
@@ -296,6 +316,9 @@ repos:
 | `modelcontextprotocol/servers`（`27190e14`） | TypeScript + Python + `SKILL.md` | 73 tools / 11 skills | 56 | 30 | 740.2 ms |
 | `modelcontextprotocol/python-sdk`（`examples/`，`528341b`） | Python | 161 tools | 101 | 56 | 252.4 ms |
 | `PrefectHQ/fastmcp`（`examples/`，`45c67f3`） | Python + `SKILL.md` | 163 tools / 2 skills | 33 | 19 | 268.4 ms |
+| `modelcontextprotocol/go-sdk`（`examples/`，`efaaa89`） | Go | 41 tools | 74 | 17 | 295.4 ms |
+| `mark3labs/mcp-go`（`examples/`，`c0b7599`） | Go | 41 tools | 34 | 18 | 274.7 ms |
+| `modelcontextprotocol/rust-sdk`（`examples/servers`，`19201ed`） | Rust + `SKILL.md` | 24 tools / 1 skill | 13 | 8 | 183.9 ms |
 | `anthropics/skills`（`719bc4d`） | `SKILL.md` | 20 skills | 16 | 0 | 770.5 ms |
 
 ---
@@ -313,9 +336,16 @@ repos:
 - 报告器：`terminal`、`json`、`pr-comment`、`junit`、`sarif`（含 `partialFingerprints` 与 `helpUri`）、`html`（明暗主题、内联 SVG、零 JS / 零 CDN）
 - 加固版复合 `action.yml`、包内嵌演示固件、多系统多 Python 版本 CI 矩阵、顶层 Python SDK 导出及 PyPI Trusted Publishing 发版工作流
 
-### `v0.2.0` 计划中
-- 实时 MCP stdio/HTTP `RunnerBackend` 与 schema 内省适配器（免手写解析器即可覆盖 Go / Rust / Java MCP 服务）
+### `v0.2.0` 已就绪
+- 模块化 `scanners/`（`MCPScanner` 协议与 `ScannerRegistry`、共享类 C 词法工具、工具审计器）与 `reporters/`（`terminal`、`json`、`sarif`、`junit`、`pr_comment`、`html`）包拆分，保留完整向后兼容门面模块
+- 零额外依赖的 Go（`modelcontextprotocol/go-sdk`、`mark3labs/mcp-go`）与 Rust（`modelcontextprotocol/rust-sdk` / `rmcp`）MCP 静态扫描器（支持 Schema、annotations 与废弃 SSE 检测）
+- 显式启用、严格只读的实时 MCP 探测适配器（`--probe-stdio`、`--probe-http`、`--probe-timeout`、`--probe-header-env`），具备超时、响应/工具/分页上限与重定向降级阻断，完整复用静态/冲突/安全/预算/基线流水线
+- 并入 `v0.1.0` 之后的全部加固项（动态 `_version.py`、PEP 561 `py.typed`、PyPI README 绝对链接、两阶段实时评测与 CLI/Action 参数兼容）
+
+### `v0.3.0` 计划中
 - 可选依赖（`[embeddings]`）的向量语义冲突评分
+- 面向端到端工具执行回放的实时 MCP 评测 `RunnerBackend`
+- Java 与 C# MCP 静态扫描器
 
 ---
 

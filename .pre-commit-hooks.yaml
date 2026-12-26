@@ -4,4 +4,4 @@
   entry: mcp-skill-gate lint
   language: python
   pass_filenames: false
-  types_or: [markdown, python, json, toml, yaml, ts, tsx, javascript, jsx]
+  types_or: [markdown, python, json, toml, yaml, ts, tsx, javascript, jsx, go, rust]

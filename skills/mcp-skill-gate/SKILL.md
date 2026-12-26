@@ -9,7 +9,8 @@ Use this skill whenever validating, securing, or benchmarking MCP tool definitio
 
 ## When to use
 
-- Auditing a repository's `SKILL.md` files, Python/TypeScript/JSON MCP tool definitions, or `.mcp.json` configs.
+- Auditing a repository's `SKILL.md` files, Python/TypeScript/JavaScript/Go/Rust/JSON MCP tool definitions, or `.mcp.json` configs.
+- Optionally introspecting a trusted local stdio or Streamable HTTP MCP server strictly in read-only mode (`--probe-stdio`, `--probe-http`, `--probe-timeout`, `--probe-header-env`), running only `initialize` and `tools/list`.
 - Checking locally installed Claude Code, Codex, Cursor, VS Code, Windsurf, Gemini CLI, and GitHub Copilot skills or MCP configs (`--installed`).
 - Previewing and applying safe deterministic auto-fixes (`--fix` / `--dry-run`).
 - Reviewing security findings such as prompt-injection phrasing, hidden Unicode controls, credential exposure, or unpinned server commands.
@@ -20,7 +21,7 @@ Use this skill whenever validating, securing, or benchmarking MCP tool definitio
 ## Do not use for
 
 - General application code formatting, type-checking, or business-logic unit tests unrelated to MCP or `SKILL.md`.
-- Executing untrusted MCP servers directly (this tool runs static analysis and offline replay only).
+- Invoking unknown or mutating MCP tool calls (live probing is explicit opt-in and strictly read-only `tools/list` introspection).
 
 ## Workflow
 

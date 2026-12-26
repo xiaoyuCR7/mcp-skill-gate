@@ -1,0 +1,63 @@
+"""Shared formatting helpers for mcp-skill-gate reporters."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+from urllib.parse import quote
+
+from mcp_skill_gate.config import _strip_leading_dot_slash
+
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+_RESET = "\033[0m"
+_BOLD = "\033[1m"
+_RED = "\033[31m"
+_YELLOW = "\033[33m"
+_BLUE = "\033[34m"
+_GREEN = "\033[32m"
+_DIM = "\033[2m"
+
+
+def _sanitize_xml(text: str) -> str:
+    return _XML_ILLEGAL_RE.sub("", str(text))
+
+
+def _paint(text: str, code: str, color: bool) -> str:
+    return f"{code}{text}{_RESET}" if color else text
+
+
+def _sort_findings(findings: list[Any]) -> list[Any]:
+    return sorted(
+        findings,
+        key=lambda f: (-f.severity.rank, f.path, f.line or 0, f.rule_id, f.target or ""),
+    )
+
+
+def _escape_md_cell(text: str) -> str:
+    return str(text).replace("|", r"\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
+def _sarif_uri(path_str: str) -> str:
+    return quote(_strip_leading_dot_slash(path_str), safe="/:@-._~")
+
+
+def _format_cost_delta(deltas: dict[str, Any]) -> str:
+    cost = deltas.get("cost_usd")
+    if not cost:
+        return "n/a"
+    pct = cost.get("delta_pct")
+    pct_str = f" ({pct:+.1f}%)" if pct is not None else ""
+    return f"${cost['baseline']:.6f} -> ${cost['candidate']:.6f} ({cost['delta']:+.6f}{pct_str})"
+
+
+def _format_finding_loc(item: dict[str, Any]) -> str:
+    path = str(item.get("path") or "")
+    line = item.get("line")
+    return f"{path}:{line}" if line else path
+
+
+def _clean_demo_label(label: str) -> str:
+    if "_demo_data" in label or "site-packages" in label:
+        return label.replace("\\", "/").rsplit("/", 1)[-1]
+    return label

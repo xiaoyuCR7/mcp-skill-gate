@@ -104,7 +104,7 @@ Then add the [GitHub Action](#github-action-actionyml) or [`pre-commit` hook](#p
 | Area | Examples | Rules |
 | :--- | :--- | :--- |
 | **Agent Skills** (`SKILL.md`, agentskills.io) | missing or invalid `name`/`description`, name ≠ directory, broken relative links, vague descriptions, no "when *not* to use" boundary | `SKILL_*` |
-| **MCP tools** (Python, TS/JS, JSON/JSONC, `server.json`) | missing descriptions, untyped or loose schemas, invalid `outputSchema`, conflicting or misleading `readOnlyHint`/`destructiveHint`, mild-named destructive tools without guardrails, deprecated HTTP+SSE (incl. Zod `.int()`/`.enum()`/`.default()`, Valibot, ArkType, TypeBox, `Annotated`/`Field`, Python type aliases & snake_case/constant `ToolAnnotations`) | `MCP_*` |
+| **MCP tools** (Python, TS/JS, Go, Rust, JSON/JSONC, `server.json`, opt-in live probe) | missing descriptions, untyped or loose schemas, invalid `outputSchema`, conflicting or misleading `readOnlyHint`/`destructiveHint`, mild-named destructive tools without guardrails, deprecated HTTP+SSE (incl. Zod `.int()`/`.enum()`/`.default()`, Valibot, ArkType, TypeBox, `Annotated`/`Field`, Python type aliases & snake_case/constant `ToolAnnotations`, Go `go-sdk`/`mcp-go` & Rust `rmcp` macros/builders) | `MCP_*` |
 | **Security** | hidden/bidi Unicode, `<IMPORTANT>`-style tool poisoning (ignoring bare inline code), credential-exfiltration lures (incl. `$HOME/.ssh`, tool titles, CJK patterns), `curl \| sh` / `bash <(curl ...)`, `allowed-tools` wildcards (`*`, `Bash(*:*)`, `Bash(**)`), plaintext secrets and unpinned `npx`/`uvx` in `mcpServers` / direct Codex `config.toml` | `SEC_*`, `MCP_CONFIG_*` |
 | **Trigger collisions** | skills/tools whose descriptions overlap enough to confuse routing (Jaccard + TF-IDF, English and Chinese, opposing-verb disambiguation, canonical pair order for stable fingerprints) | `COLLISION_*` |
 | **Context budget** | per-tool and per-server token footprint, with a `--max-catalog-tokens` gate | `MCP_*_BLOAT` |
@@ -184,7 +184,7 @@ To record your *own* cassette against a real or local model, see [Live eval reco
 
 ---
 
-## Configuration, Baselines & Live Recording
+## Configuration, Baselines, Live Probe & Live Recording
 
 ### `.mcp-skill-gate.yaml` (auto-discovered at scan root or ancestors, or `--config <path>`)
 
@@ -219,6 +219,26 @@ mcp-skill-gate lint . --write-baseline .mcp-skill-gate-baseline.json
 # 2. Gate CI so only newly introduced issues fail the build
 mcp-skill-gate lint . --baseline .mcp-skill-gate-baseline.json --fail-on error
 ```
+
+### Live read-only MCP probe (opt-in)
+
+When you want to audit the *runtime* `tools/list` catalog of a local stdio or Streamable HTTP MCP server (including dynamic servers or languages without static parsers), pass `--probe-stdio` or `--probe-http`. The probe uses only Python stdlib, adds zero extra runtime dependencies, and strictly allowlists `initialize`, `notifications/initialized`, and paginated `tools/list` — it **never** invokes `tools/call` or unknown methods.
+
+```bash
+# Probe a local stdio MCP server (no shell expansion; shell=False)
+mcp-skill-gate lint --probe-stdio "python my_server.py" --probe-timeout 15
+
+# Probe a Streamable HTTP MCP server with auth read strictly from an env var
+export MCP_TOKEN="..."
+mcp-skill-gate lint --probe-http "https://example.com/mcp" \
+  --probe-header-env "Authorization=MCP_TOKEN" --format sarif
+
+# Combine live tool catalog with local SKILL.md files and baseline gating
+mcp-skill-gate lint ./skills --probe-stdio "node dist/index.js" \
+  --baseline .mcp-skill-gate-baseline.json --fail-on error
+```
+
+Guardrails enforce finite timeouts (`0 < timeout <= 300`, default `15.0` s), 4 MiB response cap, 2000-tool cap, 20-page / cycle-guarded pagination, bounded stderr/noise capture, child process termination/kill on exit, non-finite JSON (`NaN`/`Infinity`) rejection, URL userinfo rejection, and `https`→`http` redirect downgrade blocking (max 3 redirects). `--probe-header-env` accepts only `Header=ENV_VAR` references so secrets are never passed on the command line or persisted in reports.
 
 ### Live eval recording (`eval --mode record | update`)
 
@@ -296,6 +316,9 @@ Use the bundled dogfood skill [`skills/mcp-skill-gate/SKILL.md`](https://github.
 | `modelcontextprotocol/servers` (`27190e14`) | TypeScript + Python + `SKILL.md` | 73 tools / 11 skills | 56 | 30 | 740.2 ms |
 | `modelcontextprotocol/python-sdk` (`examples/`, `528341b`) | Python | 161 tools | 101 | 56 | 252.4 ms |
 | `PrefectHQ/fastmcp` (`examples/`, `45c67f3`) | Python + `SKILL.md` | 163 tools / 2 skills | 33 | 19 | 268.4 ms |
+| `modelcontextprotocol/go-sdk` (`examples/`, `efaaa89`) | Go | 41 tools | 74 | 17 | 295.4 ms |
+| `mark3labs/mcp-go` (`examples/`, `c0b7599`) | Go | 41 tools | 34 | 18 | 274.7 ms |
+| `modelcontextprotocol/rust-sdk` (`examples/servers`, `19201ed`) | Rust + `SKILL.md` | 24 tools / 1 skill | 13 | 8 | 183.9 ms |
 | `anthropics/skills` (`719bc4d`) | `SKILL.md` | 20 skills | 16 | 0 | 770.5 ms |
 
 ---
@@ -313,9 +336,16 @@ Use the bundled dogfood skill [`skills/mcp-skill-gate/SKILL.md`](https://github.
 - Reporters: `terminal`, `json`, `pr-comment`, `junit`, `sarif` (with `partialFingerprints` & `helpUri`), `html` (light/dark, inline SVG, zero JS/CDN)
 - Hardened composite `action.yml`, wheel-bundled demo fixtures, OS/Python CI matrix, top-level Python SDK exports, and PyPI Trusted Publishing release workflow
 
-### Planned for `v0.2.0`
-- Live MCP stdio/HTTP `RunnerBackend` & schema introspection adapter (covering Go/Rust/Java servers without extra static parsers)
+### Ready for `v0.2.0`
+- Modular `scanners/` package (`MCPScanner` protocol & `ScannerRegistry`, shared C-style lexer, tool auditor) and `reporters/` package (`terminal`, `json`, `sarif`, `junit`, `pr_comment`, `html`), with full backward-compatible facade modules
+- Zero-dependency Go (`modelcontextprotocol/go-sdk`, `mark3labs/mcp-go`) and Rust (`modelcontextprotocol/rust-sdk` / `rmcp`) static MCP scanners with schema, annotation, and deprecated SSE extraction
+- Explicit opt-in, strictly read-only live MCP probe adapter (`--probe-stdio`, `--probe-http`, `--probe-timeout`, `--probe-header-env`) with timeout, byte/tool/page caps, redirect downgrade blocking, and full reuse of static/collision/security/budget/baseline pipelines
+- Folded post-`v0.1.0` hardening items (dynamic `_version.py`, PEP 561 `py.typed`, PyPI README absolute links, two-stage live eval, and CLI/Action parameters)
+
+### Planned for `v0.3.0`
 - Optional embedding-based semantic collision scoring behind an extra dependency (`[embeddings]`)
+- Live MCP eval `RunnerBackend` for end-to-end tool execution replay
+- Java and C# static MCP scanners
 
 ---
 

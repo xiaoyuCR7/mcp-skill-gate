@@ -31,6 +31,13 @@ from mcp_skill_gate.live_backends import (
     LiveBackendError,
     OpenAICompatibleBackend,
 )
+from mcp_skill_gate.live_probe import (
+    DEFAULT_PROBE_TIMEOUT,
+    LiveProbeError,
+    parse_probe_stdio_command,
+    probe_http_mcp,
+    probe_stdio_mcp,
+)
 from mcp_skill_gate.reporters import (
     format_demo_html,
     format_diff_html,
@@ -60,7 +67,7 @@ from mcp_skill_gate.rules import (
     render_rules_terminal,
     rule_help_uri,
 )
-from mcp_skill_gate.runner import run_layer0_audit
+from mcp_skill_gate.runner import run_layer0_audit, run_live_probe_audit
 from mcp_skill_gate.spec import (
     STARTER_EVAL_SUITE_TEMPLATE,
     SpecValidationError,
@@ -96,13 +103,46 @@ def build_parser() -> argparse.ArgumentParser:
     lint_parser.add_argument(
         "path",
         nargs="?",
-        default=".",
+        default=None,
         help="Path to SKILL.md, MCP tool file, or directory (default: .).",
     )
     lint_parser.add_argument(
         "--installed",
         action="store_true",
         help="Audit locally installed Claude/Codex/Cursor skills and MCP client configs.",
+    )
+    lint_parser.add_argument(
+        "--probe-stdio",
+        default=None,
+        help=(
+            "Explicit opt-in: spawn a local stdio MCP server command and run read-only "
+            "`tools/list` introspection (never calls tools)."
+        ),
+    )
+    lint_parser.add_argument(
+        "--probe-http",
+        default=None,
+        help=(
+            "Explicit opt-in: connect to a Streamable HTTP MCP URL and run read-only "
+            "`tools/list` introspection (never calls tools)."
+        ),
+    )
+    lint_parser.add_argument(
+        "--probe-timeout",
+        type=float,
+        default=None,
+        help=(
+            f"Wall-clock timeout in seconds for live MCP probe (default: {DEFAULT_PROBE_TIMEOUT})."
+        ),
+    )
+    lint_parser.add_argument(
+        "--probe-header-env",
+        action="append",
+        default=None,
+        help=(
+            "HTTP header read from an env var for --probe-http "
+            "(format: HEADER=ENV_VAR, repeatable)."
+        ),
     )
     lint_parser.add_argument(
         "--home",
@@ -583,9 +623,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 _write_output_file(
                     args.html,
-                    format_demo_html(
-                        bundle.lint_report, bundle.eval_report, bundle.diff_report
-                    ),
+                    format_demo_html(bundle.lint_report, bundle.eval_report, bundle.diff_report),
                 )
             except OSError as exc:
                 print(f"Error: Failed to write HTML report {args.html}: {exc}", file=sys.stderr)
@@ -611,6 +649,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "lint":
+        is_probe = bool(args.probe_stdio or args.probe_http)
+        target_arg = args.path if args.path is not None else "."
+        if args.probe_stdio and args.probe_http:
+            print("Error: Cannot combine --probe-stdio and --probe-http.", file=sys.stderr)
+            return 2
+        if is_probe and args.installed:
+            print(
+                "Error: Live probe flags cannot be combined with --installed.",
+                file=sys.stderr,
+            )
+            return 2
+        if is_probe and args.fix:
+            print(
+                "Error: Live probe flags cannot be combined with --fix.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.probe_timeout is not None and not is_probe:
+            print(
+                "Error: --probe-timeout requires --probe-stdio or --probe-http.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.probe_header_env and not args.probe_http:
+            print(
+                "Error: --probe-header-env requires --probe-http.",
+                file=sys.stderr,
+            )
+            return 2
         if args.dry_run and not args.fix:
             print("Error: --dry-run can only be used with --fix.", file=sys.stderr)
             return 2
@@ -618,8 +685,58 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("Error: --fix cannot be combined with --installed.", file=sys.stderr)
             return 2
         categories = set(args.category) if args.category else None
+        probe_result = None
+        probe_headers: dict[str, str] = {}
+        if args.probe_header_env:
+            for spec in args.probe_header_env:
+                if "=" not in spec:
+                    print(
+                        "Error: Invalid --probe-header-env format; expected HEADER=ENV_VAR.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                hdr_name, env_name = (part.strip() for part in spec.split("=", 1))
+                if not hdr_name or not env_name:
+                    print(
+                        "Error: Invalid --probe-header-env format; expected HEADER=ENV_VAR.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                env_val = os.environ.get(env_name)
+                if not env_val:
+                    print(
+                        f"Error: Environment variable '{env_name}' for header "
+                        f"'{hdr_name}' is not set or empty.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                probe_headers[hdr_name] = env_val
         try:
-            if args.installed:
+            if is_probe:
+                eff_timeout = (
+                    DEFAULT_PROBE_TIMEOUT if args.probe_timeout is None else args.probe_timeout
+                )
+                if args.probe_stdio:
+                    cmd_parts = parse_probe_stdio_command(args.probe_stdio)
+                    probe_result = probe_stdio_mcp(cmd_parts, timeout=eff_timeout)
+                else:
+                    probe_result = probe_http_mcp(
+                        args.probe_http,
+                        timeout=eff_timeout,
+                        headers=probe_headers or None,
+                    )
+                report = run_live_probe_audit(
+                    probe_result,
+                    config_path=args.config,
+                    baseline_path=args.baseline,
+                    cross_server_collisions=args.cross_server_collisions,
+                    max_catalog_tokens=args.max_catalog_tokens,
+                    min_confidence=args.min_confidence,
+                    categories=categories,
+                    min_severity=args.min_severity,
+                    static_target=args.path,
+                )
+            elif args.installed:
                 home_path = Path(args.home) if args.home else None
                 report = run_installed_audit(
                     home=home_path,
@@ -633,7 +750,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             else:
                 report = run_layer0_audit(
-                    args.path,
+                    target_arg,
                     config_path=args.config,
                     baseline_path=args.baseline,
                     cross_server_collisions=args.cross_server_collisions,
@@ -644,7 +761,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 if args.fix:
                     fix_res = apply_safe_fixes(
-                        Path(args.path), report.findings, dry_run=args.dry_run
+                        Path(target_arg), report.findings, dry_run=args.dry_run
                     )
                     if fix_res.applied:
                         verb = "Would fix" if args.dry_run else "Fixed"
@@ -660,7 +777,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             )
                         if not args.dry_run:
                             report = run_layer0_audit(
-                                args.path,
+                                target_arg,
                                 config_path=args.config,
                                 baseline_path=args.baseline,
                                 cross_server_collisions=args.cross_server_collisions,
@@ -673,7 +790,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                         print("No auto-fixable findings.", file=sys.stderr)
             if args.write_baseline:
                 if args.baseline:
-                    if args.installed:
+                    if probe_result is not None:
+                        bl_report = run_live_probe_audit(
+                            probe_result,
+                            config_path=args.config,
+                            baseline_path=None,
+                            cross_server_collisions=args.cross_server_collisions,
+                            max_catalog_tokens=args.max_catalog_tokens,
+                            min_confidence=args.min_confidence,
+                            categories=categories,
+                            min_severity=args.min_severity,
+                            static_target=args.path,
+                        )
+                    elif args.installed:
                         bl_report = run_installed_audit(
                             home=Path(args.home) if args.home else None,
                             config_path=args.config,
@@ -686,7 +815,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         )
                     else:
                         bl_report = run_layer0_audit(
-                            args.path,
+                            target_arg,
                             config_path=args.config,
                             baseline_path=None,
                             cross_server_collisions=args.cross_server_collisions,
@@ -703,7 +832,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"Wrote baseline ({bl_count} finding(s)) to {bl_path}.",
                     file=sys.stderr,
                 )
-        except (FileNotFoundError, ConfigError, ValueError, OSError) as exc:
+        except (FileNotFoundError, ConfigError, LiveProbeError, ValueError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
@@ -742,7 +871,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: Failed to write report output: {exc}", file=sys.stderr)
             return 2
         if report.is_empty_scan:
-            _print_empty_scan_hint(installed=bool(args.installed), target=args.path)
+            if is_probe:
+                print(
+                    f"Note: live MCP probe returned 0 tools from {report.target}.",
+                    file=sys.stderr,
+                )
+            else:
+                _print_empty_scan_hint(installed=bool(args.installed), target=target_arg)
             if args.fail_on_empty:
                 return 1
         if args.write_baseline and not args.baseline:

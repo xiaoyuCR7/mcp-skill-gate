@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_rule_registry_covers_all_emitted_rules_and_docs() -> None:
     src_dir = REPO_ROOT / "src" / "mcp_skill_gate"
     found_ids: set[str] = {"COLLISION_HIGH", "COLLISION_MODERATE"}
-    for py_file in src_dir.glob("*.py"):
+    for py_file in src_dir.rglob("*.py"):
         text = py_file.read_text(encoding="utf-8")
         found_ids.update(re.findall(r'rule_id="([A-Z0-9_]+)"', text))
     missing = sorted(found_ids - set(RULES))

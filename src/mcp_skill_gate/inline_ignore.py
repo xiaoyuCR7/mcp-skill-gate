@@ -10,6 +10,7 @@ from pathlib import Path
 from mcp_skill_gate.models import Finding
 
 _TS_JS_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"})
+_C_STYLE_SUFFIXES = _TS_JS_SUFFIXES | frozenset({".go", ".rs"})
 _MD_SUFFIXES = frozenset({".md", ".markdown"})
 
 _RULE_LIST_SPLIT_RE = re.compile(r"[\s,]+")
@@ -263,7 +264,7 @@ def _extract_code_comment(line: str, marker: str) -> tuple[str | None, bool]:
 
 def _parse_file_directives(path: Path) -> _FileDirectives:
     suffix = path.suffix.lower()
-    if suffix not in _MD_SUFFIXES and suffix != ".py" and suffix not in _TS_JS_SUFFIXES:
+    if suffix not in _MD_SUFFIXES and suffix != ".py" and suffix not in _C_STYLE_SUFFIXES:
         return _FileDirectives(suffix=suffix)
     try:
         raw = path.read_text(encoding="utf-8-sig")
@@ -359,7 +360,7 @@ def _parse_file_directives(path: Path) -> _FileDirectives:
                         _apply_directive(
                             line_no, directive[0], directive[1], comment_only=comment_only
                         )
-        elif suffix in _TS_JS_SUFFIXES:
+        elif suffix in _C_STYLE_SUFFIXES:
             comment, comment_only = _extract_code_comment(line, "//")
             if comment is not None:
                 m = _JS_LINE_DIRECTIVE_RE.search(comment)
@@ -383,7 +384,7 @@ def _parse_file_directives(path: Path) -> _FileDirectives:
         if suffix in _MD_SUFFIXES:
             # Unclosed disable in Markdown covers file-level/frontmatter findings too
             parsed.file_rules.update(active_rules)
-        elif suffix == ".py" or suffix in _TS_JS_SUFFIXES:
+        elif suffix == ".py" or suffix in _C_STYLE_SUFFIXES:
             # Unclosed disable in Python/TS/JS also covers line=None findings (e.g. COLLISION_*)
             parsed.file_level_rules.update(active_rules)
 
