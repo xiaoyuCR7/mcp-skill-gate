@@ -273,7 +273,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: xiaoyuCR7/mcp-skill-gate@v0.2.0
+      - uses: xiaoyuCR7/mcp-skill-gate@v0.2.1
         with:
           command: lint
           target: .
@@ -297,7 +297,7 @@ jobs:
 ```yaml
 repos:
   - repo: https://github.com/xiaoyuCR7/mcp-skill-gate
-    rev: v0.2.0
+    rev: v0.2.1
     hooks:
       - id: mcp-skill-gate
 ```
@@ -341,6 +341,11 @@ repos:
 - 零额外依赖的 Go（`modelcontextprotocol/go-sdk`、`mark3labs/mcp-go`）与 Rust（`modelcontextprotocol/rust-sdk` / `rmcp`）MCP 静态扫描器（支持 Schema、annotations 与废弃 SSE 检测）
 - 显式启用、严格只读的实时 MCP 探测适配器（`--probe-stdio`、`--probe-http`、`--probe-timeout`、`--probe-header-env`），具备超时、响应/工具/分页上限与重定向降级阻断，完整复用静态/冲突/安全/预算/基线流水线
 - 并入 `v0.1.0` 之后的全部加固项（动态 `_version.py`、PEP 561 `py.typed`、PyPI README 绝对链接、两阶段实时评测与 CLI/Action 参数兼容）
+
+### `v0.2.1` 已上线
+- 跨文件 Go 包级/导入结构体与别名解析（含嵌入结构体合并）、私有包装 DSL 支持（`github-mcp-server` 的 `NewTool[In, Out]` / `NewToolWithSchemaOptions`、`mcp-grafana` 的 `mcpgrafana.MustTool`）及 Go `jsonschema.Schema` 组合子与标量关键字解析（`AnyOf`、`OneOf`、`AllOf`、`Types`、`Enum`、`Ref`、`Const`、`Items`）
+- 跨文件 Rust Crate 级结构体与类型别名解析（以 `Cargo.toml` 为锚点解析 `use`/`pub use` 重导出、别名、通配符与 `#[serde(flatten)]`）
+- 加固实时探测（`307`/`308` 重定向方法与请求体保留、进程组清理、增量 SSE 解码、每次读取前的 slow-loris 超时收紧、stdio JSON-RPC 批数组支持及密钥脱敏）、终端 ANSI/控制序列净化、HTML `overflow-wrap: anywhere` 与严格有限 JSON 解析（拒绝 `NaN`/`Infinity`）
 
 ### `v0.3.0` 计划中
 - 可选依赖（`[embeddings]`）的向量语义冲突评分

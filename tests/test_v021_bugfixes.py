@@ -411,3 +411,228 @@ server.registerTool(
     result = TsJsMCPScanner().scan(tmp_path)
     assert [t.name for t in result.tools] == ["real_tool"]
     assert not any(f.rule_id == "MCP_DEPRECATED_SSE_TRANSPORT" for f in result.findings)
+
+
+def test_json_config_rejects_non_standard_nan_and_infinity(tmp_path: Path) -> None:
+    from mcp_skill_gate.scanners.go_mcp import _parse_go_raw_schema
+    from mcp_skill_gate.scanners.json_config import JsonConfigMCPScanner
+    from mcp_skill_gate.scanners.rust_mcp import _parse_json_macro
+
+    bad_tools = tmp_path / "tools.json"
+    bad_tools.write_text(
+        '{"tools": [{"name": "t1", "description": "desc", '
+        '"inputSchema": {"type": "object", "default": NaN}}]}',
+        encoding="utf-8",
+    )
+    bad_inf = tmp_path / "inf_tools.json"
+    bad_inf.write_text(
+        '{"tools": [{"name": "t2", "description": "desc", '
+        '"inputSchema": {"type": "object", "min": -Infinity, "max": Infinity}}]}',
+        encoding="utf-8",
+    )
+    bad_jsonc = tmp_path / ".mcp.json"
+    bad_jsonc.write_text(
+        '// comment\n{"mcpServers": {"s": {"command": "echo", "timeout": Infinity}}}\n',
+        encoding="utf-8",
+    )
+    bad_server = tmp_path / "server.json"
+    bad_server.write_text('{"name": "io.test/srv", "score": NaN}\n', encoding="utf-8")
+    good_dir = tmp_path / "good"
+    good_dir.mkdir()
+    (good_dir / "tools.json").write_text(
+        '{"tools": [{"name": "nan_text_tool", '
+        '"description": "Handles literal NaN and Infinity strings safely.", '
+        '"inputSchema": {"type": "object", "properties": {"label": {"type": "string"}}}}]}',
+        encoding="utf-8",
+    )
+
+    res = JsonConfigMCPScanner().scan(tmp_path)
+    assert [t.name for t in res.tools] == ["nan_text_tool"]
+    assert res.configs_scanned == 0
+    invalid_paths = {f.path for f in res.findings if f.rule_id == "MCP_INVALID_JSON"}
+    assert invalid_paths == {"tools.json", "inf_tools.json", ".mcp.json", "server.json"}
+
+    # Go and Rust raw JSON schema helpers also reject NaN/Infinity.
+    assert _parse_go_raw_schema('`{"type":"object","x":NaN}`', {}) is None
+    assert _parse_go_raw_schema('`{"type":"object","x":Infinity}`', {}) is None
+    assert _parse_json_macro('json!({"type": "object", "x": NaN})') is None
+    assert _parse_json_macro('json!({"type": "object", "x": -Infinity})') is None
+
+
+def test_html_reporters_include_overflow_wrap_for_long_unbroken_tokens() -> None:
+    from mcp_skill_gate.reporters import format_demo_html
+
+    long_token = "super_long_unbroken_identifier_" * 10
+    lint_rep = Report(
+        target=f"live://stdio/{long_token}",
+        findings=[
+            Finding(
+                rule_id="MCP_SHORT_DESCRIPTION",
+                severity=Severity.WARNING,
+                category="mcp",
+                message=f"Tool {long_token} description too short.",
+                path=f"pkg/{long_token}.go",
+                line=1,
+                target=long_token,
+                suggestion=f"Rename {long_token}.",
+            )
+        ],
+    )
+    eval_rep = EvalReport(
+        suite_name=long_token,
+        backend="offline",
+        results=[
+            CaseResult(
+                case=EvalCase(id=long_token, prompt="p"),
+                trace=CaseTrace(
+                    case_id=long_token,
+                    selected_skill=long_token,
+                    called_tools=[ToolCall(name=long_token)],
+                ),
+                passed=True,
+            )
+        ],
+    )
+    diff_rep = DiffReport(
+        kind="lint",
+        baseline_label=long_token,
+        candidate_label=long_token,
+        verdict="PASS",
+    )
+
+    for rendered in (
+        format_html(lint_rep),
+        format_eval_html(eval_rep),
+        format_diff_html(diff_rep),
+        format_demo_html(lint_rep, eval_rep, diff_rep),
+    ):
+        assert "overflow-wrap: anywhere;" in rendered
+        assert "white-space: nowrap;" in rendered
+        assert "<script" not in rendered
+        assert long_token in rendered
+
+
+def test_terminal_reporters_strip_untrusted_ansi_and_control_sequences() -> None:
+    from mcp_skill_gate.live_probe import ProbeResult
+    from mcp_skill_gate.models import ToolSpec
+    from mcp_skill_gate.runner import run_live_probe_audit
+
+    evil_name = "bad\x1b[36m\x1b[2J\x9b2J\x1bc\r\x08tool\n  PASS"
+    evil_desc = (
+        "\x1b]8;;https://evil.test\x07click\x1b]8;;\x07 "
+        "\x1b]52;c;ZGF0YQ==\x07 "
+        "\x1bP1$r\x1b\\ "
+        "Short.\n  [PASS] fake"
+    )
+    probe = ProbeResult(
+        target_label="live://stdio/evil\x1b[2Jsrv",
+        transport="stdio",
+        tools=[
+            ToolSpec(
+                name=evil_name,
+                description=evil_desc,
+                title="Title\x1b[35mX\x07",
+                input_schema={"type": "object"},
+                path="live://stdio/evil\x1b[2Jsrv",
+                source="live-stdio",
+            )
+        ],
+    )
+    report = run_live_probe_audit(probe)
+
+    plain = format_terminal(report, color=False)
+    for bad_seq in ("\x1b", "\x9b", "\x9d", "\r", "\x08", "\x07", "2J", "]8;;", "]52;", "badc"):
+        assert bad_seq not in plain, f"Unexpected {bad_seq!r} in plain terminal output: {plain!r}"
+    assert "\n  PASS" not in plain
+
+    colored = format_terminal(report, color=True)
+    # Our own styling ANSI codes remain intact.
+    assert "\033[1m" in colored
+    # Untrusted injected sequences must not survive.
+    for bad_seq in (
+        "\x9b",
+        "\x9d",
+        "\r",
+        "\x08",
+        "\x07",
+        "2J",
+        "]8;;",
+        "]52;",
+        "\x1bc",
+        "\x1b[36m",
+        "badc",
+    ):
+        assert bad_seq not in colored, f"Unexpected {bad_seq!r} in colored output: {colored!r}"
+    assert "\n  PASS" not in colored
+
+    eval_rep = EvalReport(
+        suite_name="s\x1b[2J",
+        backend="offline\x1b]8;;https://evil.test\x07x\x1b]8;;\x07",
+        results=[
+            CaseResult(
+                case=EvalCase(id="c\x1b[31m1\r2", prompt="p"),
+                trace=CaseTrace(
+                    case_id="c\x1b[31m1\r2",
+                    selected_skill="sk\x9b2J",
+                    called_tools=[ToolCall(name="tl\x1bc")],
+                ),
+                passed=False,
+                failures=["boom\x1b[2J\n  PASS"],
+            )
+        ],
+    )
+    eval_plain = format_eval_terminal(eval_rep, color=False)
+    for bad_seq in ("\x1b", "\x9b", "\r", "\x07", "2J", "]8;;"):
+        assert bad_seq not in eval_plain
+
+    diff_rep = DiffReport(
+        kind="lint",
+        baseline_label="b\x1b[2J.json",
+        candidate_label="c\x1b]52;c;YQ==\x07.json",
+        verdict="REGRESSION",
+        reasons=["bad\x1b[31m\n  PASS"],
+        routing_changes=[
+            RoutingChange(
+                case_id="c\x1b[2J",
+                field="skill\x07",
+                baseline="a\r",
+                candidate="b\x9b2J",
+            )
+        ],
+        arg_mutations=[
+            ArgMutation(
+                case_id="c\x1b[2J",
+                tool="tl\x1bc",
+                baseline_args={"a": "\x1b[31m"},
+                candidate_args={"a": "\x08"},
+            )
+        ],
+        deltas={
+            "new_findings": [
+                {
+                    "severity": "error",
+                    "rule_id": "R\x1b[2J",
+                    "path": "p\x07.go",
+                    "line": 1,
+                    "message": "m\x1b[31m\r",
+                }
+            ],
+            "catalog_changes": {
+                "added_tools": ["t\x1b[2J"],
+                "removed_tools": ["r\x07"],
+                "added_skills": ["s\x9b2J"],
+                "removed_skills": ["q\x1bc"],
+                "breaking_schema_changes": [
+                    {
+                        "severity": "error",
+                        "kind": "param_removed\x1b[2J",
+                        "path": "t\x07.p",
+                        "detail": "removed\r\n  PASS",
+                    }
+                ],
+            },
+        },
+    )
+    diff_plain = format_diff_terminal(diff_rep, color=False)
+    for bad_seq in ("\x1b", "\x9b", "\r", "\x08", "\x07", "2J", "]52;"):
+        assert bad_seq not in diff_plain

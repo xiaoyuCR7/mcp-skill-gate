@@ -15,6 +15,7 @@ from mcp_skill_gate.reporters._common import (
     _format_cost_delta,
     _format_finding_loc,
     _paint,
+    _sanitize_terminal_text,
     _sanitize_utf8,
     _sort_findings,
 )
@@ -28,6 +29,7 @@ def format_terminal(
     fail_on_confidence: str = "heuristic",
 ) -> str:
     """Render a clean ANSI terminal summary report for Layer 0 static lint."""
+    s = _sanitize_terminal_text
     lines: list[str] = []
     status_text = (
         _paint("FAIL", f"{_BOLD}{_RED}", color)
@@ -35,7 +37,7 @@ def format_terminal(
         else _paint("PASS", f"{_BOLD}{_GREEN}", color)
     )
     lines.append(f"{_paint('mcp-skill-gate', _BOLD, color)} Layer 0 Static Audit  [{status_text}]")
-    lines.append(f"Target: {report.target}")
+    lines.append(f"Target: {s(report.target)}")
     cfg_suffix = f", {report.configs_scanned} config(s)" if report.configs_scanned > 0 else ""
     lines.append(
         f"Scanned: {len(report.skills)} skill(s), {len(report.tools)} tool(s){cfg_suffix} "
@@ -72,12 +74,12 @@ def format_terminal(
             }[finding.severity]
             badge = _paint(finding.severity.value.upper().ljust(7), badge_color, color)
             conf = _effective_confidence(finding)
-            conf_label = _paint(f"[{conf}]", _DIM, color)
-            loc = f"{finding.path}:{finding.line}" if finding.line else finding.path
-            lines.append(f"  {badge} {finding.rule_id}  {conf_label}  {loc}")
-            lines.append(f"          {finding.message}")
+            conf_label = _paint(f"[{s(conf)}]", _DIM, color)
+            loc = s(f"{finding.path}:{finding.line}" if finding.line else finding.path)
+            lines.append(f"  {badge} {s(finding.rule_id)}  {conf_label}  {loc}")
+            lines.append(f"          {s(finding.message)}")
             if finding.suggestion:
-                lines.append(_paint(f"          Fix: {finding.suggestion}", _DIM, color))
+                lines.append(_paint(f"          Fix: {s(finding.suggestion)}", _DIM, color))
 
     if report.collisions:
         lines.append("")
@@ -90,7 +92,7 @@ def format_terminal(
             )
             sev = _paint(col.severity.value.upper().ljust(7), col_color, color)
             lines.append(
-                f"  {sev} [{col.kind}] {col.left_name} <-> {col.right_name} "
+                f"  {sev} [{s(col.kind)}] {s(col.left_name)} <-> {s(col.right_name)} "
                 f"(jaccard={col.jaccard:.2f}, cosine={col.tfidf_cosine:.2f})"
             )
 
@@ -100,8 +102,8 @@ def format_terminal(
         lines.append(_paint("Heaviest Context Entries:", _BOLD, color))
         for item in top_heaviest[:5]:
             lines.append(
-                f"  ~{int(item['tokens']):>5,} tok  [{item['kind']}] "
-                f"{item['name']}  ({item['path']})"
+                f"  ~{int(item['tokens']):>5,} tok  [{s(item['kind'])}] "
+                f"{s(item['name'])}  ({s(item['path'])})"
             )
 
     if not report.findings:
@@ -122,18 +124,20 @@ def format_terminal(
 
 def format_eval_terminal(report: EvalReport, *, color: bool = True) -> str:
     """Render a crisp terminal scorecard for an EvalReport."""
+    s = _sanitize_terminal_text
     status_text = (
         _paint("FAIL", f"{_BOLD}{_RED}", color)
         if report.failed_cases > 0
         else _paint("PASS", f"{_BOLD}{_GREEN}", color)
     )
-    case_col = max(24, min(36, max((len(r.case.id) for r in report.results), default=24) + 1))
+    case_ids = [s(r.case.id) for r in report.results]
+    case_col = max(24, min(36, max((len(cid) for cid in case_ids), default=24) + 1))
     lines = [
         (
             f"{_paint('mcp-skill-gate', _BOLD, color)} "
-            f"Eval Suite: {report.suite_name}  [{status_text}]"
+            f"Eval Suite: {s(report.suite_name)}  [{status_text}]"
         ),
-        f"Backend: {report.backend}  |  Duration: {report.duration_ms:.1f} ms",
+        f"Backend: {s(report.backend)}  |  Duration: {report.duration_ms:.1f} ms",
         (
             f"Cases: {report.passed_cases}/{report.total_cases} passed  |  "
             f"Precision: {report.trigger_precision:.2f}  Recall: {report.trigger_recall:.2f}  "
@@ -160,22 +164,23 @@ def format_eval_terminal(report: EvalReport, *, color: bool = True) -> str:
             f"{'-' * case_col} {'-' * 8} {'-' * 4} {'-' * 20} {'-' * 28} {'-' * 10}",
         ]
     )
-    for r in report.results:
+    for r, clean_id in zip(report.results, case_ids, strict=True):
         badge = _paint("PASS", _GREEN, color) if r.passed else _paint("FAIL", _RED, color)
         pad_badge = f"{badge}    "
-        skill = (r.trace.selected_skill or "—")[:19]
-        tools = (", ".join(c.name for c in r.trace.called_tools) or "—")[:27]
-        case_label = r.case.id[: case_col - 1]
+        skill = s(r.trace.selected_skill or "—")[:19]
+        tools = s(", ".join(s(c.name) for c in r.trace.called_tools) or "—")[:27]
+        case_label = clean_id[: case_col - 1]
         lines.append(
-            f"{case_label:<{case_col}} {pad_badge} {r.trigger_classification.upper():<4} "
+            f"{case_label:<{case_col}} {pad_badge} {s(r.trigger_classification).upper():<4} "
             f"{skill:<20} {tools:<28} ${r.trace.cost_usd:>9.6f}"
         )
         for msg in r.failures:
-            lines.append(_paint(f"  -> {msg}", _RED, color))
+            lines.append(_paint(f"  -> {s(msg)}", _RED, color))
     return _sanitize_utf8("\n".join(lines))
 
 
 def format_diff_terminal(report: DiffReport, *, color: bool = True) -> str:
+    s = _sanitize_terminal_text
     verdict_badge = (
         _paint("REGRESSION", f"{_BOLD}{_RED}", color)
         if report.verdict == "REGRESSION"
@@ -183,10 +188,10 @@ def format_diff_terminal(report: DiffReport, *, color: bool = True) -> str:
     )
     lines = [
         (
-            f"{_paint('mcp-skill-gate', _BOLD, color)} Regression Diff ({report.kind})  "
+            f"{_paint('mcp-skill-gate', _BOLD, color)} Regression Diff ({s(report.kind)})  "
             f"[{verdict_badge}]"
         ),
-        f"Baseline: {report.baseline_label}  ->  Candidate: {report.candidate_label}",
+        f"Baseline: {s(report.baseline_label)}  ->  Candidate: {s(report.candidate_label)}",
     ]
     if report.kind == "eval":
         lines.append(
@@ -226,17 +231,17 @@ def format_diff_terminal(report: DiffReport, *, color: bool = True) -> str:
         lines.append("")
         lines.append(_paint("Gate Verdict Reasons:", _BOLD, color))
         for reason in report.reasons:
-            lines.append(_paint(f"  - {reason}", _RED, color))
+            lines.append(_paint(f"  - {s(reason)}", _RED, color))
     if report.kind == "lint":
         new_details = report.deltas.get("new_findings") or []
         if new_details:
             lines.append("")
             lines.append(_paint("New Lint Findings:", _BOLD, color))
             for item in new_details[:20]:
-                sev = str(item.get("severity") or "").upper().ljust(7)
-                rid = str(item.get("rule_id") or "")
-                loc = _format_finding_loc(item)
-                msg = str(item.get("message") or "")
+                sev = s(str(item.get("severity") or "")).upper().ljust(7)
+                rid = s(str(item.get("rule_id") or ""))
+                loc = s(_format_finding_loc(item))
+                msg = s(str(item.get("message") or ""))
                 lines.append(f"  + {sev} {rid}  {loc} - {msg}")
             if len(new_details) > 20:
                 lines.append(f"  ... {len(new_details) - 20} more new finding(s) omitted")
@@ -245,9 +250,9 @@ def format_diff_terminal(report: DiffReport, *, color: bool = True) -> str:
             lines.append("")
             lines.append(_paint("Fixed Lint Findings:", _BOLD, color))
             for item in fixed_details[:10]:
-                sev = str(item.get("severity") or "").upper().ljust(7)
-                rid = str(item.get("rule_id") or "")
-                loc = _format_finding_loc(item)
+                sev = s(str(item.get("severity") or "")).upper().ljust(7)
+                rid = s(str(item.get("rule_id") or ""))
+                loc = s(_format_finding_loc(item))
                 lines.append(f"  - {sev} {rid}  {loc}")
             if len(fixed_details) > 10:
                 lines.append(f"  ... {len(fixed_details) - 10} more fixed finding(s) omitted")
@@ -262,32 +267,50 @@ def format_diff_terminal(report: DiffReport, *, color: bool = True) -> str:
                 lines.append("")
                 lines.append(_paint("Catalog Changes:", _BOLD, color))
                 if cat.get("added_tools"):
-                    lines.append(f"  + Tools: {', '.join(cat['added_tools'])}")
+                    lines.append(f"  + Tools: {', '.join(s(t) for t in cat['added_tools'])}")
                 if cat.get("removed_tools"):
-                    lines.append(f"  - Tools: {', '.join(cat['removed_tools'])}")
+                    lines.append(f"  - Tools: {', '.join(s(t) for t in cat['removed_tools'])}")
                 if cat.get("added_skills"):
-                    lines.append(f"  + Skills: {', '.join(cat['added_skills'])}")
+                    lines.append(f"  + Skills: {', '.join(s(t) for t in cat['added_skills'])}")
                 if cat.get("removed_skills"):
-                    lines.append(f"  - Skills: {', '.join(cat['removed_skills'])}")
+                    lines.append(f"  - Skills: {', '.join(s(t) for t in cat['removed_skills'])}")
             breaking = cat.get("breaking_schema_changes") or []
             if breaking:
                 lines.append("")
                 lines.append(_paint("Breaking Schema Changes:", _BOLD, color))
                 for bc in breaking[:20]:
-                    sev = str(bc.get("severity") or "").upper().ljust(7)
+                    sev = s(str(bc.get("severity") or "")).upper().ljust(7)
                     lines.append(
-                        f"  ! {sev} {bc.get('kind')}  {bc.get('path')} - {bc.get('detail')}"
+                        f"  ! {sev} {s(bc.get('kind'))}  {s(bc.get('path'))} "
+                        f"- {s(bc.get('detail'))}"
                     )
+
+    def _clean_val(val: object) -> object:
+        if isinstance(val, str):
+            return s(val)
+        if isinstance(val, list):
+            return [_clean_val(v) for v in val]
+        if isinstance(val, tuple):
+            return tuple(_clean_val(v) for v in val)
+        if isinstance(val, dict):
+            return {_clean_val(k): _clean_val(v) for k, v in val.items()}
+        return val
+
     if report.routing_changes:
         lines.append("")
         lines.append(_paint("Routing Changes:", _BOLD, color))
         for rc in report.routing_changes:
-            lines.append(f"  ~ {rc.case_id} [{rc.field}]: {rc.baseline!r} -> {rc.candidate!r}")
+            lines.append(
+                f"  ~ {s(rc.case_id)} [{s(rc.field)}]: "
+                f"{s(repr(_clean_val(rc.baseline)))} -> {s(repr(_clean_val(rc.candidate)))}"
+            )
     if report.arg_mutations:
         lines.append("")
         lines.append(_paint("Argument Mutations:", _BOLD, color))
         for am in report.arg_mutations:
             lines.append(
-                f"  ~ {am.case_id} ({am.tool}): {am.baseline_args!r} -> {am.candidate_args!r}"
+                f"  ~ {s(am.case_id)} ({s(am.tool)}): "
+                f"{s(repr(_clean_val(am.baseline_args)))} -> "
+                f"{s(repr(_clean_val(am.candidate_args)))}"
             )
     return _sanitize_utf8("\n".join(lines))

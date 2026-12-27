@@ -34,26 +34,27 @@ _SHARED_CSS = """
   header { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
   h1 { margin: 0; font-size: 24px; }
   h2 { margin: 0 0 12px; font-size: 18px; }
-  .meta { color: var(--muted); font-size: 14px; margin-top: 6px; }
-  .status { padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 13px; color: #fff; }
+  .meta { color: var(--muted); font-size: 14px; margin-top: 6px; overflow-wrap: anywhere; }
+  .status { padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 13px; color: #fff; white-space: nowrap; }
   .status.pass { background: var(--pass); }
   .status.fail { background: var(--fail); }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 16px; }
   .kpi { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
   .kpi .label { font-size: 12px; color: var(--muted); }
-  .kpi .val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+  .kpi .val { font-size: 22px; font-weight: 700; margin-top: 4px; overflow-wrap: anywhere; }
   .bar-row { display: flex; align-items: center; gap: 12px; margin: 8px 0; font-size: 13px; }
-  .bar-row span { width: 120px; color: var(--muted); }
+  .bar-row span { width: 120px; color: var(--muted); overflow-wrap: anywhere; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
   th { color: var(--muted); font-weight: 600; }
-  code { background: var(--code-bg); padding: 2px 5px; border-radius: 4px; font-size: 12px; }
-  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; color: #fff; }
+  code { background: var(--code-bg); padding: 2px 5px; border-radius: 4px; font-size: 12px; overflow-wrap: anywhere; }
+  li { overflow-wrap: anywhere; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; color: #fff; white-space: nowrap; }
   .badge.error, .badge.fail { background: var(--fail); }
   .badge.warning { background: var(--warn); }
   .badge.info { background: var(--info); }
   .badge.pass { background: var(--pass); }
-  .hint { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
   .clean { color: var(--pass); font-weight: 600; }
   footer { color: var(--muted); font-size: 12px; text-align: center; margin: 24px 0; }
 """

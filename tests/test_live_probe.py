@@ -1420,3 +1420,201 @@ for line in sys.stdin:
     )
     with pytest.raises(LiveProbeError, match="closed stdout"):
         probe_stdio_mcp(eof_cmd, timeout=3.0)
+
+
+def test_http_probe_slow_loris_sse_and_json_body_timeouts() -> None:
+    def _make_slow_server(handler_fn):
+        class _H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                msg = json.loads(self.rfile.read(length).decode("utf-8"))
+                m = msg.get("method")
+                if m == "initialize":
+                    body = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"protocolVersion": "2026-07-28", "serverInfo": {}},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif m == "notifications/initialized":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif m == "tools/list":
+                    handler_fn(self)
+
+        srv = HTTPServer(("127.0.0.1", 0), _H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, srv.server_address[1]
+
+    def _chunk(h, data: bytes) -> None:
+        h.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        h.wfile.flush()
+
+    # 1. Single-line SSE slow-loris (1 byte every 0.06s, no newline).
+    def _sse_drip(h) -> None:
+        h.send_response(200)
+        h.send_header("Content-Type", "text/event-stream")
+        h.send_header("Transfer-Encoding", "chunked")
+        h.end_headers()
+        try:
+            _chunk(h, b"data: ")
+            for _ in range(40):
+                time.sleep(0.06)
+                _chunk(h, b"a")
+        except OSError:
+            return
+
+    srv1, port1 = _make_slow_server(_sse_drip)
+    try:
+        start = time.monotonic()
+        with pytest.raises(LiveProbeError, match="(?i)timed out"):
+            probe_http_mcp(f"http://127.0.0.1:{port1}/mcp", timeout=0.6)
+        assert time.monotonic() - start < 1.5
+    finally:
+        srv1.shutdown()
+        srv1.server_close()
+
+    # 2. Mid-line stall near deadline must respect remaining deadline, not full timeout.
+    def _sse_mid_stall(h) -> None:
+        h.send_response(200)
+        h.send_header("Content-Type", "text/event-stream")
+        h.send_header("Transfer-Encoding", "chunked")
+        h.end_headers()
+        try:
+            _chunk(h, b"data: hello")
+            time.sleep(0.65)
+            _chunk(h, b" world")
+            time.sleep(5.0)
+        except OSError:
+            return
+
+    srv2, port2 = _make_slow_server(_sse_mid_stall)
+    try:
+        start = time.monotonic()
+        with pytest.raises(LiveProbeError, match="(?i)timed out"):
+            probe_http_mcp(f"http://127.0.0.1:{port2}/mcp", timeout=1.1)
+        assert time.monotonic() - start < 1.6
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
+    # 3. Non-SSE JSON body slow-loris (Content-Length: 10000, 1 byte every 0.06s).
+    def _json_drip(h) -> None:
+        h.send_response(200)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", "10000")
+        h.end_headers()
+        try:
+            h.wfile.write(b"{")
+            h.wfile.flush()
+            for _ in range(40):
+                time.sleep(0.06)
+                h.wfile.write(b" ")
+                h.wfile.flush()
+        except OSError:
+            return
+
+    srv3, port3 = _make_slow_server(_json_drip)
+    try:
+        start = time.monotonic()
+        with pytest.raises(LiveProbeError, match="(?i)timed out"):
+            probe_http_mcp(f"http://127.0.0.1:{port3}/mcp", timeout=0.6)
+        assert time.monotonic() - start < 1.5
+    finally:
+        srv3.shutdown()
+        srv3.server_close()
+
+
+def test_stdio_probe_supports_jsonrpc_batch_arrays_and_enforces_limits(tmp_path: Path) -> None:
+    replies_log = tmp_path / "replies.jsonl"
+    batch_srv = tmp_path / "batch_mcp.py"
+    cmd = _write_fake_stdio_server(
+        batch_srv,
+        f"""
+import json, sys
+log = open({str(replies_log)!r}, "a", encoding="utf-8")
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "method" not in msg:
+        log.write(json.dumps(msg) + "\\n")
+        log.flush()
+        continue
+    m = msg["method"]
+    mid = msg.get("id")
+    if m == "initialize":
+        batch = [
+            {{"jsonrpc": "2.0", "method": "notifications/message", "params": {{}}}},
+            {{"jsonrpc": "2.0", "id": True, "result": {{"fake": True}}}},
+            {{"jsonrpc": "2.0", "id": 77, "method": "sampling/createMessage", "params": {{}}}},
+            {{"jsonrpc": "2.0", "id": 999, "result": {{"other": True}}}},
+            {{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{
+                    "protocolVersion": "2026-07-28",
+                    "serverInfo": {{"name": "batch-stdio"}},
+                }},
+            }},
+        ]
+        print(json.dumps(batch), flush=True)
+    elif m == "tools/list":
+        batch = [
+            {{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{
+                    "tools": [
+                        {{
+                            "name": "batch_tool",
+                            "description": "Returned inside a JSON-RPC batch array.",
+                            "inputSchema": {{
+                                "type": "object",
+                                "properties": {{}},
+                                "additionalProperties": False,
+                            }},
+                        }}
+                    ]
+                }},
+            }},
+        ]
+        print(json.dumps(batch), flush=True)
+""",
+    )
+    res = probe_stdio_mcp(cmd, timeout=5.0)
+    assert res.server_info["name"] == "batch-stdio"
+    assert [t.name for t in res.tools] == ["batch_tool"]
+    replies = [json.loads(ln) for ln in replies_log.read_text(encoding="utf-8").splitlines()]
+    assert any(r.get("id") == 77 and r.get("error", {}).get("code") == -32601 for r in replies)
+
+    # Non-dict array noise still trips MAX_STDIO_NOISE_LINES.
+    noise_srv = tmp_path / "batch_noise.py"
+    noise_cmd = _write_fake_stdio_server(
+        noise_srv,
+        "import sys\nsys.stdin.readline()\nfor _ in range(250):\n    print('[1, 2]', flush=True)\n",
+    )
+    with pytest.raises(LiveProbeError, match="non-object"):
+        probe_stdio_mcp(noise_cmd, timeout=3.0)
+
+    # Oversized batch of skipped dicts trips MAX_STDIO_SKIPPED_MESSAGES.
+    flood_srv = tmp_path / "batch_flood.py"
+    flood_cmd = _write_fake_stdio_server(
+        flood_srv,
+        "import json, sys\nsys.stdin.readline()\n"
+        "print(json.dumps([{'jsonrpc': '2.0', 'id': 99, 'result': {}} for _ in range(1050)]), "
+        "flush=True)\n",
+    )
+    with pytest.raises(LiveProbeError, match="unsolicited"):
+        probe_stdio_mcp(flood_cmd, timeout=3.0)

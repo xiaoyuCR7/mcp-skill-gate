@@ -98,6 +98,14 @@ def _sanitize_json_surrogates(value: Any) -> Any:
     return value
 
 
+class _NonStandardJsonConstantError(ValueError):
+    """Raised when JSON/JSONC contains non-standard NaN, Infinity, or -Infinity."""
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise _NonStandardJsonConstantError(f"Non-standard JSON constant: {token}")
+
+
 def _strip_jsonc(raw: str) -> str:
     """Strip // and /* */ comments and trailing commas from JSONC text."""
     out: list[str] = []
@@ -572,25 +580,54 @@ class JsonConfigMCPScanner:
                     )
                 continue
             assert raw is not None
+            is_mcp_json_name = (
+                "tool" in json_path.name.lower()
+                or "mcp" in json_path.name.lower()
+                or json_path.name.lower() == "server.json"
+            )
             try:
-                data = json.loads(raw)
+                data = json.loads(raw, parse_constant=_reject_non_finite_json)
+            except _NonStandardJsonConstantError as exc:
+                if is_mcp_json_name:
+                    findings.append(
+                        Finding(
+                            rule_id="MCP_INVALID_JSON",
+                            severity=Severity.ERROR,
+                            category="mcp",
+                            message=f"Failed to parse MCP JSON file ({exc}).",
+                            path=rel_path,
+                        )
+                    )
+                continue
             except json.JSONDecodeError:
                 parsed_jsonc = None
+                non_finite_err: _NonStandardJsonConstantError | None = None
                 if _is_jsonc_candidate(json_path):
                     try:
-                        parsed_jsonc = json.loads(_strip_jsonc(raw))
+                        parsed_jsonc = json.loads(
+                            _strip_jsonc(raw),
+                            parse_constant=_reject_non_finite_json,
+                        )
+                    except _NonStandardJsonConstantError as exc:
+                        non_finite_err = exc
+                        parsed_jsonc = None
                     except json.JSONDecodeError:
                         parsed_jsonc = None
                 if parsed_jsonc is not None:
                     data = parsed_jsonc
                 else:
-                    if "tool" in json_path.name.lower() or "mcp" in json_path.name.lower():
+                    if is_mcp_json_name:
+                        msg = (
+                            f"Failed to parse MCP JSON file ({non_finite_err})."
+                            if non_finite_err is not None
+                            else "Failed to parse MCP JSON file."
+                        )
                         findings.append(
                             Finding(
                                 rule_id="MCP_INVALID_JSON",
                                 severity=Severity.ERROR,
                                 category="mcp",
-                                message="Failed to parse MCP JSON file.",
+                                message=msg,
                                 path=rel_path,
                             )
                         )

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,13 @@ _RUST_CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 _RUST_CONST_STR_RE = re.compile(
     r"\b(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Z_][A-Z0-9_]*)\s*:\s*(?:&(?:\'static\s+)?str|String)\s*=\s*"
     r'(r(#*)".*?"\3|"[^"\\]*(?:\\.[^"\\]*)*")\s*;',
+    re.DOTALL,
+)
+_RUST_TYPE_ALIAS_RE = re.compile(
+    r"\b(?:pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]*>)?\s*=\s*([^;]+);"
+)
+_RUST_USE_RE = re.compile(
+    r"(?:^|\n)[ \t]*(pub(?:\([^)]*\))?\s+)?use\s+([^;]+);",
     re.DOTALL,
 )
 _RUST_STRUCT_RE = re.compile(
@@ -96,6 +105,26 @@ _RUST_ANN_BUILDER_MAP = {
     "idempotent": "idempotentHint",
     "open_world": "openWorldHint",
 }
+
+
+@dataclass
+class _RustFileInfo:
+    fpath: Path
+    rel_path: str
+    crate_root: Path
+    mod_path: tuple[str, ...]
+    clean: str
+    code_only: str
+    raw_structs: dict[str, dict[str, Any]]
+    flatten_specs: dict[str, list[tuple[str, bool]]]
+    type_aliases: dict[str, str]
+    str_consts: dict[str, str]
+    imported_symbols: dict[str, tuple[tuple[str, ...], str]] = field(default_factory=dict)
+    imported_modules: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    glob_modules: list[tuple[str, ...]] = field(default_factory=list)
+    pub_reexports: dict[str, tuple[tuple[str, ...], str]] = field(default_factory=dict)
+    pub_glob_reexports: list[tuple[str, ...]] = field(default_factory=list)
+    has_mcp_or_sse: bool = False
 
 
 def iter_rust_files(root: Path) -> list[Path]:
@@ -300,7 +329,15 @@ def _extract_doc_attrs_between(raw_slice: str) -> str:
 def _collect_rust_structs(
     clean: str, code_only: str, raw_lines: list[str]
 ) -> dict[str, dict[str, Any]]:
+    structs, _flatten = _collect_rust_structs_ext(clean, code_only, raw_lines)
+    return structs
+
+
+def _collect_rust_structs_ext(
+    clean: str, code_only: str, raw_lines: list[str]
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[tuple[str, bool]]]]:
     structs: dict[str, dict[str, Any]] = {}
+    flatten_specs: dict[str, list[tuple[str, bool]]] = {}
     for m in _RUST_STRUCT_RE.finditer(code_only):
         name = m.group(1)
         open_idx = m.end() - 1
@@ -338,6 +375,7 @@ def _collect_rust_structs(
 
         properties: dict[str, dict[str, Any]] = {}
         required: list[str] = []
+        cur_flatten: list[tuple[str, bool]] = []
         # Split top-level struct fields respecting <...>, (...), [...], {...}, and strings.
         entries: list[str] = []
         cur_start = 0
@@ -423,6 +461,17 @@ def _collect_rust_structs(
             attr_blob = " ".join(pending_attrs)
             if re.search(r"\bskip\b|\bskip_deserializing\b", attr_blob):
                 continue
+            jtype, is_opt = _map_rust_type(ftype)
+            has_default = bool(re.search(r"\bdefault\b", attr_blob))
+            if re.search(r"\bflatten\b", attr_blob):
+                inner_flat = ftype.strip()
+                m_opt_flat = re.fullmatch(
+                    r"(?:[A-Za-z0-9_:]+::)?Option\s*<(.+)>$", inner_flat, re.DOTALL
+                )
+                if m_opt_flat:
+                    inner_flat = m_opt_flat.group(1).strip()
+                cur_flatten.append((inner_flat, is_opt or has_default))
+                continue
             ren_m = re.search(r'rename\s*=\s*"([^"]+)"', attr_blob)
             prop_name = ren_m.group(1) if ren_m else _rename_field(fname, rename_all)
             desc = " ".join(d for d in pending_docs if d).strip()
@@ -433,8 +482,6 @@ def _collect_rust_structs(
             elif doc_attr and not desc:
                 desc = doc_attr.group(1).strip()
 
-            jtype, is_opt = _map_rust_type(ftype)
-            has_default = bool(re.search(r"\bdefault\b", attr_blob))
             prop: dict[str, Any] = {}
             if jtype is not None:
                 prop["type"] = jtype
@@ -449,7 +496,9 @@ def _collect_rust_structs(
             "properties": properties,
             "required": required,
         }
-    return structs
+        if cur_flatten:
+            flatten_specs[name] = cur_flatten
+    return structs, flatten_specs
 
 
 def _strip_json_trailing_commas(text: str) -> str:
@@ -490,10 +539,16 @@ def _strip_json_trailing_commas(text: str) -> str:
 def _schema_from_rust_type_expr(
     type_name: str,
     structs: dict[str, dict[str, Any]],
+    *,
+    resolve_struct: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any] | None:
     cleaned = type_name.strip()
     if not cleaned:
         return None
+    if resolve_struct is not None:
+        resolved = resolve_struct(cleaned)
+        if resolved is not None:
+            return json.loads(json.dumps(resolved))
     short = cleaned.split("<", 1)[0].strip().rsplit("::", 1)[-1]
     if short in structs:
         return json.loads(json.dumps(structs[short]))
@@ -506,19 +561,25 @@ def _schema_from_rust_type_expr(
 def _parse_json_macro(
     expr: str,
     structs: dict[str, dict[str, Any]] | None = None,
+    *,
+    resolve_struct: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any] | None:
     """Safely parse `serde_json::json!({ ... })` / `json!{ ... }` or schema helper calls."""
-    if structs:
+    if structs is not None or resolve_struct is not None:
         m_helper = re.search(
             r"\b(?:cached_schema_for_type|schema_for_type)\s*::\s*<(.+)>\s*\(\s*\)",
             expr,
             re.DOTALL,
         )
         if m_helper:
-            return _schema_from_rust_type_expr(m_helper.group(1), structs)
+            return _schema_from_rust_type_expr(
+                m_helper.group(1), structs or {}, resolve_struct=resolve_struct
+            )
         m_mac = re.search(r"\bschema_for!\s*\(\s*([^)]+)\s*\)", expr)
         if m_mac:
-            return _schema_from_rust_type_expr(m_mac.group(1), structs)
+            return _schema_from_rust_type_expr(
+                m_mac.group(1), structs or {}, resolve_struct=resolve_struct
+            )
     m = re.search(r"\bjson!\s*([({])", expr)
     if not m:
         return None
@@ -538,9 +599,14 @@ def _parse_json_macro(
         return None
     cleaned = _strip_json_trailing_commas(inner)
     try:
-        parsed = json.loads(cleaned)
+        parsed = json.loads(
+            cleaned,
+            parse_constant=lambda tok: (_ for _ in ()).throw(
+                ValueError(f"Non-standard JSON constant: {tok}")
+            ),
+        )
         return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError):
         return None
 
 
@@ -652,7 +718,19 @@ def _infer_rust_fn_schemas(
     params_text: str,
     ret_text: str,
     structs: dict[str, dict[str, Any]],
+    *,
+    resolve_struct: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> tuple[dict[str, Any], Any]:
+    def _lookup_struct(type_expr: str) -> dict[str, Any] | None:
+        if resolve_struct is not None:
+            resolved = resolve_struct(type_expr)
+            if resolved is not None:
+                return json.loads(json.dumps(resolved))
+        short = type_expr.split("<", 1)[0].strip().rsplit("::", 1)[-1]
+        if short in structs:
+            return json.loads(json.dumps(structs[short]))
+        return None
+
     params = split_top_level(params_text, sep=",", mode=LexMode.RUST)
     tool_params: list[tuple[str, str, str | None]] = []
     for raw_p in params:
@@ -681,13 +759,15 @@ def _infer_rust_fn_schemas(
         short = inner_t.split("<", 1)[0].strip().rsplit("::", 1)[-1]
         if short in ("JsonObject", "Map", "HashMap", "BTreeMap"):
             input_schema = {"type": "object"}
-        elif short in structs:
-            input_schema = json.loads(json.dumps(structs[short]))
         else:
-            input_schema = {"type": "object", "properties": {}, "required": []}
-    elif len(tool_params) == 1 and tool_params[0][1].strip().rsplit("::", 1)[-1] in structs:
-        short = tool_params[0][1].strip().rsplit("::", 1)[-1]
-        input_schema = json.loads(json.dumps(structs[short]))
+            found = _lookup_struct(inner_t)
+            input_schema = (
+                found if found is not None else {"type": "object", "properties": {}, "required": []}
+            )
+    elif len(tool_params) == 1 and _lookup_struct(tool_params[0][1].strip()) is not None:
+        found = _lookup_struct(tool_params[0][1].strip())
+        assert found is not None
+        input_schema = found
     else:
         props: dict[str, Any] = {}
         req: list[str] = []
@@ -710,10 +790,10 @@ def _infer_rust_fn_schemas(
         a_open = json_ret_m.end() - 1
         a_close = find_matching(ret_text, a_open, "<", ">", mode=LexMode.RUST)
         ret_inner = ret_text[a_open + 1 : a_close].strip() if a_close != -1 else ""
-        ret_short = ret_inner.split("<", 1)[0].strip().rsplit("::", 1)[-1]
-        if ret_short in structs:
-            output_schema = json.loads(json.dumps(structs[ret_short]))
-        elif ret_short:
+        found_out = _lookup_struct(ret_inner) if ret_inner else None
+        if found_out is not None:
+            output_schema = found_out
+        elif ret_inner:
             output_schema = {"type": "object"}
     return input_schema, output_schema
 
@@ -757,12 +837,274 @@ def _skip_rust_attrs_to_fn(clean: str, start: int) -> tuple[str, int] | None:
     return fn_name, cursor
 
 
+def _collect_rust_type_aliases(code_only: str) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for m in _RUST_TYPE_ALIAS_RE.finditer(code_only):
+        alias_name, target = m.group(1), m.group(2).strip()
+        if alias_name and target and target != alias_name:
+            aliases.setdefault(alias_name, target)
+    return aliases
+
+
+def _collect_rust_str_consts(clean: str) -> dict[str, str]:
+    str_consts: dict[str, str] = {}
+    for m in _RUST_CONST_STR_RE.finditer(clean):
+        val = _eval_rust_str(m.group(2))
+        if val is not None:
+            str_consts.setdefault(m.group(1), val)
+    return str_consts
+
+
+def _strip_rust_type_path(type_expr: str) -> str:
+    t = type_expr.strip()
+    while t.startswith("&"):
+        t = t[1:].strip()
+        if t.startswith("'"):
+            sp = t.find(" ")
+            t = t[sp + 1 :].strip() if sp != -1 else ""
+        if t.startswith("mut "):
+            t = t[4:].strip()
+    m_wrap = re.fullmatch(
+        r"(?:[A-Za-z0-9_:]+::)?(?:Option|Box|Arc|Cow)\s*<(.+)>$",
+        t,
+        re.DOTALL,
+    )
+    if m_wrap:
+        inner = m_wrap.group(1).strip()
+        if "," in inner:
+            inner = inner.rsplit(",", 1)[-1].strip()
+        return _strip_rust_type_path(inner)
+    return t.split("<", 1)[0].strip()
+
+
+def _resolve_rust_mod_prefix(raw_segs: list[str], current_mod: tuple[str, ...]) -> tuple[str, ...]:
+    if not raw_segs:
+        return current_mod
+    first = raw_segs[0]
+    if first == "crate":
+        return ("crate", *raw_segs[1:])
+    if first == "self":
+        return (*current_mod, *raw_segs[1:])
+    if first == "super":
+        base = list(current_mod)
+        i = 0
+        while i < len(raw_segs) and raw_segs[i] == "super":
+            if len(base) > 1:
+                base.pop()
+            i += 1
+        return (*base, *raw_segs[i:])
+    return tuple(raw_segs)
+
+
+def _expand_rust_use_tree(
+    prefix: tuple[str, ...],
+    tree: str,
+    symbols: dict[str, tuple[tuple[str, ...], str]],
+    modules: dict[str, tuple[str, ...]],
+    globs: list[tuple[str, ...]],
+) -> None:
+    s = tree.strip()
+    if not s:
+        return
+    if "{" in s:
+        brace = s.find("{")
+        close = find_matching(s, brace, "{", "}", mode=LexMode.RUST)
+        if close == -1:
+            return
+        head = s[:brace].strip().rstrip(":").strip()
+        head_segs = [seg.strip() for seg in head.split("::") if seg.strip()] if head else []
+        sub_prefix = (*prefix, *head_segs)
+        inner = s[brace + 1 : close]
+        for part in split_top_level(inner, sep=",", mode=LexMode.RUST):
+            _expand_rust_use_tree(sub_prefix, part, symbols, modules, globs)
+        return
+    alias: str | None = None
+    if " as " in s:
+        left, right = s.rsplit(" as ", 1)
+        s = left.strip()
+        alias = right.strip()
+    segs = [seg.strip() for seg in s.split("::") if seg.strip()]
+    if not segs:
+        return
+    if segs[-1] == "*":
+        target_mod = (*prefix, *segs[:-1])
+        if target_mod and target_mod[0] == "crate":
+            globs.append(target_mod)
+        return
+    if segs[-1] == "self":
+        target_mod = (*prefix, *segs[:-1])
+        if target_mod and target_mod[0] == "crate":
+            name = alias or target_mod[-1]
+            if name and name != "_":
+                modules[name] = target_mod
+        return
+    full = (*prefix, *segs)
+    if not full or full[0] != "crate":
+        return
+    mod_part = full[:-1]
+    sym_name = full[-1]
+    bind_name = alias or sym_name
+    if bind_name and bind_name != "_":
+        symbols[bind_name] = (mod_part, sym_name)
+        modules[bind_name] = full
+
+
+def _parse_rust_use_statements(
+    code_only: str, current_mod: tuple[str, ...]
+) -> tuple[
+    dict[str, tuple[tuple[str, ...], str]],
+    dict[str, tuple[str, ...]],
+    list[tuple[str, ...]],
+    dict[str, tuple[tuple[str, ...], str]],
+    list[tuple[str, ...]],
+]:
+    imported_symbols: dict[str, tuple[tuple[str, ...], str]] = {}
+    imported_modules: dict[str, tuple[str, ...]] = {}
+    glob_modules: list[tuple[str, ...]] = []
+    pub_reexports: dict[str, tuple[tuple[str, ...], str]] = {}
+    pub_glob_reexports: list[tuple[str, ...]] = []
+
+    for m in _RUST_USE_RE.finditer(code_only):
+        is_pub = bool(m.group(1))
+        body = m.group(2).strip()
+        if not body:
+            continue
+        first_part = body.split("{", 1)[0].split("::", 1)[0].strip()
+        if first_part not in ("crate", "super", "self"):
+            # Could be a bare sibling module re-export inside mod.rs (`pub use extra::Foo;`).
+            prefix = current_mod
+        else:
+            segs = [seg.strip() for seg in body.split("::") if seg.strip()]
+            prefix_segs: list[str] = []
+            while segs and segs[0] in ("crate", "super", "self"):
+                prefix_segs.append(segs.pop(0))
+            prefix = _resolve_rust_mod_prefix(prefix_segs, current_mod)
+            body = "::".join(segs)
+            if not body:
+                continue
+        cur_syms: dict[str, tuple[tuple[str, ...], str]] = {}
+        cur_mods: dict[str, tuple[str, ...]] = {}
+        cur_globs: list[tuple[str, ...]] = []
+        _expand_rust_use_tree(prefix, body, cur_syms, cur_mods, cur_globs)
+        imported_symbols.update(cur_syms)
+        imported_modules.update(cur_mods)
+        glob_modules.extend(cur_globs)
+        if is_pub:
+            pub_reexports.update(cur_syms)
+            pub_glob_reexports.extend(cur_globs)
+    return imported_symbols, imported_modules, glob_modules, pub_reexports, pub_glob_reexports
+
+
+def _find_rust_crate_root(fpath: Path, scan_root: Path) -> Path:
+    if scan_root.is_file():
+        return fpath.parent
+    stop = scan_root.resolve()
+    cur = fpath.parent.resolve()
+    while True:
+        if (cur / "Cargo.toml").is_file():
+            return cur
+        if cur == stop or cur.parent == cur:
+            break
+        cur = cur.parent
+    return stop
+
+
+def _rust_module_path(fpath: Path, crate_root: Path) -> tuple[str, ...]:
+    try:
+        rel = fpath.resolve().relative_to(crate_root.resolve())
+    except ValueError:
+        return ("crate", fpath.stem)
+    parts = list(rel.parts)
+    if parts and parts[0] == "src":
+        parts = parts[1:]
+    if not parts:
+        return ("crate",)
+    stem = Path(parts[-1]).stem
+    dirs = parts[:-1]
+    if not dirs and stem in ("lib", "main"):
+        return ("crate",)
+    if stem == "mod":
+        return ("crate", *dirs)
+    return ("crate", *dirs, stem)
+
+
+def _merge_flattened_rust_schema(
+    base_schema: dict[str, Any],
+    flattens: list[tuple[str, bool]],
+    resolve_fn: Callable[[str, frozenset[tuple[tuple[str, ...], str]], int], dict[str, Any] | None],
+    visited: frozenset[tuple[tuple[str, ...], str]],
+    depth: int,
+) -> dict[str, Any]:
+    if not flattens or depth >= _MAX_PARSE_DEPTH:
+        return json.loads(json.dumps(base_schema))
+    props: dict[str, Any] = {}
+    req: list[str] = []
+    for flat_type, is_opt in flattens:
+        sub = resolve_fn(flat_type, visited, depth + 1)
+        if isinstance(sub, dict):
+            sub_props = sub.get("properties")
+            if isinstance(sub_props, dict):
+                for pk, pv in sub_props.items():
+                    props.setdefault(pk, pv)
+            if not is_opt:
+                for rk in sub.get("required") or []:
+                    if rk not in req:
+                        req.append(rk)
+    own_props = base_schema.get("properties") or {}
+    props.update(json.loads(json.dumps(own_props)))
+    for rk in base_schema.get("required") or []:
+        if rk not in req:
+            req.append(rk)
+    return {"type": "object", "properties": props, "required": req}
+
+
+def _resolve_single_file_rust_structs(
+    raw_structs: dict[str, dict[str, Any]],
+    flatten_specs: dict[str, list[tuple[str, bool]]],
+    type_aliases: dict[str, str],
+) -> dict[str, dict[str, Any]]:
+    def _resolve_local(
+        type_expr: str, visited: frozenset[str], depth: int
+    ) -> dict[str, Any] | None:
+        if depth >= _MAX_PARSE_DEPTH:
+            return None
+        short = _strip_rust_type_path(type_expr).rsplit("::", 1)[-1]
+        if not short or short in visited:
+            return None
+        next_vis = visited | {short}
+        if short in raw_structs:
+            return _merge_flattened_rust_schema(
+                raw_structs[short],
+                flatten_specs.get(short, []),
+                lambda ft, _v, d: _resolve_local(ft, next_vis, d),
+                frozenset(),
+                depth,
+            )
+        alias_target = type_aliases.get(short)
+        if alias_target:
+            return _resolve_local(alias_target, next_vis, depth + 1)
+        return None
+
+    out: dict[str, dict[str, Any]] = {}
+    for sname in raw_structs:
+        resolved = _resolve_local(sname, frozenset(), 0)
+        if resolved is not None:
+            out[sname] = resolved
+    for aname, target in type_aliases.items():
+        resolved = _resolve_local(target, frozenset({aname}), 0)
+        if resolved is not None:
+            out.setdefault(aname, resolved)
+    return out
+
+
 def extract_rust_tools(
     raw: str,
     rel_path: str,
     *,
     _clean: str | None = None,
     _code_only: str | None = None,
+    _resolve_struct: Callable[[str], dict[str, Any] | None] | None = None,
+    _extra_consts: dict[str, str] | None = None,
 ) -> list[ToolSpec]:
     """Extract ToolSpec definitions from a Rust MCP server source string."""
     normalized = raw.replace("\r\n", "\n")
@@ -774,12 +1116,11 @@ def extract_rust_tools(
     clean = _strip_cfg_test_blocks(clean, code_only=code_only)
     code_only = _strip_cfg_test_blocks(code_only, code_only=code_only)
 
-    str_consts: dict[str, str] = {}
-    for m in _RUST_CONST_STR_RE.finditer(clean):
-        val = _eval_rust_str(m.group(2))
-        if val is not None:
-            str_consts.setdefault(m.group(1), val)
-    structs = _collect_rust_structs(clean, code_only, raw_lines)
+    str_consts: dict[str, str] = dict(_extra_consts) if _extra_consts else {}
+    str_consts.update(_collect_rust_str_consts(clean))
+    raw_structs, flatten_specs = _collect_rust_structs_ext(clean, code_only, raw_lines)
+    type_aliases = _collect_rust_type_aliases(code_only)
+    structs = _resolve_single_file_rust_structs(raw_structs, flatten_specs, type_aliases)
 
     tools: list[ToolSpec] = []
     seen: set[tuple[str, int]] = set()
@@ -836,10 +1177,16 @@ def extract_rust_tools(
         input_schema: dict[str, Any] | None = None
         output_schema: Any = None
         if "input_schema" in kv:
-            input_schema = _parse_json_macro(kv["input_schema"], structs)
+            input_schema = _parse_json_macro(
+                kv["input_schema"], structs, resolve_struct=_resolve_struct
+            )
         if "output_schema" in kv:
-            output_schema = _parse_json_macro(kv["output_schema"], structs)
-        inf_in, inf_out = _infer_rust_fn_schemas(params_text, ret_text, structs)
+            output_schema = _parse_json_macro(
+                kv["output_schema"], structs, resolve_struct=_resolve_struct
+            )
+        inf_in, inf_out = _infer_rust_fn_schemas(
+            params_text, ret_text, structs, resolve_struct=_resolve_struct
+        )
         if input_schema is None:
             input_schema = inf_in
         if output_schema is None:
@@ -872,7 +1219,7 @@ def extract_rust_tools(
         if not tool_name:
             continue
         desc = _eval_rust_str(args[1], str_consts) or ""
-        input_schema = _parse_json_macro(args[2], structs)
+        input_schema = _parse_json_macro(args[2], structs, resolve_struct=_resolve_struct)
         title: str | None = None
         annotations: dict[str, Any] = {}
         output_schema: Any = None
@@ -918,20 +1265,26 @@ def extract_rust_tools(
                 annotations.update(_parse_rust_annotations_expr(inner))
             elif meth == "with_input_schema":
                 if turbo_type:
-                    sch = _schema_from_rust_type_expr(turbo_type, structs)
+                    sch = _schema_from_rust_type_expr(
+                        turbo_type, structs, resolve_struct=_resolve_struct
+                    )
                     if sch is not None:
                         input_schema = sch
                 else:
-                    parsed = _parse_json_macro(inner, structs)
+                    parsed = _parse_json_macro(inner, structs, resolve_struct=_resolve_struct)
                     if parsed is not None:
                         input_schema = parsed
             elif meth in ("with_output_schema", "with_raw_output_schema"):
                 if turbo_type:
-                    sch = _schema_from_rust_type_expr(turbo_type, structs)
+                    sch = _schema_from_rust_type_expr(
+                        turbo_type, structs, resolve_struct=_resolve_struct
+                    )
                     if sch is not None:
                         output_schema = sch
                 else:
-                    output_schema = _parse_json_macro(inner, structs)
+                    output_schema = _parse_json_macro(
+                        inner, structs, resolve_struct=_resolve_struct
+                    )
             tail_pos = c_close + 1
 
         _append(
@@ -969,10 +1322,12 @@ def extract_rust_tools(
         title = _eval_rust_str(fields.get("title", ""), str_consts)
         desc = _eval_rust_str(fields.get("description", ""), str_consts) or ""
         input_schema = (
-            _parse_json_macro(fields["input_schema"], structs) if "input_schema" in fields else None
+            _parse_json_macro(fields["input_schema"], structs, resolve_struct=_resolve_struct)
+            if "input_schema" in fields
+            else None
         )
         output_schema = (
-            _parse_json_macro(fields["output_schema"], structs)
+            _parse_json_macro(fields["output_schema"], structs, resolve_struct=_resolve_struct)
             if "output_schema" in fields
             else None
         )
@@ -996,6 +1351,198 @@ def extract_rust_tools(
     return tools
 
 
+def _build_rust_crate_resolvers(
+    infos: list[_RustFileInfo],
+) -> tuple[
+    Callable[[_RustFileInfo, str], dict[str, Any] | None],
+    Callable[[_RustFileInfo], dict[str, str]],
+]:
+    mod_structs: dict[tuple[str, ...], dict[str, dict[str, Any]]] = {}
+    mod_flatten: dict[tuple[str, ...], dict[str, list[tuple[str, bool]]]] = {}
+    mod_aliases: dict[tuple[str, ...], dict[str, str]] = {}
+    mod_consts: dict[tuple[str, ...], dict[str, str]] = {}
+    mod_reexports: dict[tuple[str, ...], dict[str, tuple[tuple[str, ...], str]]] = {}
+    mod_glob_reexports: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
+    crate_structs_by_name: dict[str, list[tuple[tuple[str, ...], str]]] = {}
+    crate_aliases_by_name: dict[str, list[tuple[tuple[str, ...], str]]] = {}
+    crate_consts_by_name: dict[str, list[str]] = {}
+
+    for info in infos:
+        mp = info.mod_path
+        ms = mod_structs.setdefault(mp, {})
+        mf = mod_flatten.setdefault(mp, {})
+        for sname, sschema in info.raw_structs.items():
+            ms.setdefault(sname, sschema)
+            crate_structs_by_name.setdefault(sname, []).append((mp, sname))
+        for sname, fspecs in info.flatten_specs.items():
+            mf.setdefault(sname, fspecs)
+        ma = mod_aliases.setdefault(mp, {})
+        for aname, target in info.type_aliases.items():
+            ma.setdefault(aname, target)
+            crate_aliases_by_name.setdefault(aname, []).append((mp, aname))
+        mc = mod_consts.setdefault(mp, {})
+        for cname, cval in info.str_consts.items():
+            mc.setdefault(cname, cval)
+            crate_consts_by_name.setdefault(cname, []).append(cval)
+        mr = mod_reexports.setdefault(mp, {})
+        mr.update(info.pub_reexports)
+        mod_glob_reexports.setdefault(mp, []).extend(info.pub_glob_reexports)
+
+    def _lookup_in_mod(
+        mod_path: tuple[str, ...],
+        sym: str,
+        visited: frozenset[tuple[tuple[str, ...], str]],
+        depth: int,
+    ) -> dict[str, Any] | None:
+        if depth >= _MAX_PARSE_DEPTH:
+            return None
+        vkey = (mod_path, sym)
+        if vkey in visited:
+            return None
+        next_vis = visited | {vkey}
+        if sym in mod_structs.get(mod_path, {}):
+            base = mod_structs[mod_path][sym]
+            flattens = mod_flatten.get(mod_path, {}).get(sym, [])
+            return _merge_flattened_rust_schema(
+                base,
+                flattens,
+                lambda ft, vis, d: _resolve_from_mod(mod_path, ft, next_vis | vis, d),
+                frozenset(),
+                depth,
+            )
+        alias_target = mod_aliases.get(mod_path, {}).get(sym)
+        if alias_target:
+            return _resolve_from_mod(mod_path, alias_target, next_vis, depth + 1)
+        reexp = mod_reexports.get(mod_path, {}).get(sym)
+        if reexp:
+            return _lookup_in_mod(reexp[0], reexp[1], next_vis, depth + 1)
+        for gmod in mod_glob_reexports.get(mod_path, []):
+            found = _lookup_in_mod(gmod, sym, next_vis, depth + 1)
+            if found is not None:
+                return found
+        return None
+
+    def _resolve_from_mod(
+        cur_mod: tuple[str, ...],
+        type_expr: str,
+        visited: frozenset[tuple[tuple[str, ...], str]],
+        depth: int,
+    ) -> dict[str, Any] | None:
+        if depth >= _MAX_PARSE_DEPTH:
+            return None
+        bare = _strip_rust_type_path(type_expr)
+        if not bare:
+            return None
+        if "::" in bare:
+            segs = [seg.strip() for seg in bare.split("::") if seg.strip()]
+            if not segs:
+                return None
+            sym = segs[-1]
+            if segs[0] in ("crate", "super", "self"):
+                target_mod = _resolve_rust_mod_prefix(segs[:-1], cur_mod)
+                found = _lookup_in_mod(target_mod, sym, visited, depth + 1)
+                if found is not None:
+                    return found
+            else:
+                matches = crate_structs_by_name.get(sym, [])
+                if len(matches) == 1:
+                    return _lookup_in_mod(matches[0][0], matches[0][1], visited, depth + 1)
+                a_matches = crate_aliases_by_name.get(sym, [])
+                if len(a_matches) == 1:
+                    return _lookup_in_mod(a_matches[0][0], a_matches[0][1], visited, depth + 1)
+            return None
+        found = _lookup_in_mod(cur_mod, bare, visited, depth + 1)
+        if found is not None:
+            return found
+        matches = crate_structs_by_name.get(bare, [])
+        if len(matches) == 1:
+            return _lookup_in_mod(matches[0][0], matches[0][1], visited, depth + 1)
+        a_matches = crate_aliases_by_name.get(bare, [])
+        if len(a_matches) == 1:
+            return _lookup_in_mod(a_matches[0][0], a_matches[0][1], visited, depth + 1)
+        return None
+
+    def _resolve_for_file(info: _RustFileInfo, type_expr: str) -> dict[str, Any] | None:
+        bare = _strip_rust_type_path(type_expr)
+        if not bare:
+            return None
+        if "::" in bare:
+            segs = [seg.strip() for seg in bare.split("::") if seg.strip()]
+            if not segs:
+                return None
+            sym = segs[-1]
+            if segs[0] in ("crate", "super", "self"):
+                target_mod = _resolve_rust_mod_prefix(segs[:-1], info.mod_path)
+                found = _lookup_in_mod(target_mod, sym, frozenset(), 0)
+                if found is not None:
+                    return found
+            elif segs[0] in info.imported_modules:
+                base_mod = info.imported_modules[segs[0]]
+                target_mod = (*base_mod, *segs[1:-1])
+                found = _lookup_in_mod(target_mod, sym, frozenset(), 0)
+                if found is not None:
+                    return found
+            return _resolve_from_mod(info.mod_path, bare, frozenset(), 0)
+        # 1. File-local struct or alias
+        if bare in info.raw_structs:
+            return _lookup_in_mod(info.mod_path, bare, frozenset(), 0)
+        if bare in info.type_aliases:
+            return _resolve_for_file(info, info.type_aliases[bare])
+        # 2. Explicit `use` symbol/alias import
+        imp = info.imported_symbols.get(bare)
+        if imp:
+            found = _lookup_in_mod(imp[0], imp[1], frozenset(), 0)
+            if found is not None:
+                return found
+        # 3. Glob imports
+        for gmod in info.glob_modules:
+            found = _lookup_in_mod(gmod, bare, frozenset(), 0)
+            if found is not None:
+                return found
+        # 4. Same-crate unique fallback
+        return _resolve_from_mod(info.mod_path, bare, frozenset(), 0)
+
+    def _lookup_const_in_mod(
+        mod_path: tuple[str, ...],
+        cname: str,
+        visited: frozenset[tuple[tuple[str, ...], str]],
+    ) -> str | None:
+        vkey = (mod_path, cname)
+        if vkey in visited or len(visited) >= _MAX_PARSE_DEPTH:
+            return None
+        if cname in mod_consts.get(mod_path, {}):
+            return mod_consts[mod_path][cname]
+        reexp = mod_reexports.get(mod_path, {}).get(cname)
+        if reexp:
+            return _lookup_const_in_mod(reexp[0], reexp[1], visited | {vkey})
+        for gmod in mod_glob_reexports.get(mod_path, []):
+            found = _lookup_const_in_mod(gmod, cname, visited | {vkey})
+            if found is not None:
+                return found
+        return None
+
+    def _consts_for_file(info: _RustFileInfo) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        # Unique crate-wide fallback (lowest priority)
+        for cname, vals in crate_consts_by_name.items():
+            if len(vals) == 1:
+                merged[cname] = vals[0]
+        # Glob imports
+        for gmod in info.glob_modules:
+            for cname, cval in mod_consts.get(gmod, {}).items():
+                merged[cname] = cval
+        # Explicit `use` imports
+        for bind_name, (target_mod, orig_name) in info.imported_symbols.items():
+            val = _lookup_const_in_mod(target_mod, orig_name, frozenset())
+            if val is not None:
+                merged[bind_name] = val
+        # File-local overrides everything
+        merged.update(info.str_consts)
+        return merged
+
+    return _resolve_for_file, _consts_for_file
+
+
 def scan_rust_mcp_files(
     target: Path,
     *,
@@ -1004,7 +1551,10 @@ def scan_rust_mcp_files(
     """Scan Rust source files under target for MCP tools and SSE deprecations."""
     tools: list[ToolSpec] = []
     findings: list[Finding] = []
+    file_infos: list[_RustFileInfo] = []
+    raw_by_path: dict[Path, str] = {}
 
+    # Pass 1: Read, mask comments/strings, strip #[cfg(test)], and index crate symbols.
     for fpath in iter_rust_files(target):
         rel_path = display_path(fpath, target)
         if path_is_ignored(rel_path, ignore_paths):
@@ -1024,33 +1574,88 @@ def scan_rust_mcp_files(
             continue
         assert raw is not None
         normalized = raw.replace("\r\n", "\n")
-        clean = mask_c_comments(normalized, mode=LexMode.RUST)
-        code_only = mask_c_strings(clean, mode=LexMode.RUST)
-        if not _RUST_MCP_CONTEXT_RE.search(code_only) and not _RUST_SSE_RE.search(code_only):
-            continue
-        code_no_tests = _strip_cfg_test_blocks(code_only, code_only=code_only)
-        sse_lines: list[int] = []
-        for match in _RUST_SSE_RE.finditer(code_no_tests):
-            prefix = code_no_tests[max(0, match.start() - 16) : match.start()]
-            if _RUST_SSE_DEF_RE.search(prefix + match.group(0)):
+        clean_full = mask_c_comments(normalized, mode=LexMode.RUST)
+        code_full = mask_c_strings(clean_full, mode=LexMode.RUST)
+        clean_no_tests = _strip_cfg_test_blocks(clean_full, code_only=code_full)
+        code_no_tests = _strip_cfg_test_blocks(code_full, code_only=code_full)
+
+        crate_root = _find_rust_crate_root(fpath, target)
+        mod_path = _rust_module_path(fpath, crate_root)
+        raw_lines = normalized.splitlines()
+        raw_structs, flatten_specs = _collect_rust_structs_ext(
+            clean_no_tests, code_no_tests, raw_lines
+        )
+        type_aliases = _collect_rust_type_aliases(code_no_tests)
+        str_consts = _collect_rust_str_consts(clean_no_tests)
+        imp_syms, imp_mods, globs, pub_reexp, pub_globs = _parse_rust_use_statements(
+            code_no_tests, mod_path
+        )
+        has_mcp_or_sse = bool(
+            _RUST_MCP_CONTEXT_RE.search(code_full) or _RUST_SSE_RE.search(code_full)
+        )
+        raw_by_path[fpath] = normalized
+        file_infos.append(
+            _RustFileInfo(
+                fpath=fpath,
+                rel_path=rel_path,
+                crate_root=crate_root,
+                mod_path=mod_path,
+                clean=clean_no_tests,
+                code_only=code_no_tests,
+                raw_structs=raw_structs,
+                flatten_specs=flatten_specs,
+                type_aliases=type_aliases,
+                str_consts=str_consts,
+                imported_symbols=imp_syms,
+                imported_modules=imp_mods,
+                glob_modules=globs,
+                pub_reexports=pub_reexp,
+                pub_glob_reexports=pub_globs,
+                has_mcp_or_sse=has_mcp_or_sse,
+            )
+        )
+
+    crates: dict[Path, list[_RustFileInfo]] = {}
+    for info in file_infos:
+        crates.setdefault(info.crate_root, []).append(info)
+
+    # Pass 2: Extract SSE deprecations and tools using crate-scoped resolvers.
+    for crate_infos in crates.values():
+        resolve_for_file, consts_for_file = _build_rust_crate_resolvers(crate_infos)
+        for info in crate_infos:
+            if not info.has_mcp_or_sse:
                 continue
-            sse_lines.append(line_of(code_no_tests, match.start()))
-        if sse_lines:
-            findings.append(
-                Finding(
-                    rule_id="MCP_DEPRECATED_SSE_TRANSPORT",
-                    severity=Severity.WARNING,
-                    category="mcp",
-                    message=(
-                        "Deprecated HTTP+SSE transport detected; prefer Streamable HTTP "
-                        "(MCP 2026-07-28 spec)."
-                    ),
-                    path=rel_path,
-                    line=min(sse_lines),
-                    suggestion="Migrate from SSE transport to Streamable HTTP.",
+            sse_lines: list[int] = []
+            for match in _RUST_SSE_RE.finditer(info.code_only):
+                prefix = info.code_only[max(0, match.start() - 16) : match.start()]
+                if _RUST_SSE_DEF_RE.search(prefix + match.group(0)):
+                    continue
+                sse_lines.append(line_of(info.code_only, match.start()))
+            if sse_lines:
+                findings.append(
+                    Finding(
+                        rule_id="MCP_DEPRECATED_SSE_TRANSPORT",
+                        severity=Severity.WARNING,
+                        category="mcp",
+                        message=(
+                            "Deprecated HTTP+SSE transport detected; prefer Streamable HTTP "
+                            "(MCP 2026-07-28 spec)."
+                        ),
+                        path=info.rel_path,
+                        line=min(sse_lines),
+                        suggestion="Migrate from SSE transport to Streamable HTTP.",
+                    )
+                )
+            tools.extend(
+                extract_rust_tools(
+                    raw_by_path[info.fpath],
+                    info.rel_path,
+                    _clean=info.clean,
+                    _code_only=info.code_only,
+                    _resolve_struct=lambda expr, _inf=info, _rf=resolve_for_file: _rf(_inf, expr),
+                    _extra_consts=consts_for_file(info),
                 )
             )
-        tools.extend(extract_rust_tools(normalized, rel_path, _clean=clean, _code_only=code_only))
 
     return tools, findings
 

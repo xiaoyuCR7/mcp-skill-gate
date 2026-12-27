@@ -273,7 +273,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: xiaoyuCR7/mcp-skill-gate@v0.2.0
+      - uses: xiaoyuCR7/mcp-skill-gate@v0.2.1
         with:
           command: lint
           target: .
@@ -297,7 +297,7 @@ Add this to `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/xiaoyuCR7/mcp-skill-gate
-    rev: v0.2.0
+    rev: v0.2.1
     hooks:
       - id: mcp-skill-gate
 ```
@@ -341,6 +341,11 @@ Use the bundled dogfood skill [`skills/mcp-skill-gate/SKILL.md`](https://github.
 - Zero-dependency Go (`modelcontextprotocol/go-sdk`, `mark3labs/mcp-go`) and Rust (`modelcontextprotocol/rust-sdk` / `rmcp`) static MCP scanners with schema, annotation, and deprecated SSE extraction
 - Explicit opt-in, strictly read-only live MCP probe adapter (`--probe-stdio`, `--probe-http`, `--probe-timeout`, `--probe-header-env`) with timeout, byte/tool/page caps, redirect downgrade blocking, and full reuse of static/collision/security/budget/baseline pipelines
 - Folded post-`v0.1.0` hardening items (dynamic `_version.py`, PEP 561 `py.typed`, PyPI README absolute links, two-stage live eval, and CLI/Action parameters)
+
+### Shipped in `v0.2.1`
+- Cross-file Go package/import struct & alias resolution (with embedded struct merging), project-private Go wrapper DSLs (`github-mcp-server` `NewTool[In, Out]` / `NewToolWithSchemaOptions`, `mcp-grafana` `mcpgrafana.MustTool`), and Go `jsonschema.Schema` combinator/scalar keyword parsing (`AnyOf`, `OneOf`, `AllOf`, `Types`, `Enum`, `Ref`, `Const`, `Items`)
+- Cross-file crate-scoped Rust struct/type resolution (`Cargo.toml`-anchored `use`/`pub use` re-exports, aliases, globs, and `#[serde(flatten)]`)
+- Hardened live probe (`307`/`308` redirect method/body preservation, process-group teardown, incremental SSE decoding, per-read slow-loris socket timeouts, stdio JSON-RPC batch arrays, and secret redaction), terminal ANSI/control-sequence sanitization, HTML `overflow-wrap: anywhere`, and strict finite JSON parsing (`NaN`/`Infinity` rejection)
 
 ### Planned for `v0.3.0`
 - Optional embedding-based semantic collision scoring behind an extra dependency (`[embeddings]`)

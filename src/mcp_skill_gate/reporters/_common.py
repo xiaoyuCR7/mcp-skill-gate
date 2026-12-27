@@ -11,6 +11,11 @@ from mcp_skill_gate.config import _strip_leading_dot_slash
 _XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _BACKTICK_RUN_RE = re.compile(r"`+")
+_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?")
+_ANSI_STRING_SEQ_RE = re.compile(r"(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)?")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_ANSI_ESC_RE = re.compile(r"\x1b(?:[ -/]*[0-~])?")
+_TERMINAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
@@ -23,6 +28,16 @@ _DIM = "\033[2m"
 
 def _sanitize_utf8(text: str) -> str:
     return _SURROGATE_RE.sub("\ufffd", str(text))
+
+
+def _sanitize_terminal_text(text: str) -> str:
+    cleaned = _sanitize_utf8(text)
+    cleaned = _ANSI_OSC_RE.sub("", cleaned)
+    cleaned = _ANSI_STRING_SEQ_RE.sub("", cleaned)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_ESC_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return _TERMINAL_CTRL_RE.sub("", cleaned)
 
 
 def _sanitize_xml(text: str) -> str:

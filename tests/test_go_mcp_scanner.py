@@ -533,3 +533,419 @@ def test_go_inline_ignore_ignores_directives_inside_raw_strings(tmp_path: Path) 
     dirs = _parse_file_directives(go_file)
     assert not dirs.is_ignored("MCP_SHORT_DESCRIPTION", 3)
     assert dirs.is_ignored("MCP_INVALID_NAME", 5)
+
+
+def test_go_cross_file_same_pkg_cross_pkg_embedded_alias_and_isolation(tmp_path: Path) -> None:
+    # Same-package split across types.go, consts.go, handlers.go, server.go
+    same_pkg = tmp_path / "pkg" / "weather"
+    same_pkg.mkdir(parents=True)
+    (same_pkg / "types.go").write_text(
+        """package weather
+
+type BaseArgs struct {
+    RequestID string `json:"request_id,omitempty"`
+}
+
+type WeatherInput struct {
+    BaseArgs
+    City string `json:"city" jsonschema:"required,description=City name"`
+}
+
+type WeatherAlias = WeatherInput
+
+type WeatherOutput struct {
+    Summary string `json:"summary"`
+}
+""",
+        encoding="utf-8",
+    )
+    (same_pkg / "consts.go").write_text(
+        """package weather
+
+const WeatherDesc = "Fetch weather forecast across split package files."
+const WeatherRO = true
+""",
+        encoding="utf-8",
+    )
+    (same_pkg / "handlers.go").write_text(
+        """package weather
+
+import (
+    "context"
+    "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func handleWeather(
+    ctx context.Context, req *mcp.CallToolRequest, in WeatherAlias,
+) (*mcp.CallToolResult, WeatherOutput, error) {
+    return nil, WeatherOutput{}, nil
+}
+""",
+        encoding="utf-8",
+    )
+    (same_pkg / "server.go").write_text(
+        """package weather
+
+import (
+    "github.com/google/jsonschema-go/jsonschema"
+    "github.com/modelcontextprotocol/go-sdk/mcp"
+    m "example.com/demo/pkg/models"
+)
+
+func Register(s *mcp.Server) {
+    sch, _ := jsonschema.For[WeatherInput](nil)
+    mcp.AddTool(s, &mcp.Tool{
+        Name: "get_weather",
+        Description: WeatherDesc,
+        Annotations: &mcp.ToolAnnotations{ReadOnlyHint: WeatherRO},
+    }, handleWeather)
+    mcp.AddTool(s, &mcp.Tool{
+        Name: "lookup_widget",
+        Description: "Lookup widget defined in imported cross-package models.",
+    }, func(
+        ctx context.Context, req *mcp.CallToolRequest, in m.WidgetArgs,
+    ) (*mcp.CallToolResult, m.WidgetOut, error) {
+        return nil, m.WidgetOut{}, nil
+    })
+    mcp.AddTool(s, &mcp.Tool{
+        Name: "for_weather",
+        Description: "Weather tool using cross-file jsonschema.For variable.",
+        InputSchema: sch,
+    }, nil)
+    _ = mcp.NewTool("opt_weather",
+        mcp.WithDescription("Weather tool using WithInputSchema across files."),
+        mcp.WithInputSchema[WeatherInput](),
+    )
+}
+""",
+        encoding="utf-8",
+    )
+
+    # Cross-package imported models
+    models_pkg = tmp_path / "pkg" / "models"
+    models_pkg.mkdir(parents=True)
+    (models_pkg / "models.go").write_text(
+        """package models
+
+type WidgetArgs struct {
+    WidgetID string `json:"widget_id" jsonschema:"required,description=Widget ID"`
+}
+
+type WidgetOut struct {
+    Found bool `json:"found"`
+}
+""",
+        encoding="utf-8",
+    )
+
+    # Two separate packages with identically named `Args` structs must stay isolated.
+    pkg_a = tmp_path / "pkg" / "alpha"
+    pkg_b = tmp_path / "pkg" / "beta"
+    pkg_a.mkdir(parents=True)
+    pkg_b.mkdir(parents=True)
+    (pkg_a / "types.go").write_text(
+        'package alpha\ntype Args struct { AlphaField string `json:"alpha_field"` }\n',
+        encoding="utf-8",
+    )
+    (pkg_a / "srv.go").write_text(
+        """package alpha
+import "github.com/modelcontextprotocol/go-sdk/mcp"
+func Reg(s *mcp.Server) {
+    mcp.AddTool[Args, any](s, &mcp.Tool{
+        Name: "alpha_op",
+        Description: "Runs alpha operation with alpha Args struct.",
+    }, nil)
+}
+""",
+        encoding="utf-8",
+    )
+    (pkg_b / "types.go").write_text(
+        'package beta\ntype Args struct { BetaField int `json:"beta_field"` }\n',
+        encoding="utf-8",
+    )
+    (pkg_b / "srv.go").write_text(
+        """package beta
+import "github.com/modelcontextprotocol/go-sdk/mcp"
+func Reg(s *mcp.Server) {
+    mcp.AddTool[Args, any](s, &mcp.Tool{
+        Name: "beta_op",
+        Description: "Runs beta operation with beta Args struct.",
+    }, nil)
+}
+""",
+        encoding="utf-8",
+    )
+
+    tools, _ = scan_go_mcp_files(tmp_path)
+    by_name = {t.name: t for t in tools}
+
+    w = by_name["get_weather"]
+    assert w.description == "Fetch weather forecast across split package files."
+    assert w.annotations == {"readOnlyHint": True}
+    assert w.input_schema is not None
+    assert "city" in w.input_schema["properties"]
+    assert "request_id" in w.input_schema["properties"]
+    assert "city" in w.input_schema["required"]
+    assert w.output_schema is not None
+    assert "summary" in w.output_schema["properties"]
+
+    lw = by_name["lookup_widget"]
+    assert lw.input_schema is not None
+    assert lw.input_schema["properties"]["widget_id"]["type"] == "string"
+    assert lw.output_schema is not None
+    assert lw.output_schema["properties"]["found"]["type"] == "boolean"
+
+    assert "city" in by_name["for_weather"].input_schema["properties"]
+    assert "city" in by_name["opt_weather"].input_schema["properties"]
+
+    assert set(by_name["alpha_op"].input_schema["properties"]) == {"alpha_field"}
+    assert set(by_name["beta_op"].input_schema["properties"]) == {"beta_field"}
+
+
+def test_go_private_wrapper_dsls_github_mcp_and_grafana(tmp_path: Path) -> None:
+    # 1. github-mcp-server style: NewTool / NewToolWithSchemaOptions wrapping mcp.Tool{...}
+    gh_dir = tmp_path / "pkg" / "github"
+    gh_dir.mkdir(parents=True)
+    (gh_dir / "deps.go").write_text(
+        """package github
+import "github.com/modelcontextprotocol/go-sdk/mcp"
+func NewTool[In, Out any](
+    toolset any,
+    tool mcp.Tool,
+    scopeAccess any,
+    handler func(
+        ctx context.Context, deps any, req *mcp.CallToolRequest, args In,
+    ) (any, Out, error),
+) any {
+    return tool
+}
+""",
+        encoding="utf-8",
+    )
+    (gh_dir / "gists.go").write_text(
+        """package github
+import (
+    "context"
+    "github.com/google/jsonschema-go/jsonschema"
+    "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+type GistOut struct { ID string `json:"id"` }
+type GistIn struct { GistID string `json:"gist_id" jsonschema:"required"` }
+func ListGists(t func(string, string) string) any {
+    inputSchema := WithPagination(&jsonschema.Schema{
+        Type: "object",
+        Properties: map[string]*jsonschema.Schema{
+            "username": {Type: "string", Description: "GitHub username"},
+        },
+    })
+    return NewToolWithSchemaOptions(
+        ToolsetMetadataGists,
+        mcp.Tool{
+            Name: "list_gists",
+            Description: t("TOOL_LIST_GISTS_DESC", "List gists for a user."),
+            Annotations: &mcp.ToolAnnotations{
+                Title: t("TOOL_LIST_GISTS", "List Gists"),
+                ReadOnlyHint: true,
+            },
+            InputSchema: inputSchema,
+        },
+        nil,
+        nil,
+        func(
+            ctx context.Context, deps any, _ *mcp.CallToolRequest, args map[string]any,
+        ) (*mcp.CallToolResult, []*GistOut, error) {
+            return nil, nil, nil
+        },
+    )
+}
+func GetGist(t func(string, string) string) any {
+    return NewTool[GistIn, GistOut](
+        ToolsetMetadataGists,
+        mcp.Tool{
+            Name: "get_gist",
+            Description: t("TOOL_GET_GIST_DESC", "Get gist content by ID."),
+            Annotations: &mcp.ToolAnnotations{
+                Title: t("TOOL_GET_GIST", "Get Gist"),
+                ReadOnlyHint: true,
+            },
+        },
+        nil,
+        nil,
+    )
+}
+""",
+        encoding="utf-8",
+    )
+
+    # 2. mcp-grafana style: mcpgrafana.MustTool(name, desc, handler, opts...)
+    gf_dir = tmp_path / "tools"
+    gf_dir.mkdir(parents=True)
+    (gf_dir / "lib.go").write_text(
+        """package tools
+func MustTool[T any, R any](name, description string, h any, opts ...any) any {
+    return nil
+}
+""",
+        encoding="utf-8",
+    )
+    (gf_dir / "params.go").write_text(
+        """package tools
+type CreateFolderParams struct {
+    Title string `json:"title" jsonschema:"required,description=Folder title"`
+    UID string `json:"uid,omitempty"`
+}
+""",
+        encoding="utf-8",
+    )
+    (gf_dir / "folder.go").write_text(
+        """package tools
+import (
+    "context"
+    mcpgrafana "github.com/grafana/mcp-grafana/v2"
+)
+func createFolder(ctx context.Context, args CreateFolderParams) (any, error) {
+    return nil, nil
+}
+var CreateFolder = mcpgrafana.MustTool(
+    "create_folder",
+    "Create a Grafana folder with a title and optional UID.",
+    createFolder,
+    mcpgrafana.WithTitleAnnotation("Create folder"),
+    mcpgrafana.WithReadOnlyHintAnnotation(false),
+    mcpgrafana.WithDestructiveHintAnnotation(false),
+)
+""",
+        encoding="utf-8",
+    )
+
+    tools, _ = scan_go_mcp_files(tmp_path)
+    by_name = {t.name: t for t in tools}
+    assert set(by_name) == {"list_gists", "get_gist", "create_folder"}
+
+    lg = by_name["list_gists"]
+    assert lg.description == "List gists for a user."
+    assert lg.title == "List Gists"
+    assert lg.annotations == {"readOnlyHint": True}
+    assert lg.input_schema is not None
+    assert "username" in lg.input_schema["properties"]
+    # Slice return type []*GistOut must not emit invalid {"type": "array"} output_schema.
+    assert lg.output_schema is None
+
+    gg = by_name["get_gist"]
+    assert gg.description == "Get gist content by ID."
+    assert gg.title == "Get Gist"
+    assert gg.input_schema is not None
+    assert "gist_id" in gg.input_schema["properties"]
+    assert gg.output_schema is not None
+    assert "id" in gg.output_schema["properties"]
+
+    cf = by_name["create_folder"]
+    assert cf.description == "Create a Grafana folder with a title and optional UID."
+    assert cf.title == "Create folder"
+    assert cf.annotations == {"readOnlyHint": False, "destructiveHint": False}
+    assert cf.input_schema is not None
+    assert "title" in cf.input_schema["properties"]
+    assert "uid" in cf.input_schema["properties"]
+    assert cf.input_schema["required"] == ["title"]
+
+
+def test_go_schema_combinators_types_enum_ref_const_and_items(tmp_path: Path) -> None:
+    src = """package main
+import (
+    "github.com/google/jsonschema-go/jsonschema"
+    "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+func reg(s *mcp.Server) {
+    mcp.AddTool(s, &mcp.Tool{
+        Name: "combo_tool",
+        Description: "Tests Go jsonschema combinators, Types, Enum, Ref, Const, and Items.",
+        InputSchema: &jsonschema.Schema{
+            Type: "object",
+            Properties: map[string]*jsonschema.Schema{
+                "nullable_str": {
+                    AnyOf: []*jsonschema.Schema{
+                        {Type: "string"},
+                        {Type: "null"},
+                    },
+                    Description: "Optional string or null",
+                },
+                "either_val": {
+                    OneOf: []*jsonschema.Schema{
+                        {Type: "string"},
+                        {Type: "integer"},
+                    },
+                },
+                "merged_obj": {
+                    AllOf: []*jsonschema.Schema{
+                        {Type: "object"},
+                    },
+                },
+                "multi_type": {
+                    Types: []string{"string", "null"},
+                },
+                "action": {
+                    Enum: []any{"create", "update"},
+                },
+                "item_ref": {
+                    Ref: "#/$defs/Item",
+                },
+                "fixed_mode": {
+                    Const: "fixed",
+                },
+                "tags": {
+                    Type: "array",
+                    Items: &jsonschema.Schema{Type: "string"},
+                },
+            },
+        },
+    }, nil)
+    mcp.AddTool(s, &mcp.Tool{
+        Name: "map_combo_tool",
+        Description: "Tests lowercase combinator keys inside map[string]any schema.",
+        InputSchema: map[string]any{
+            "type": "object",
+            "properties": map[string]any{
+                "choice": map[string]any{
+                    "anyOf": []map[string]any{
+                        {"type": "string"},
+                        {"type": "null"},
+                    },
+                },
+                "mode": map[string]any{
+                    "enum": []string{"fast", "slow"},
+                },
+                "ref_prop": map[string]any{
+                    "$ref": "#/$defs/Foo",
+                },
+                "fixed": map[string]any{
+                    "const": "v1",
+                },
+            },
+        },
+    }, nil)
+}
+"""
+    (tmp_path / "combo.go").write_text(src, encoding="utf-8")
+    tools, findings = scan_mcp_tools(tmp_path)
+    by_name = {t.name: t for t in tools}
+
+    ct = by_name["combo_tool"]
+    props = ct.input_schema["properties"]
+    assert props["nullable_str"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
+    assert props["nullable_str"]["description"] == "Optional string or null"
+    assert props["either_val"]["oneOf"] == [{"type": "string"}, {"type": "integer"}]
+    assert props["merged_obj"]["allOf"] == [{"type": "object"}]
+    assert props["multi_type"]["type"] == ["string", "null"]
+    assert props["action"]["enum"] == ["create", "update"]
+    assert props["item_ref"]["$ref"] == "#/$defs/Item"
+    assert props["fixed_mode"]["const"] == "fixed"
+    assert props["tags"]["items"] == {"type": "string"}
+
+    mt = by_name["map_combo_tool"]
+    mprops = mt.input_schema["properties"]
+    assert mprops["choice"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
+    assert mprops["mode"]["enum"] == ["fast", "slow"]
+    assert mprops["ref_prop"]["$ref"] == "#/$defs/Foo"
+    assert mprops["fixed"]["const"] == "v1"
+
+    assert not any(f.rule_id == "MCP_UNTYPED_SCHEMA" for f in findings)

@@ -528,6 +528,47 @@ def probe_stdio_mcp(
                         "MCP stdio server emitted too many non-JSON stdout lines."
                     ) from exc
                 continue
+            if isinstance(parsed, list):
+                if not parsed or not any(isinstance(elem, dict) for elem in parsed):
+                    noise_lines += 1
+                    if noise_lines > MAX_STDIO_NOISE_LINES:
+                        raise LiveProbeError(
+                            "MCP stdio server emitted too many non-object stdout lines."
+                        )
+                    continue
+                matched: dict[str, Any] | None = None
+                for elem in parsed:
+                    if not isinstance(elem, dict):
+                        skipped_msgs += 1
+                        if skipped_msgs > MAX_STDIO_SKIPPED_MESSAGES:
+                            raise LiveProbeError(
+                                "MCP stdio server emitted too many unsolicited JSON-RPC messages."
+                            )
+                        continue
+                    if "method" in elem and "id" in elem:
+                        skipped_msgs += 1
+                        if skipped_msgs > MAX_STDIO_SKIPPED_MESSAGES:
+                            raise LiveProbeError(
+                                "MCP stdio server emitted too many unsolicited JSON-RPC messages."
+                            )
+                        _send_error_reply(elem["id"])
+                    elif "method" in elem:
+                        skipped_msgs += 1
+                        if skipped_msgs > MAX_STDIO_SKIPPED_MESSAGES:
+                            raise LiveProbeError(
+                                "MCP stdio server emitted too many unsolicited JSON-RPC messages."
+                            )
+                    elif matched is None and _matches_req_id(elem.get("id"), req_id):
+                        matched = elem
+                    else:
+                        skipped_msgs += 1
+                        if skipped_msgs > MAX_STDIO_SKIPPED_MESSAGES:
+                            raise LiveProbeError(
+                                "MCP stdio server emitted too many unsolicited JSON-RPC messages."
+                            )
+                if matched is not None:
+                    return _validate_jsonrpc_result(matched, method)
+                continue
             if not isinstance(parsed, dict):
                 noise_lines += 1
                 if noise_lines > MAX_STDIO_NOISE_LINES:
@@ -676,12 +717,33 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
+def _set_resp_socket_timeout(resp: Any, remaining: float) -> None:
+    cur = resp
+    timeout = max(0.01, remaining)
+    for _ in range(4):
+        sock = getattr(cur, "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(timeout)
+            except OSError:
+                pass
+            return
+        nxt = getattr(cur, "raw", None)
+        if nxt is None:
+            nxt = getattr(cur, "fp", None)
+        if nxt is None or nxt is cur:
+            return
+        cur = nxt
+
+
 def _read_bounded_bytes(resp: Any, deadline: float, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
     chunks: list[bytes] = []
     total = 0
+    read_fn = getattr(resp, "read1", resp.read)
     while True:
-        _remaining_time(deadline)
-        chunk = resp.read(min(65536, max_bytes - total + 1))
+        rem = _remaining_time(deadline)
+        _set_resp_socket_timeout(resp, rem)
+        chunk = read_fn(min(65536, max_bytes - total + 1))
         if not chunk:
             break
         total += len(chunk)
@@ -791,7 +853,8 @@ def _extract_jsonrpc_from_sse(
         return None
 
     while True:
-        _remaining_time(deadline)
+        rem = _remaining_time(deadline)
+        _set_resp_socket_timeout(resp, rem)
         chunk = read_fn(min(65536, max_bytes - total + 1))
         if not chunk:
             tail = decoder.decode(b"", final=True)

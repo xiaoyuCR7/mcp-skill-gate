@@ -505,3 +505,163 @@ fn build_manual() -> Vec<Tool> {
     assert dirs.is_ignored("MCP_SHORT_DESCRIPTION", 5)
     assert dirs.is_ignored("MCP_SHORT_DESCRIPTION", 7)
     assert not dirs.is_ignored("MCP_INVALID_NAME", 9)
+
+
+def test_rust_cross_file_crate_resolution_flatten_aliases_and_isolation(tmp_path: Path) -> None:
+    crate_a = tmp_path / "crate_a"
+    src_a = crate_a / "src"
+    models_a = src_a / "models"
+    models_a.mkdir(parents=True)
+    (crate_a / "Cargo.toml").write_text('[package]\nname = "crate_a"\n', encoding="utf-8")
+
+    (src_a / "types.rs").write_text(
+        """
+pub const SEARCH_DESC: &str = "Search indexed records across crate modules.";
+
+pub struct Paging {
+    pub limit: Option<u32>,
+}
+
+pub struct SearchArgs {
+    pub query: String,
+    #[serde(flatten)]
+    pub paging: Paging,
+}
+
+pub type SearchAlias = SearchArgs;
+
+#[cfg(test)]
+mod tests {
+    pub struct OnlyTestArgs {
+        pub leaked: String,
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    (models_a / "mod.rs").write_text(
+        """
+pub mod extra;
+pub use extra::ReExportedArgs;
+""",
+        encoding="utf-8",
+    )
+    (models_a / "extra.rs").write_text(
+        """
+pub struct Input {
+    pub item_id: String,
+}
+pub struct Output {
+    pub status: String,
+}
+pub struct ReExportedArgs {
+    pub tag: String,
+}
+pub struct OnlyTestShadow {
+    pub prod_field: bool,
+}
+""",
+        encoding="utf-8",
+    )
+    (src_a / "server.rs").write_text(
+        """
+use rmcp::{handler::server::wrapper::Parameters, tool, tool_router, Json};
+use rmcp::model::Tool;
+use crate::types::{SearchAlias, SEARCH_DESC};
+use crate::models::extra::{Input as Req, Output};
+use crate::models::ReExportedArgs;
+use crate::models::extra;
+
+#[tool_router]
+impl CrateASrv {
+    #[tool(description = SEARCH_DESC)]
+    async fn search_records(
+        &self,
+        Parameters(args): Parameters<SearchAlias>,
+    ) -> Result<Json<Output>, String> {
+        let _ = args;
+        todo!()
+    }
+
+    #[tool(description = "Fetch item using aliased cross-file import.")]
+    async fn fetch_item(&self, Parameters(args): Parameters<Req>) -> String {
+        args.item_id
+    }
+
+    #[tool(description = "Filter by tag using re-exported struct.")]
+    async fn filter_tag(&self, Parameters(args): Parameters<ReExportedArgs>) -> String {
+        args.tag
+    }
+
+    #[tool(description = "Use module-qualified cross-file input type.")]
+    async fn qual_fetch(&self, Parameters(args): Parameters<extra::Input>) -> String {
+        args.item_id
+    }
+}
+
+fn manual() -> Vec<Tool> {
+    let t1 = Tool::new(
+        "manual_search",
+        "Manual tool using turbofish cross-file schema.",
+        schema_for_type::<SearchAlias>(),
+    );
+    let t2 = Tool::new(
+        "manual_req",
+        "Manual tool using with_input_schema cross-file type.",
+        serde_json::json!({"type": "object"}),
+    )
+    .with_input_schema::<Req>();
+    vec![t1, t2]
+}
+""",
+        encoding="utf-8",
+    )
+
+    # Second crate with colliding struct name `SearchArgs` must stay isolated.
+    crate_b = tmp_path / "crate_b"
+    src_b = crate_b / "src"
+    src_b.mkdir(parents=True)
+    (crate_b / "Cargo.toml").write_text('[package]\nname = "crate_b"\n', encoding="utf-8")
+    (src_b / "types.rs").write_text(
+        "pub struct SearchArgs { pub beta_code: i32 }\n",
+        encoding="utf-8",
+    )
+    (src_b / "server.rs").write_text(
+        """
+use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
+use crate::types::SearchArgs;
+
+#[tool_router]
+impl CrateBSrv {
+    #[tool(description = "Beta crate search isolated from crate A.")]
+    async fn beta_search(&self, Parameters(args): Parameters<SearchArgs>) -> String {
+        format!("{}", args.beta_code)
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    tools, _ = scan_rust_mcp_files(tmp_path)
+    by_name = {t.name: t for t in tools}
+
+    sr = by_name["search_records"]
+    assert sr.description == "Search indexed records across crate modules."
+    assert sr.input_schema is not None
+    assert sr.input_schema["properties"]["query"]["type"] == "string"
+    assert sr.input_schema["properties"]["limit"]["type"] == "integer"
+    assert "paging" not in sr.input_schema["properties"]
+    assert "query" in sr.input_schema["required"]
+    assert "limit" not in sr.input_schema["required"]
+    assert sr.output_schema is not None
+    assert sr.output_schema["properties"]["status"]["type"] == "string"
+
+    assert "item_id" in by_name["fetch_item"].input_schema["properties"]
+    assert "tag" in by_name["filter_tag"].input_schema["properties"]
+    assert "item_id" in by_name["qual_fetch"].input_schema["properties"]
+    assert "query" in by_name["manual_search"].input_schema["properties"]
+    assert "limit" in by_name["manual_search"].input_schema["properties"]
+    assert "item_id" in by_name["manual_req"].input_schema["properties"]
+
+    bs = by_name["beta_search"]
+    assert set(bs.input_schema["properties"]) == {"beta_code"}
