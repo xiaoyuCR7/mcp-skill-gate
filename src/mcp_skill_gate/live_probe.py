@@ -702,12 +702,16 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                 unverifiable=True,
                 method=req.get_method(),
             )
-            new_req.unredirected_hdrs = dict(req.unredirected_hdrs)
+            new_req.unredirected_hdrs = {
+                k: v for k, v in req.unredirected_hdrs.items() if k.lower() != "host"
+            }
         else:
             new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None and _origin_tuple(old_parsed) != _origin_tuple(new_parsed):
             new_req.headers = {
-                k: v for k, v in new_req.headers.items() if k.lower() not in self._sensitive_headers
+                k: v
+                for k, v in new_req.headers.items()
+                if k.lower() not in self._sensitive_headers and k.lower() != "host"
             }
             new_req.unredirected_hdrs = {
                 k: v

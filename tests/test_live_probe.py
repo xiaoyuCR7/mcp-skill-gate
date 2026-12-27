@@ -996,6 +996,8 @@ def test_http_probe_307_308_redirects_and_cross_origin_session_isolation() -> No
         },
         method="POST",
     )
+    req.add_unredirected_header("Host", "origin-a.example")
+    req.add_unredirected_header("Content-length", str(len(req.data)))
     new_req = handler.redirect_request(
         req, None, 307, "Temporary Redirect", {}, "https://b.example/mcp"
     )
@@ -1003,9 +1005,13 @@ def test_http_probe_307_308_redirects_and_cross_origin_session_isolation() -> No
     assert new_req.get_method() == "POST"
     assert new_req.data == req.data
     hdrs = {k.lower(): v for k, v in new_req.headers.items()}
+    unredir_hdrs = {k.lower(): v for k, v in new_req.unredirected_hdrs.items()}
     assert "authorization" not in hdrs
     assert "x-api-key" not in hdrs
     assert "mcp-session-id" not in hdrs
+    assert "host" not in hdrs
+    assert "host" not in unredir_hdrs
+    assert unredir_hdrs.get("content-length") == str(len(req.data))
     assert hdrs.get("content-type") == "application/json"
 
     # HTTPS -> HTTP downgrade on 307 must be blocked.
@@ -1016,6 +1022,7 @@ def test_http_probe_307_308_redirects_and_cross_origin_session_isolation() -> No
 
     # Foreign-origin Mcp-Session-Id received after cross-origin redirect must NOT be sent back.
     foreign_seen_sessions: list[str | None] = []
+    foreign_seen_hosts: list[str | None] = []
     origin_a_seen_sessions: list[str | None] = []
 
     class _ForeignHandler(BaseHTTPRequestHandler):
@@ -1026,6 +1033,7 @@ def test_http_probe_307_308_redirects_and_cross_origin_session_isolation() -> No
             length = int(self.headers.get("Content-Length", "0"))
             msg = json.loads(self.rfile.read(length).decode("utf-8"))
             foreign_seen_sessions.append(self.headers.get("Mcp-Session-Id"))
+            foreign_seen_hosts.append(self.headers.get("Host"))
             if msg.get("method") == "initialize":
                 body = json.dumps(
                     {
@@ -1078,6 +1086,8 @@ def test_http_probe_307_308_redirects_and_cross_origin_session_isolation() -> No
     try:
         probe_http_mcp(f"http://127.0.0.1:{a_port}/mcp", timeout=5.0)
         assert "foreign-secret-sess" not in origin_a_seen_sessions
+        assert f"127.0.0.1:{f_port}" in foreign_seen_hosts
+        assert f"127.0.0.1:{a_port}" not in foreign_seen_hosts
     finally:
         origin_a_srv.shutdown()
         origin_a_srv.server_close()

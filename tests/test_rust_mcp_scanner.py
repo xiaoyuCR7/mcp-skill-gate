@@ -665,3 +665,41 @@ impl CrateBSrv {
 
     bs = by_name["beta_search"]
     assert set(bs.input_schema["properties"]) == {"beta_code"}
+
+
+def test_rust_cyclic_file_local_and_cross_file_type_aliases_do_not_crash(tmp_path: Path) -> None:
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "cyclic_demo"\n', encoding="utf-8")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "lib.rs").write_text(
+        "pub mod a;\npub mod b;\n",
+        encoding="utf-8",
+    )
+    (src / "a.rs").write_text(
+        """
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::tool;
+
+type A = B;
+type B = A;
+type SelfOpt = Option<SelfOpt>;
+pub type X = crate::b::Y;
+
+#[tool(description = "Uses mutually recursive file-local type alias.")]
+async fn cyclic_local(_p: Parameters<A>) {}
+
+#[tool(description = "Uses self-referential Option type alias.")]
+async fn cyclic_self_opt(_p: Parameters<SelfOpt>) {}
+
+#[tool(description = "Uses cross-file mutually recursive type alias.")]
+async fn cyclic_cross(_p: Parameters<X>) {}
+""",
+        encoding="utf-8",
+    )
+    (src / "b.rs").write_text(
+        "pub type Y = crate::a::X;\n",
+        encoding="utf-8",
+    )
+
+    tools, _findings = scan_rust_mcp_files(tmp_path)
+    assert {t.name for t in tools} == {"cyclic_local", "cyclic_self_opt", "cyclic_cross"}

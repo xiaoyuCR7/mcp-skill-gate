@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 
+import pytest
 import yaml
 
 from mcp_skill_gate.autofix import apply_safe_fixes
@@ -35,7 +36,10 @@ def test_p0_circular_symlinks_do_not_crash(tmp_path: Path) -> None:
     dir_b = proj / "dir_b"
     dir_a.mkdir(parents=True)
     dir_b.mkdir(parents=True)
-    os.symlink(dir_b, dir_a / "to_b")
+    try:
+        os.symlink(dir_b, dir_a / "to_b")
+    except OSError:
+        pytest.skip("Symlinks are not supported in this environment.")
     os.symlink(dir_a, dir_b / "to_a")
 
     skill_dir = proj / "loop-skill"

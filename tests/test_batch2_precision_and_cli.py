@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 import mcp_skill_gate
 from mcp_skill_gate.cli import main
 from mcp_skill_gate.diff import diff_lint_reports
@@ -299,7 +301,10 @@ def test_installed_symlink_dedup_cycle_isolation_and_config_scope(
     )
     claude_dir = home / ".claude" / "skills"
     claude_dir.mkdir(parents=True)
-    os.symlink(shared, claude_dir / "pdf-helper")
+    try:
+        os.symlink(shared, claude_dir / "pdf-helper")
+    except OSError:
+        pytest.skip("Symlinks are not supported in this environment.")
 
     # Circular symlink inside .claude/skills must not loop infinitely
     os.symlink(claude_dir, claude_dir / "loop-dir")

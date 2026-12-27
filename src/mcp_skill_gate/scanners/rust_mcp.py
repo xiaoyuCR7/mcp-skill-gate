@@ -855,7 +855,9 @@ def _collect_rust_str_consts(clean: str) -> dict[str, str]:
     return str_consts
 
 
-def _strip_rust_type_path(type_expr: str) -> str:
+def _strip_rust_type_path(type_expr: str, *, _depth: int = 0) -> str:
+    if _depth >= _MAX_PARSE_DEPTH:
+        return type_expr.strip()
     t = type_expr.strip()
     while t.startswith("&"):
         t = t[1:].strip()
@@ -873,7 +875,7 @@ def _strip_rust_type_path(type_expr: str) -> str:
         inner = m_wrap.group(1).strip()
         if "," in inner:
             inner = inner.rsplit(",", 1)[-1].strip()
-        return _strip_rust_type_path(inner)
+        return _strip_rust_type_path(inner, _depth=_depth + 1)
     return t.split("<", 1)[0].strip()
 
 
@@ -1462,7 +1464,14 @@ def _build_rust_crate_resolvers(
             return _lookup_in_mod(a_matches[0][0], a_matches[0][1], visited, depth + 1)
         return None
 
-    def _resolve_for_file(info: _RustFileInfo, type_expr: str) -> dict[str, Any] | None:
+    def _resolve_for_file(
+        info: _RustFileInfo,
+        type_expr: str,
+        visited: frozenset[tuple[tuple[str, ...], str]] = frozenset(),
+        depth: int = 0,
+    ) -> dict[str, Any] | None:
+        if depth >= _MAX_PARSE_DEPTH:
+            return None
         bare = _strip_rust_type_path(type_expr)
         if not bare:
             return None
@@ -1473,34 +1482,38 @@ def _build_rust_crate_resolvers(
             sym = segs[-1]
             if segs[0] in ("crate", "super", "self"):
                 target_mod = _resolve_rust_mod_prefix(segs[:-1], info.mod_path)
-                found = _lookup_in_mod(target_mod, sym, frozenset(), 0)
+                found = _lookup_in_mod(target_mod, sym, visited, depth)
                 if found is not None:
                     return found
             elif segs[0] in info.imported_modules:
                 base_mod = info.imported_modules[segs[0]]
                 target_mod = (*base_mod, *segs[1:-1])
-                found = _lookup_in_mod(target_mod, sym, frozenset(), 0)
+                found = _lookup_in_mod(target_mod, sym, visited, depth)
                 if found is not None:
                     return found
-            return _resolve_from_mod(info.mod_path, bare, frozenset(), 0)
+            return _resolve_from_mod(info.mod_path, bare, visited, depth)
+        vkey = (info.mod_path, bare)
+        if vkey in visited:
+            return None
+        next_vis = visited | {vkey}
         # 1. File-local struct or alias
         if bare in info.raw_structs:
-            return _lookup_in_mod(info.mod_path, bare, frozenset(), 0)
+            return _lookup_in_mod(info.mod_path, bare, visited, depth)
         if bare in info.type_aliases:
-            return _resolve_for_file(info, info.type_aliases[bare])
+            return _resolve_for_file(info, info.type_aliases[bare], next_vis, depth + 1)
         # 2. Explicit `use` symbol/alias import
         imp = info.imported_symbols.get(bare)
         if imp:
-            found = _lookup_in_mod(imp[0], imp[1], frozenset(), 0)
+            found = _lookup_in_mod(imp[0], imp[1], next_vis, depth + 1)
             if found is not None:
                 return found
         # 3. Glob imports
         for gmod in info.glob_modules:
-            found = _lookup_in_mod(gmod, bare, frozenset(), 0)
+            found = _lookup_in_mod(gmod, bare, next_vis, depth + 1)
             if found is not None:
                 return found
         # 4. Same-crate unique fallback
-        return _resolve_from_mod(info.mod_path, bare, frozenset(), 0)
+        return _resolve_from_mod(info.mod_path, bare, next_vis, depth + 1)
 
     def _lookup_const_in_mod(
         mod_path: tuple[str, ...],
